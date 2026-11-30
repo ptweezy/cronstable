@@ -293,6 +293,8 @@ module = [
     "zeroconf.*",
     "kubernetes",
     "kubernetes.*",
+    # the optional Rust module that native/build.py builds; it ships no stub
+    "cronstable._native",
 ]
 ignore_missing_imports = true
 

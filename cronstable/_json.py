@@ -18,8 +18,10 @@ ETags in :mod:`cronstable.cluster`. Their output must not depend on whether
 orjson is installed.
 """
 
+import functools
 import json as _stdlib
 import math
+import os
 import re
 from collections.abc import Iterable
 from typing import Any, cast
@@ -492,3 +494,50 @@ else:
         trip when orjson is installed.
         """
         return _stdlib.loads(_stdlib.dumps(obj))
+
+
+def _use_native_ports() -> None:
+    """Use the Rust ports in ``cronstable._native`` when it is built.
+
+    ``native/build.py`` builds that optional module. It replaces
+    :func:`ensure_portable`, :func:`_ensure_finite`, and
+    :func:`_has_wide_int_run`. Each port holds the Python function it
+    replaces and hands it every input it does not decide itself, such as a
+    rule violation or a subclass. Verdicts, return values, and exception
+    messages therefore match the Python code above.
+    ``CRONSTABLE_NATIVE=0`` keeps the Python functions.
+    """
+    if os.environ.get("CRONSTABLE_NATIVE") == "0":
+        return
+    try:
+        from cronstable import _native
+    except ImportError:
+        return
+    _bind_native_ports(_native)  # pragma: no cover - needs native/ built
+
+
+def _bind_native_ports(native: Any) -> None:  # pragma: no cover - as above
+    try:
+        ports = {
+            "ensure_portable": functools.partial(
+                native.ensure_portable,
+                native.PortableGate(
+                    ensure_portable, MAX_DEPTH, _INT_MIN, _INT_MAX
+                ),
+            ),
+            "_ensure_finite": functools.partial(
+                native.ensure_finite,
+                native.FiniteGate(_ensure_finite, MAX_DEPTH),
+            ),
+            "_has_wide_int_run": functools.partial(
+                native.has_wide_int_run,
+                native.DigitRun(_has_wide_int_run, len(_RUN19)),
+            ),
+        }
+    except (AttributeError, OverflowError, ValueError):
+        # a build from an older native/, or constants the ports cannot hold
+        return
+    globals().update(ports)
+
+
+_use_native_ports()

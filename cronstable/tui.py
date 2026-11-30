@@ -10467,3 +10467,33 @@ def dispatch(args: Any) -> int:
         return asyncio.run(_amain())
     except KeyboardInterrupt:  # pragma: no cover - direct SIGINT race
         return 0
+
+
+def _use_native_ports() -> None:
+    """Use the Rust port of :func:`cut_to_width` when it is built.
+
+    ``native/build.py`` builds the optional ``cronstable._native`` module.
+    The port cuts rows of exact ``str`` to an exact ``int`` width, measures
+    non-ASCII characters with :func:`char_width`, and hands any other input
+    to the Python function, so its rows match the Python code byte for
+    byte. ``CRONSTABLE_NATIVE=0`` keeps the Python function.
+    """
+    if os.environ.get("CRONSTABLE_NATIVE") == "0":
+        return
+    try:
+        from cronstable import _native
+    except ImportError:
+        return
+    _bind_native_ports(_native)  # pragma: no cover - needs native/ built
+
+
+def _bind_native_ports(native: Any) -> None:  # pragma: no cover - as above
+    try:
+        cutter = native.RowCutter(cut_to_width, char_width, RESET)
+    except (AttributeError, ValueError):
+        # a build from an older native/
+        return
+    globals()["cut_to_width"] = functools.partial(native.cut_to_width, cutter)
+
+
+_use_native_ports()

@@ -32,6 +32,9 @@ docker
 example
 scripts
 target
+# the optional Rust module's sources and cargo output; the wheel the images
+# install is pure Python
+native
 tests
 acceptance
 acceptance-results

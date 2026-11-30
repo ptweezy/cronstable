@@ -1,0 +1,21 @@
+[package]
+name = "cronstable-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Optional Rust ports of a few of cronstable's pure functions"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = "0.30.1"
+
+[build-dependencies]
+pyo3-build-config = "0.30.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
