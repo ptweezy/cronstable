@@ -101,7 +101,7 @@ description = "A job scheduler with retries, alerts, saved run history, workflow
 # python313 includes ensurepip; no separate pip package is needed.
 # System libsodium avoids emulated bundled-library builds; ship libsodium26.
 [opensuse]
-builder = "opensuse/leap:16.0"
+builder = "opensuse/leap:16.1"
 toolchain = '''
     retry zypper --non-interactive refresh; \
     retry zypper --non-interactive install python313 python313-devel gcc make libffi-devel libsodium-devel git; \
