@@ -934,12 +934,22 @@ jobs:
   # for tox so the Intel row does not hold a scarce macOS runner while a
   # required test is queued.
   nix:
+    # Without a name, GitHub appends the Intel row's installer URL and hash
+    # to its check name.
+    name: nix (${{ matrix.os }})
     needs: [preflight, tox]
     if: ${{ !cancelled() && needs.preflight.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-26.04, macos-26-intel]
+        include:
+          # Nix 2.36 and later publish no Intel macOS build, so this row
+          # installs 2.35.6, the final release with one. Retirement map:
+          # wiki/Release-Pipeline.md, "Intel Mac support".
+          - os: macos-26-intel
+            nix_installer: https://releases.nixos.org/nix/nix-2.35.6/install
+            nix_installer_sha256: 6f7bf206efb54cd4941fb274930dbc74fdfc16fcb06757ef261c8d7d69cfd60e
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 60
@@ -947,6 +957,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
+          # Both are empty on the Linux row, so the action installs its
+          # default release and checks that installer against its own hash.
+          install_url: ${{ matrix.nix_installer }}
+          install_sha256: ${{ matrix.nix_installer_sha256 }}
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: Evaluate all supported Nix systems
