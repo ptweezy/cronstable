@@ -311,8 +311,8 @@ resolves initializes it. After that, Sentry receives:
 - The request that a web listener is handling when an event is captured,
   for a listener that started after the client was initialized: the URL,
   the query string, the method, the client address, and the headers, with
-  the values of `Authorization` and `Cookie` filtered. The event holds no
-  request body.
+  the values of `Authorization`, `Cookie`, `X-Forwarded-For`, and
+  `X-Real-IP` filtered. The event holds no request body.
 
 ## Shell reporter
 

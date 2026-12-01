@@ -888,6 +888,41 @@ class Reporter:
         raise NotImplementedError  # pragma: no cover
 
 
+def _sentry_sdk3_options() -> dict[str, Any]:
+    """Return the sentry-sdk 3 options that send what sentry-sdk 2 sends.
+
+    sentry-sdk 3 has no include_local_variables option, and several of its
+    defaults differ from those of sentry-sdk 2. With these options, events
+    carry no frame variables, HTTP bodies, or X-Forwarded-For and X-Real-IP
+    headers, and a message carries no stack trace. Log records at ERROR and
+    above become events, and records at INFO and above become breadcrumbs,
+    with no Sentry logs. The header terms come from the sentry-sdk 3
+    migration guide.
+    """
+    from sentry_sdk.integrations.logging import LoggingIntegration
+
+    return {
+        "attach_stacktrace": False,
+        "data_collection": {
+            "stack_frame_variables": False,
+            "http_bodies": [],
+            "http_headers": {
+                "request": {
+                    "mode": "denylist",
+                    "terms": ["forwarded", "-ip", "remote-", "via", "-user"],
+                },
+            },
+        },
+        "integrations": [
+            LoggingIntegration(
+                level=None,
+                event_level=logging.ERROR,
+                breadcrumb_level=logging.INFO,
+            ),
+        ],
+    }
+
+
 class SentryReporter(Reporter):
     def __init__(self) -> None:
         # Remember the last (dsn, environment, value limit) we initialized
@@ -914,6 +949,7 @@ class SentryReporter(Reporter):
         # Imported past the early returns so the sentry_sdk import cost is
         # paid only when a job actually reports to Sentry.
         import sentry_sdk
+        from sentry_sdk.consts import DEFAULT_OPTIONS
 
         # template_vars is rebuilt on every property access, so one read
         # serves the body render and every fingerprint line
@@ -927,12 +963,14 @@ class SentryReporter(Reporter):
 
         # The SDK client is process-wide and turns every error-level log
         # record of the daemon into an event. The reporter keeps frame
-        # local variables (run parameter values, the child environment)
-        # and HTTP request bodies out of those events.
-        kwargs: dict[str, Any] = {
-            "include_local_variables": False,
-            "max_request_body_size": "never",
-        }
+        # local variables (run parameter values, the child environment),
+        # HTTP request bodies, and the proxy headers that carry client
+        # addresses out of those events.
+        kwargs: dict[str, Any] = {"max_request_body_size": "never"}
+        if "include_local_variables" in DEFAULT_OPTIONS:
+            kwargs["include_local_variables"] = False
+        else:
+            kwargs.update(_sentry_sdk3_options())
         if config.get("maxStringLength"):
             kwargs["max_value_length"] = config["maxStringLength"]
         if config.get("environment"):
