@@ -3,7 +3,7 @@
 # and docker/images.toml, then regenerate. The generator keeps the digest on
 # each FROM line, so Dependabot updates a base image in this file.
 
-FROM registry.access.redhat.com/ubi10/ubi:latest@sha256:ac0dfc55048609de3659a310b79205c0252588a85e0e43cf5a39d4a59bee7a40 AS builder
+FROM registry.access.redhat.com/ubi10/ubi:latest@sha256:63cb75cb0df7775e722843be050ed2cbd8dd8871d15dfd759b8c5014a42f62f0 AS builder
 WORKDIR /src
 # Expensive dependency layers precede VERSION and the source COPY.
 # CI refreshes them on releases; ordinary commits reuse them.
@@ -61,7 +61,7 @@ RUN set -eux; \
 RUN /opt/venv/bin/pip uninstall -y pip || true
 
 # Runtime packages must match the builder interpreter and shared libraries.
-FROM registry.access.redhat.com/ubi10/ubi-minimal:latest@sha256:efc1809513c1aa04dd47391d475daef594d386c9f7400a2d35ec0e8a3a25f257
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest@sha256:aebb7daff686a9f738ef94f0727a933de3280ecece334b0c235bbeffe8824332
 LABEL org.opencontainers.image.title="cronstable" \
       org.opencontainers.image.description="A job scheduler with retries, alerts, saved run history, workflows, and dashboards for single machines and clusters (RHEL/UBI 10)." \
       org.opencontainers.image.source="https://github.com/ptweezy/cronstable" \
