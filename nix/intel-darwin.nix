@@ -9,6 +9,20 @@
   packages,
 }:
 let
+  # Hydra's Intel macOS build of these packages failed, so the binary cache
+  # has no copy. CI then builds them on every run and reruns their upstream
+  # suites, whose timing tests (sentry-sdk's profiler tests, for example)
+  # sometimes fail on slow runners. Build and import-check them like a
+  # backport. Remove a name once Hydra's nixpkgs-26.05-darwin job
+  # python313Packages.<name>.x86_64-darwin succeeds.
+  uncached = [ "sentry-sdk" ];
+  current =
+    name:
+    if builtins.elem name uncached then
+      packages.${name}.overridePythonAttrs { doCheck = false; }
+    else
+      packages.${name};
+
   backport =
     requirement:
     let
@@ -26,7 +40,7 @@ let
       inherit name;
       value =
         if pkgs.lib.versionAtLeast packages.${name}.version floor then
-          packages.${name}
+          current name
         else
           backported;
     };
