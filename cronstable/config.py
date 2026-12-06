@@ -995,9 +995,13 @@ _job_defaults_common = {
         }
     ),
     Opt("timezone"): Str(),
+    # Every failsWhen and retry key is optional.  mergedicts fills a key that
+    # a block leaves out from the block it inherits, and that chain starts at
+    # DEFAULT_CONFIG, which holds every key.  A JobConfig therefore always
+    # carries all four keys of each map.
     Opt("failsWhen"): Map(
         {
-            "producesStdout": Bool(),
+            Opt("producesStdout"): Bool(),
             Opt("producesStderr"): Bool(),
             Opt("nonzeroReturn"): Bool(),
             Opt("always"): Bool(),
@@ -1007,10 +1011,10 @@ _job_defaults_common = {
         {
             Opt("retry"): Map(
                 {
-                    "maximumRetries": Int(),
-                    "initialDelay": Float(),
-                    "maximumDelay": Float(),
-                    "backoffMultiplier": Float(),
+                    Opt("maximumRetries"): Int(),
+                    Opt("initialDelay"): Float(),
+                    Opt("maximumDelay"): Float(),
+                    Opt("backoffMultiplier"): Float(),
                 }
             ),
             Opt("report"): _report_schema,

@@ -1688,6 +1688,325 @@ def test_nan_rejected_on_float_ranges(snippet, message):
     assert message in str(exc.value)
 
 
+# --- partial failsWhen and onFailure.retry blocks ---------------------------
+#
+# Every key of the two maps is optional.  A block takes each key it leaves
+# out from the block it inherits: DEFAULT_CONFIG, then the `defaults:` blocks
+# on the way to the job.
+
+_FAILS_WHEN_DEFAULTS = DEFAULT_CONFIG["failsWhen"]
+_RETRY_DEFAULTS = DEFAULT_CONFIG["onFailure"]["retry"]
+
+
+def _block_job(snippet, defaults=""):
+    conf = config.parse_config_string(
+        defaults + "jobs:\n"
+        "  - name: test\n"
+        "    command: foo\n"
+        '    schedule: "* * * * *"\n' + snippet,
+        "",
+    )
+    (job,) = conf.jobs
+    return job
+
+
+@pytest.mark.parametrize(
+    "key, text, value",
+    [
+        ("producesStdout", "true", True),
+        ("producesStderr", "false", False),
+        ("nonzeroReturn", "false", False),
+        ("always", "true", True),
+    ],
+)
+def test_fails_when_block_with_one_key_takes_the_other_defaults(
+    key, text, value
+):
+    job = _block_job("    failsWhen:\n      {}: {}\n".format(key, text))
+    assert job.failsWhen == dict(_FAILS_WHEN_DEFAULTS, **{key: value})
+    # the block set the key away from its default, on the job alone
+    assert _FAILS_WHEN_DEFAULTS[key] is not value
+
+
+@pytest.mark.parametrize(
+    "key, text, value",
+    [
+        ("maximumRetries", "3", 3),
+        ("initialDelay", "5", 5.0),
+        ("maximumDelay", "60", 60.0),
+        ("backoffMultiplier", "1.5", 1.5),
+    ],
+)
+def test_retry_block_with_one_key_takes_the_other_defaults(key, text, value):
+    job = _block_job(
+        "    onFailure:\n      retry:\n        {}: {}\n".format(key, text)
+    )
+    assert job.onFailure["retry"] == dict(_RETRY_DEFAULTS, **{key: value})
+    # the block set the key away from its default, on the job alone
+    assert _RETRY_DEFAULTS[key] != value
+    assert job.onFailure["report"] == DEFAULT_CONFIG["onFailure"]["report"]
+
+
+def test_partial_blocks_merge_key_by_key_from_defaults_to_job():
+    conf = config.parse_config_string(
+        """
+defaults:
+  failsWhen:
+    producesStderr: false
+  onFailure:
+    retry:
+      maximumRetries: 3
+      maximumDelay: 60
+
+jobs:
+  - name: inherits
+    command: foo
+    schedule: "* * * * *"
+  - name: overrides
+    command: foo
+    schedule: "* * * * *"
+    failsWhen:
+      nonzeroReturn: false
+    onFailure:
+      retry:
+        maximumDelay: 30
+        backoffMultiplier: 3
+""",
+        "",
+    )
+    jobs = {job.name: job for job in conf.jobs}
+    inherited_fails_when = {
+        "producesStdout": False,
+        "producesStderr": False,
+        "nonzeroReturn": True,
+        "always": False,
+    }
+    inherited_retry = {
+        "maximumRetries": 3,
+        "initialDelay": 1,
+        "maximumDelay": 60,
+        "backoffMultiplier": 2,
+    }
+    assert jobs["inherits"].failsWhen == inherited_fails_when
+    assert jobs["inherits"].onFailure["retry"] == inherited_retry
+    assert conf.job_defaults["failsWhen"] == inherited_fails_when
+    assert conf.job_defaults["onFailure"]["retry"] == inherited_retry
+    assert jobs["overrides"].failsWhen == dict(
+        inherited_fails_when, nonzeroReturn=False
+    )
+    assert jobs["overrides"].onFailure["retry"] == dict(
+        inherited_retry, maximumDelay=30, backoffMultiplier=3
+    )
+
+
+def test_partial_blocks_merge_key_by_key_through_an_include(tmp_path):
+    (tmp_path / "shared.yaml").write_text(
+        "defaults:\n"
+        "  failsWhen:\n"
+        "    producesStderr: false\n"
+        "  onFailure:\n"
+        "    retry:\n"
+        "      maximumRetries: 3\n"
+        "jobs:\n"
+        "  - name: included\n"
+        "    command: echo x\n"
+        '    schedule: "0 3 * * *"\n'
+        "    failsWhen:\n"
+        "      always: true\n"
+        "    onFailure:\n"
+        "      retry:\n"
+        "        initialDelay: 5\n"
+    )
+    entry = tmp_path / "main.yaml"
+    entry.write_text(
+        "include:\n"
+        "  - shared.yaml\n"
+        "defaults:\n"
+        "  failsWhen:\n"
+        "    producesStdout: true\n"
+        "  onFailure:\n"
+        "    retry:\n"
+        "      maximumDelay: 60\n"
+        "jobs:\n"
+        "  - name: inline\n"
+        "    command: echo x\n"
+        '    schedule: "0 3 * * *"\n'
+        "    onFailure:\n"
+        "      retry:\n"
+        "        backoffMultiplier: 3\n"
+    )
+    jobs = {job.name: job for job in config.parse_config(str(entry)).jobs}
+    # a job of the included file takes that file's defaults and no others
+    assert jobs["included"].failsWhen == {
+        "producesStdout": False,
+        "producesStderr": False,
+        "nonzeroReturn": True,
+        "always": True,
+    }
+    assert jobs["included"].onFailure["retry"] == {
+        "maximumRetries": 3,
+        "initialDelay": 5,
+        "maximumDelay": 300,
+        "backoffMultiplier": 2,
+    }
+    # the inline job's retry block takes one key from each layer: the
+    # included file, the built-in defaults, this file's `defaults:`, and
+    # the job
+    assert jobs["inline"].onFailure["retry"] == {
+        "maximumRetries": 3,
+        "initialDelay": 1,
+        "maximumDelay": 60,
+        "backoffMultiplier": 3,
+    }
+    assert jobs["inline"].failsWhen == {
+        "producesStdout": True,
+        "producesStderr": False,
+        "nonzeroReturn": True,
+        "always": False,
+    }
+
+
+_PARTIAL_DAG = """
+defaults:
+  failsWhen:
+    producesStderr: false
+  onFailure:
+    retry:
+      maximumRetries: 3
+
+dags:
+  - name: pipe
+    schedule: "* * * * *"
+    tasks:
+      - id: a
+        command: foo
+      - id: b
+        command: bar
+        dependsOn:
+          - a
+        failsWhen:
+          nonzeroReturn: false
+"""
+
+# _PARTIAL_DAG with every failsWhen and retry key written out
+_SPELLED_OUT_DAG = """
+defaults:
+  failsWhen:
+    producesStdout: false
+    producesStderr: false
+    nonzeroReturn: true
+    always: false
+  onFailure:
+    retry:
+      maximumRetries: 3
+      initialDelay: 1
+      maximumDelay: 300
+      backoffMultiplier: 2
+
+dags:
+  - name: pipe
+    schedule: "* * * * *"
+    tasks:
+      - id: a
+        command: foo
+      - id: b
+        command: bar
+        dependsOn:
+          - a
+        failsWhen:
+          producesStdout: false
+          producesStderr: false
+          nonzeroReturn: false
+          always: false
+"""
+
+
+def test_partial_fails_when_reaches_dag_task_templates():
+    # failsWhen is a launch key: a task takes `defaults:` and may set its own
+    (dag_config,) = config.parse_config_string(_PARTIAL_DAG, "").dags
+    templates = dag_config.task_templates
+    assert templates["a"].failsWhen == {
+        "producesStdout": False,
+        "producesStderr": False,
+        "nonzeroReturn": True,
+        "always": False,
+    }
+    assert templates["b"].failsWhen == {
+        "producesStdout": False,
+        "producesStderr": False,
+        "nonzeroReturn": False,
+        "always": False,
+    }
+    # a task has no retry key of its own, so its template holds the block
+    # that `defaults:` left
+    for template in templates.values():
+        assert template.onFailure["retry"] == {
+            "maximumRetries": 3,
+            "initialDelay": 1,
+            "maximumDelay": 300,
+            "backoffMultiplier": 2,
+        }
+    # the schedule job stays on the built-in defaults
+    assert dag_config.schedule_job.failsWhen == _FAILS_WHEN_DEFAULTS
+    assert dag_config.schedule_job.onFailure["retry"] == _RETRY_DEFAULTS
+
+
+def test_partial_fails_when_keeps_the_dag_recovery_revision():
+    from cronstable import recovery
+
+    (partial,) = config.parse_config_string(_PARTIAL_DAG, "").dags
+    (spelled_out,) = config.parse_config_string(_SPELLED_OUT_DAG, "").dags
+    assert recovery.configuration_revision(
+        partial
+    ) == recovery.configuration_revision(spelled_out)
+
+
+@pytest.mark.parametrize(
+    "line, message",
+    [
+        ("maximumRetries: -2", "onFailure.retry.maximumRetries must be >= -1"),
+        ("initialDelay: -1", "onFailure.retry.initialDelay must be >= 0"),
+        ("initialDelay: .nan", "onFailure.retry.initialDelay must be >= 0"),
+        ("maximumDelay: 0", "onFailure.retry.maximumDelay must be > 0"),
+        (
+            "backoffMultiplier: 0",
+            "onFailure.retry.backoffMultiplier must be > 0",
+        ),
+    ],
+    ids=[
+        "maximumRetries",
+        "initialDelay",
+        "initialDelay-nan",
+        "maximumDelay",
+        "backoffMultiplier",
+    ],
+)
+def test_partial_retry_block_is_range_checked(line, message):
+    with pytest.raises(ConfigError) as exc:
+        _block_job("    onFailure:\n      retry:\n        " + line + "\n")
+    assert str(exc.value) == "Job test: " + message
+
+
+def test_partial_retry_block_is_range_checked_after_the_merge():
+    # the value out of range comes from `defaults:`, and the job's own block
+    # leaves that key out
+    defaults = "defaults:\n  onFailure:\n    retry:\n      maximumDelay: 0\n"
+    with pytest.raises(ConfigError) as exc:
+        _block_job(
+            "    onFailure:\n      retry:\n        maximumRetries: 3\n",
+            defaults=defaults,
+        )
+    assert str(exc.value) == (
+        "Job test: onFailure.retry.maximumDelay must be > 0"
+    )
+    # a job that sets the key itself replaces the inherited value
+    job = _block_job(
+        "    onFailure:\n      retry:\n        maximumDelay: 30\n",
+        defaults=defaults,
+    )
+    assert job.onFailure["retry"] == dict(_RETRY_DEFAULTS, maximumDelay=30)
+
+
 def test_sentry_fingerprint_override_replaces():
     # a job that supplies its own sentry fingerprint must replace the default
     # entirely, not have the three default entries prepended to it.

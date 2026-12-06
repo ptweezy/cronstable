@@ -348,9 +348,9 @@ captured, and they also fire when output was *discarded* (`saveLimit: 0` still c
 discarded lines as output).
 
 **Fix.** Adjust `failsWhen`. To stop stderr from marking a job failed, set
-`producesStderr: false`. `producesStdout` is the only required key in the `failsWhen`
-map (strictyaml-required); the other three are optional and take the table's
-defaults. See
+`producesStderr: false`. Every key in the `failsWhen` map is optional, so the
+block can hold that one key. The other three keys keep the values the job
+inherits: the table's defaults, or the values from a `defaults:` block. See
 [failure detection and retries](Failure-Detection-and-Retries).
 
 ### A job's `priority` does not take effect on POSIX

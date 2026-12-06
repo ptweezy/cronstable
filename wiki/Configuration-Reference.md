@@ -624,9 +624,11 @@ Approval gates reject pools. See [resource pools](Resource-Pools).
 
 ### Command failure rules
 
-`failsWhen` determines when a completed run is treated as a failure. In the
-strictyaml schema only `producesStdout` is a required key inside `failsWhen`.
-The others are optional. The `DEFAULT_CONFIG` defaults are:
+`failsWhen` determines when a completed run is treated as a failure. Every key
+inside `failsWhen` is optional. A `failsWhen` block merges key by key over the
+block the job inherits, so a key that the block omits keeps the value from a
+`defaults:` block that sets it, or else its `DEFAULT_CONFIG` default. The
+`DEFAULT_CONFIG` defaults are:
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -635,16 +637,15 @@ The others are optional. The `DEFAULT_CONFIG` defaults are:
 | `failsWhen.nonzeroReturn` | `Bool` | `true` | Fail if the process exits with a nonzero return code. |
 | `failsWhen.always` | `Bool` | `false` | Fail whenever the process exits, regardless of output or return code. |
 
+The following job sets one key and keeps the defaults of the other three:
+
 ```yaml
 jobs:
   - name: example
     command: echo "hi"
     schedule: "* * * * *"
     failsWhen:
-      producesStdout: false
-      producesStderr: true
-      nonzeroReturn: true
-      always: false
+      producesStderr: false
 ```
 
 See [failure detection and retries](Failure-Detection-and-Retries).
@@ -666,9 +667,10 @@ blocks all share the same `_report_schema` and the same `_REPORT_DEFAULTS`
 | `onPermanentFailure.report` | `_report_schema` | defaults later | Reporters fired only after all retries are exhausted. |
 | `onSuccess.report` | `_report_schema` | defaults later | Reporters fired on a successful run. |
 
-When a `retry` block is present, the strictyaml schema requires all four keys
-inside `onFailure.retry`: `maximumRetries`, `initialDelay`, `maximumDelay`, and
-`backoffMultiplier`. See
+Every key inside `onFailure.retry` is optional. A `retry` block merges key by
+key over the block the job inherits, as a `failsWhen` block does, so a `retry`
+block that sets only `maximumRetries` keeps the inherited `initialDelay`,
+`maximumDelay`, and `backoffMultiplier`. See
 [failure detection and retries](Failure-Detection-and-Retries).
 
 [Reporting (mail, Sentry, shell, webhook)](Reporting) covers the `report`

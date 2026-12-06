@@ -19,7 +19,12 @@ A failure triggers `onFailure` reporting. If a retry is configured and not yet e
 | `nonzeroReturn` | Bool | `true` | If true, an exit code other than `0` marks the run as failed. |
 | `always` | Bool | `false` | If true, the run always counts as failed, regardless of exit code or output. |
 
-In the strictyaml schema (`cronstable/config.py`), a `failsWhen` map requires only `producesStdout`. `producesStderr`, `nonzeroReturn`, and `always` are `Opt(...)`. Defaults come from `DEFAULT_CONFIG["failsWhen"]` and are merged in before a `failsWhen` block is applied, so a partial `failsWhen` block inherits the defaults for the keys it omits.
+In the strictyaml schema (`cronstable/config.py`), every key of a `failsWhen` map is `Opt(...)`. Defaults come from `DEFAULT_CONFIG["failsWhen"]` and are merged in before a `failsWhen` block is applied, so a partial `failsWhen` block inherits the defaults for the keys it omits. A `defaults:` block merges the same way: a job's `failsWhen` block overrides the keys it sets and inherits the others from `defaults:`. For example, the following block stops stderr output from failing a run and keeps the inherited value of each other key:
+
+```yaml
+failsWhen:
+  producesStderr: false
+```
 
 Output detection considers both retained and discarded lines. A stream counts as nonempty if it has saved content *or* if any lines were discarded (`saveLimit` exhausted, or `saveLimit: 0`). For how `captureStdout`/`captureStderr` and `saveLimit` govern what is captured, see [output capturing](Output-Capturing).
 
@@ -75,9 +80,17 @@ Retry state is kept in memory by default, so restarting the daemon discards pend
 | `maximumDelay` | Float | `300` | Upper bound in seconds on the backoff delay |
 | `backoffMultiplier` | Float | `2` | Factor the delay is multiplied by after each retry |
 
-In the schema, a `retry` map requires all four keys (no `Opt(...)`), but the `retry` map as a whole is optional, and the preceding `DEFAULT_CONFIG` values are merged in, so a job that omits `retry` entirely gets these defaults. If you do supply a `retry` map, strictyaml requires all four keys, and a partial `retry` block is a validation error.
+In the schema, the `retry` map and each of its four keys are optional (`Opt(...)`). The preceding `DEFAULT_CONFIG` values are merged in before a `retry` block is applied, so a job that omits `retry` gets these defaults, and a partial `retry` block inherits the defaults for the keys it omits. A `defaults:` block merges the same way: a job's `retry` block overrides the keys it sets and inherits the others from `defaults:`. For example, the following block retries a failed run up to three times. The delays keep their defaults, so the retries wait 1, 2, and 4 seconds:
 
-`JobConfig._validate_numeric_ranges` validates the numeric ranges and raises `ConfigError` on violation:
+```yaml
+onFailure:
+  retry:
+    maximumRetries: 3
+```
+
+`maximumRetries` is inherited like the other keys. A block that sets only delays retries a failed run only when a `defaults:` block sets a nonzero `maximumRetries`, because the built-in default of `0` disables retrying.
+
+`JobConfig._validate_numeric_ranges` validates the numeric ranges of the merged block, so it also checks the keys that a partial block inherits, and raises `ConfigError` on violation:
 
 - `maximumRetries >= -1`
 - `initialDelay >= 0`

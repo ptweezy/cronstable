@@ -1,5 +1,14 @@
 # History
 
+## 1.2.77
+
+- Every key of a `failsWhen` block and of an `onFailure.retry` block is
+  optional. A block takes each key it leaves out from a `defaults:` block,
+  or from the built-in default when no `defaults:` block sets that key. For
+  example, `failsWhen` can hold only `producesStderr: false`, and `retry`
+  only `maximumRetries: 3`. A job has the same job-set ID whether a block
+  leaves a key out or sets it to the value the job would inherit.
+
 ## 1.2.76
 
 - The `-fedora` image is built on Fedora 45 and runs Python 3.15.

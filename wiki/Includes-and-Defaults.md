@@ -184,6 +184,11 @@ first row says. A bare `resourceLimits:` is a schema error, so it cannot clear
 an inherited map; to lift an inherited cap, set it to `max` (see
 [resource limits](Resource-Limits#inheriting-and-lifting-caps)).
 
+The `failsWhen` and `onFailure.retry` maps merge the same way, and every key
+of each is optional. A `defaults` block or a job sets only the keys it
+changes, and each key it omits keeps its inherited value (see
+[failure detection and retries](Failure-Detection-and-Retries)).
+
 ### `environment` merges by key
 
 `environment` is a list of `{key, value}` mappings. When a job and a default
