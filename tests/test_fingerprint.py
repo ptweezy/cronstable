@@ -714,6 +714,50 @@ def test_equivalent_resource_limit_spellings_share_an_identity(body):
     )
 
 
+def _exit_codes_yaml(*codes):
+    return job_yaml(
+        "a",
+        extra="    successExitCodes:\n"
+        + "".join("      - {}\n".format(code) for code in codes),
+    )
+
+
+def test_success_exit_codes_enter_identity_only_when_set():
+    # The codes decide which runs fail, so replicas that disagree on them
+    # show as drift, like failsWhen.
+    plain = job_yaml("a")
+    accepting = _exit_codes_yaml(0, 1)
+    (job,) = _jobs(accepting)
+    assert canonical_job(job)["successExitCodes"] == [0, 1]
+    (plain_job,) = _jobs(plain)
+    assert "successExitCodes" not in canonical_job(plain_job)
+    assert _id(accepting) != _id(plain)
+    # every code is identity, and so is a list that leaves 0 out
+    ids = [
+        _id(plain),
+        _id(accepting),
+        _id(_exit_codes_yaml(0, 2)),
+        _id(_exit_codes_yaml(1)),
+    ]
+    assert len(set(ids)) == 4
+
+    # But only when set. Writing the default list longhand hashes the same
+    # as saying nothing, so a job that sets no list keeps its digest.
+    assert _id(_exit_codes_yaml(0)) == _id(plain)
+    assert job_digest(_jobs(_exit_codes_yaml(0))[0]) == job_digest(plain_job)
+
+
+def test_equivalent_success_exit_code_spellings_share_an_identity():
+    accepting = _exit_codes_yaml(0, 1)
+    # the order of the codes and a repeated code are spelling
+    assert _id(_exit_codes_yaml(1, 0, 1)) == _id(accepting)
+    # and so is where the list is written
+    via_defaults = (
+        "\ndefaults:\n  successExitCodes:\n    - 0\n    - 1" + job_yaml("a")
+    )
+    assert _id(via_defaults) == _id(accepting)
+
+
 _IDENTITY_BASE = job_yaml(
     "a",
     extra=(

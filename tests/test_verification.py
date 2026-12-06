@@ -40,6 +40,30 @@ async def test_failed_command_skips_verification(tmp_path):
     assert not output.exists()
 
 
+async def test_command_that_exits_with_an_accepted_code_is_verified():
+    # successExitCodes judges the command; the check passes on 0 alone
+    run = job("exit(1)", "pass")
+    run.config.successExitCodes = (1,)
+    await run.start()
+    await run.wait()
+    assert run.retcode == 1
+    assert not run.failed
+    assert run.verification["outcome"] == "success"
+    assert run.verification["exit_code"] == 0
+
+
+async def test_verification_fails_on_a_code_the_command_may_exit_with():
+    run = job("exit(1)", "exit(1)")
+    run.config.successExitCodes = (0, 1)
+    await run.start()
+    await run.wait()
+    assert run.retcode == 1
+    assert run.failed
+    assert "verification failed" in run.fail_reason
+    assert run.verification["exit_code"] == 1
+    assert run.verification["fail_reason"] == "command exited with code 1"
+
+
 async def test_verifier_inherits_working_directory_and_environment(tmp_path):
     run = job(
         "from pathlib import Path; Path('result').write_text('done')",

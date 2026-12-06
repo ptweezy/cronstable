@@ -1178,6 +1178,39 @@ def test_recovery_preview_lists_the_branch_that_stays_skipped(
             )
 
 
+def test_task_that_succeeds_with_a_nonzero_code_reads_as_a_success(
+    browser, tmp_path
+):
+    dag = {
+        "name": "sync",
+        "tasks": [
+            {
+                "id": "copy",
+                "command": _py("import sys; sys.exit(1)"),
+                "successExitCodes": [0, 1],
+            },
+            {"id": "report", "dependsOn": ["copy"], "command": _py("pass")},
+        ],
+    }
+    with e2e.Daemon(tmp_path, dags=[dag]) as daemon:
+        run_key = daemon.trigger_dag("sync")
+        run = daemon.wait_dag_state("sync", run_key, "success")
+        assert run["tasks"]["copy"]["exitCode"] == 1
+        with e2e.open_page(browser, daemon.url) as page:
+            _open_dag(page, "sync")
+            page.wait_for_selector("#dgRuns tr.dagrun.active")
+            _tab(page, "tasks")
+            _wait_task_state(page, "report", "success")
+            assert _task_states(page) == {
+                "copy": "success",
+                "report": "success",
+            }
+            chip = "#dgTasks tbody tr:nth-child(1) .exit"
+            # the chip keeps the code and takes the color of a passing task
+            assert page.inner_text(chip) == "1"
+            assert page.get_attribute(chip, "class") == "exit zero"
+
+
 # --------------------------------------------------------------------------
 # run parameters: the form, its field errors, the run drawer, the scope
 # --------------------------------------------------------------------------

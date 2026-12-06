@@ -8,6 +8,26 @@
   example, `failsWhen` can hold only `producesStderr: false`, and `retry`
   only `maximumRetries: 3`. A job has the same job-set ID whether a block
   leaves a key out or sets it to the value the job would inherit.
+- Jobs and workflow tasks can list the exit codes that count as success in
+  `successExitCodes`, for programs that exit nonzero after a run that worked,
+  such as `robocopy` (`0` to `7`), `grep` (`1`), and `rsync` (`24`). A code
+  in the list passes the `failsWhen.nonzeroReturn` test, and any other code
+  fails the run with a reason that names the accepted codes. Each code is
+  from `0` to `255`. The list is exact, so a list without `0` makes a clean
+  exit a failure, and a job's list replaces the one it inherits from
+  `defaults:`.
+- A listed code passes only for a command that started and exited by
+  itself. A command that can't start, a run that `executionTimeout` ends, a
+  canceled run, and a run killed at its memory cap or by a signal never
+  become a success through the list. A list that holds `126` or `127` logs a
+  warning at load, because a shell returns those codes for a command it
+  can't run. On a workflow task, a code listed in both `skipExitCodes` and
+  `successExitCodes` is a configuration error.
+- A run that succeeds with a nonzero exit code is recorded as a success
+  with that code, and the web dashboard shows its exit-code badge in green.
+  The list is part of the job-set ID and of a workflow's recovery revision
+  only when it differs from the default, so a job or workflow that doesn't
+  set it keeps both.
 
 ## 1.2.76
 

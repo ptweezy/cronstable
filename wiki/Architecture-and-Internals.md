@@ -1014,7 +1014,9 @@ calls `await running_job.start()`, and registers the instance with
    [cancellation and killTimeout](Concurrency-and-Timeouts#cancellation-and-killtimeout).
 
 5. **Failure classification.** `fail_reason` is a property evaluated against
-   `failsWhen`: `always`, then `nonzeroReturn` (`retcode != 0`), then
+   `failsWhen`: `always`, then `nonzeroReturn` (an exit code that the job's
+   `successExitCodes` leaves out, or any nonzero code of a run that
+   cronstable terminated or that never started), then
    `producesStdout`/`producesStderr` (true when captured output is nonempty
    *or* lines were discarded). `failed` is `fail_reason is not None`. Ahead of
    all of these comes `limits_record.failure`: a run refused under

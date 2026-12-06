@@ -333,7 +333,7 @@ them.
 | --------------- | ---- | ------- | --------------------------------------------------- |
 | `producesStdout`| Bool | `false` | Any captured stdout marks the job failed            |
 | `producesStderr`| Bool | `true`  | Any captured stderr marks the job failed            |
-| `nonzeroReturn` | Bool | `true`  | A nonzero exit code marks the job failed            |
+| `nonzeroReturn` | Bool | `true`  | An exit code outside `successExitCodes` (by default, any nonzero code) marks the job failed |
 | `always`        | Bool | `false` | The job is always considered failed when it exits   |
 
 A job whose command cannot be launched at all is reported as an ordinary failure with
@@ -350,8 +350,29 @@ discarded lines as output).
 **Fix.** Adjust `failsWhen`. To stop stderr from marking a job failed, set
 `producesStderr: false`. Every key in the `failsWhen` map is optional, so the
 block can hold that one key. The other three keys keep the values the job
-inherits: the table's defaults, or the values from a `defaults:` block. See
-[failure detection and retries](Failure-Detection-and-Retries).
+inherits: the table's defaults, or the values from a `defaults:` block.
+
+For a program that exits with a nonzero code after a run that worked, such as
+`grep` with no match (`1`), `rsync` with a vanished source file (`24`), or
+`robocopy` after a copy (`1`), list the codes that mean success in
+`successExitCodes`:
+
+```yaml
+jobs:
+  - name: scan-log
+    command: grep -c ERROR /var/log/app.log
+    schedule: "*/15 * * * *"
+    successExitCodes:
+      - 0
+      - 1
+```
+
+Any other exit code still fails the run, and the reason names the accepted
+codes: `command exited with code 2 (successExitCodes accepts 0, 1)`. The list
+is exact, so keep `0` in it unless a clean exit is a failure for the job.
+Prefer the list to `nonzeroReturn: false`, which stops every exit code from
+failing the run. See
+[failure detection and retries](Failure-Detection-and-Retries#success-exit-codes).
 
 ### A job's `priority` does not take effect on POSIX
 

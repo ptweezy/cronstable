@@ -55,6 +55,7 @@ from cronstable.config import (
     DEFAULT_EVENTLOG_REPORT,
     DEFAULT_PUSH_REPORT,
     DEFAULT_REPORT_SHELL_TIMEOUT,
+    DEFAULT_SUCCESS_EXIT_CODES,
     JOB_SCALAR_FIELDS,
     JobConfig,
     schedule_object_to_crontab,
@@ -384,6 +385,10 @@ def canonical_job(
         value = getattr(job, name)
         if value != default:
             out[name] = value
+    if job.successExitCodes != DEFAULT_SUCCESS_EXIT_CODES:
+        # ordered and without duplicates (see JobConfig), so two spellings
+        # of one set of codes hash alike
+        out["successExitCodes"] = list(job.successExitCodes)
     if job.verify is not None:
         out["verify"] = job.verify
     if job.pool is not None:

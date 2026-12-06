@@ -571,6 +571,11 @@ DEFAULT_EVENTLOG_REPORT = {
     "includeOutput": False,
 }
 
+# The successExitCodes of a job that sets none, as JobConfig holds them.
+# Named for the same fingerprint reason: cronstable.fingerprint leaves the
+# key out of a job's canonical form while it equals this default.
+DEFAULT_SUCCESS_EXIT_CODES: tuple[int, ...] = (0,)
+
 _REPORT_DEFAULTS = {
     "sentry": {
         "dsn": {"value": None, "fromFile": None, "fromEnvVar": None},
@@ -727,6 +732,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "nonzeroReturn": True,
         "always": False,
     },
+    # the exit codes that pass failsWhen.nonzeroReturn (see
+    # JobConfig.successExitCodes)
+    "successExitCodes": list(DEFAULT_SUCCESS_EXIT_CODES),
     "onFailure": {
         "retry": {
             "maximumRetries": 0,
@@ -1007,6 +1015,9 @@ _job_defaults_common = {
             Opt("always"): Bool(),
         }
     ),
+    # JobConfig checks the range. A job's list replaces an inherited one
+    # (see _merge_lists).
+    Opt("successExitCodes"): Seq(Int()),
     Opt("onFailure"): Map(
         {
             Opt("retry"): Map(
@@ -1108,6 +1119,7 @@ _DAG_TASK_LAUNCH_KEYS = frozenset(
         "maxLineLength",
         "streamPrefix",
         "failsWhen",
+        "successExitCodes",
         "executionTimeout",
         "killTimeout",
         "priority",
@@ -1752,7 +1764,7 @@ def limits_supported_os() -> bool:
 def _merge_lists(key: str, base: list, override: list) -> list:
     """Combine two list values under the defaults-merge rules.
 
-    Most lists concatenate (defaults first, override appended), with three
+    Most lists concatenate (defaults first, override appended), with four
     key-specific exceptions:
 
     - ``environment`` is a list of ``{key, value}``: merge by variable name
@@ -1765,6 +1777,10 @@ def _merge_lists(key: str, base: list, override: list) -> list:
       block) that supplies its own fingerprint must override the default
       entirely; concatenation would silently prepend the three default
       entries, making custom Sentry issue grouping impossible.
+    - ``successExitCodes`` is replace-not-append: the list is exact, so a
+      job's list takes the place of an inherited one. Concatenation would
+      keep the default ``0`` in every list, and a job could never drop a
+      code that its ``defaults:`` block accepts.
     """
     if key == "environment":
         by_name = {entry["key"]: entry["value"] for entry in base}
@@ -1776,7 +1792,7 @@ def _merge_lists(key: str, base: list, override: list) -> list:
         for entry in override:
             by_name[entry["name"]] = entry
         return list(by_name.values())
-    if key == "fingerprint":
+    if key in ("fingerprint", "successExitCodes"):
         return override
     return base + override
 
@@ -1961,6 +1977,7 @@ class JobConfig:
         "enabled",
         "timezone",
         "failsWhen",
+        "successExitCodes",
         "onFailure",
         "onPermanentFailure",
         "onSuccess",
@@ -2071,6 +2088,12 @@ class JobConfig:
             )
 
         self.failsWhen = config.pop("failsWhen")
+        # The exit codes that pass failsWhen.nonzeroReturn, ordered and
+        # without duplicates. The job-set ID reads them only when they
+        # differ from the default (see cronstable.fingerprint.canonical_job).
+        self.successExitCodes: tuple[int, ...] = (
+            self._validate_success_exit_codes(config.pop("successExitCodes"))
+        )
         self.verify = config.pop("verify")
         self.pool = config.pop("pool")
         self.poolSlots = config.pop("poolSlots")
@@ -2532,6 +2555,29 @@ class JobConfig:
         """
         return ConfigError("Job {}: {}".format(self.name, message))
 
+    def _validate_success_exit_codes(
+        self, codes: list[int]
+    ) -> tuple[int, ...]:
+        """``successExitCodes`` range-checked, ordered, and deduplicated.
+
+        Two spellings of one set of codes give the same tuple, so they
+        compare equal in the job-set ID and in a DAG's recovery revision.
+        """
+        if codes == [0]:
+            # the default, which most jobs hold: they share one tuple
+            return DEFAULT_SUCCESS_EXIT_CODES
+        if not codes:
+            raise self._reject(
+                "successExitCodes must list at least one exit code"
+            )
+        bad = sorted({c for c in codes if not 0 <= c <= 255})
+        if bad:
+            raise self._reject(
+                "successExitCodes must be exit codes from 0 to 255, "
+                "got {}".format(", ".join(map(str, bad)))
+            )
+        return tuple(sorted(set(codes)))
+
     def _validate_resource_limits(
         self, raw: dict[str, Any] | None
     ) -> ResourceLimits | None:
@@ -2946,6 +2992,13 @@ class DagTaskConfig:
                     "dag {!r}: task {!r}: an approval gate runs no process, "
                     "so it cannot use resourceLimits".format(dag_name, self.id)
                 )
+            if raw_task.get("successExitCodes") is not None:
+                raise ConfigError(
+                    "dag {!r}: task {!r}: an approval gate runs no command, "
+                    "so it cannot set successExitCodes".format(
+                        dag_name, self.id
+                    )
+                )
             # inherited from `defaults:`, these would describe a process the
             # gate never starts
             for key in (
@@ -2955,6 +3008,7 @@ class DagTaskConfig:
                 "queueTimeout",
                 "verify",
                 "resourceLimits",
+                "successExitCodes",
             ):
                 job_dict[key] = DEFAULT_CONFIG[key]
         job_dict["name"] = "{}.{}".format(dag_name, self.id)
@@ -2969,6 +3023,18 @@ class DagTaskConfig:
             raise ConfigError(
                 "dag {!r}: task {!r}: {}".format(dag_name, self.id, ex)
             ) from ex
+        # The skip is decided ahead of failsWhen, so a code in both lists
+        # would always skip and its successExitCodes entry would do nothing.
+        both = sorted(
+            set(skip_codes).intersection(self.job_template.successExitCodes)
+        )
+        if both:
+            raise ConfigError(
+                "dag {!r}: task {!r}: skipExitCodes and successExitCodes "
+                "both list {}. An exit code either skips the task or ends "
+                "it as a success, so list each code under one of the two "
+                "keys".format(dag_name, self.id, ", ".join(map(str, both)))
+            )
         self.spec = dag.TaskSpec(
             id=self.id,
             type=self.type,
@@ -5675,6 +5741,7 @@ def _validate_cross_sections(config: CronstableConfig) -> None:
     _warn_if_param_pattern_nests_repeats(config)
     _warn_if_param_references_misfire(config)
     _warn_if_skip_exit_codes_hide_failures(config)
+    _warn_if_success_exit_codes_hide_failures(config)
 
 
 def capped_jobs(
@@ -5898,10 +5965,14 @@ def _warn_if_param_references_misfire(
             )
 
 
+#: Exit codes that a shell returns for a command it could not run: 126 for a
+#: file that cannot run, and 127 for a command that is not found.
+_UNRUNNABLE_EXIT_CODES = frozenset({126, 127})
+
 #: Exit codes that a shell or a failing program returns without the command
 #: choosing them: 1 and 2 for an ordinary error, 126 for a file that cannot
 #: run, and 127 for a command that is not found.
-_AMBIGUOUS_SKIP_CODES = frozenset({1, 2, 126, 127})
+_AMBIGUOUS_SKIP_CODES = frozenset({1, 2}) | _UNRUNNABLE_EXIT_CODES
 
 
 def _warn_if_skip_exit_codes_hide_failures(config: CronstableConfig) -> None:
@@ -5925,6 +5996,44 @@ def _warn_if_skip_exit_codes_hide_failures(config: CronstableConfig) -> None:
                 task.id,
                 ", ".join(map(str, codes)),
             )
+
+
+def _warn_if_success_exit_codes_hide_failures(
+    config: CronstableConfig,
+) -> None:
+    """Warn for each job and DAG task whose ``successExitCodes`` holds a
+    code that a shell returns for a command it could not run, once per load
+    per job or task.
+
+    The codes 1 and 2 are left out, unlike in
+    :func:`_warn_if_skip_exit_codes_hide_failures`: programs such as grep,
+    diff, and robocopy return them for a run that worked, and those
+    programs are what the option is for.
+    """
+    unrunnable = _UNRUNNABLE_EXIT_CODES
+    found = [
+        ("job {!r}".format(job.name), job.successExitCodes)
+        for job in config.jobs
+        if not unrunnable.isdisjoint(job.successExitCodes)
+    ]
+    for d in config.dags:
+        found += [
+            (
+                "dag {!r}: task {!r}".format(d.name, task.id),
+                task.job_template.successExitCodes,
+            )
+            for task in d.tasks
+            if not unrunnable.isdisjoint(task.job_template.successExitCodes)
+        ]
+    for subject, codes in found:
+        logger.warning(
+            "%s: successExitCodes holds %s. A shell exits with 126 for a "
+            "file it cannot run and 127 for a command it cannot find, so a "
+            "broken command would end the run as a success. List only the "
+            "codes that the program returns for a run that worked",
+            subject,
+            ", ".join(str(code) for code in codes if code in unrunnable),
+        )
 
 
 def _validate_dags(config: CronstableConfig) -> None:

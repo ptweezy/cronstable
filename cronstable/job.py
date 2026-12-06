@@ -32,6 +32,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from cronstable import limits, platform, push
 from cronstable.config import (
+    DEFAULT_SUCCESS_EXIT_CODES,
     ConfigError,
     JobConfig,
     _resolve_secret,
@@ -3011,6 +3012,8 @@ class RunningJob:
             "producesStdout": False,
             "producesStderr": False,
         }
+        # the check passes with exit code 0, whatever codes the job accepts
+        config.successExitCodes = DEFAULT_SUCCESS_EXIT_CODES
         check = RunningJob(
             config,
             None,
@@ -3205,8 +3208,10 @@ class RunningJob:
         fails_when = self.config.failsWhen
         if fails_when["always"]:
             return "configured to mark every run as failed (failsWhen.always)"
-        if fails_when["nonzeroReturn"] and self.retcode != 0:
-            return "command exited with code {}".format(self.retcode)
+        if fails_when["nonzeroReturn"]:
+            reason = self._exit_code_fail_reason()
+            if reason is not None:
+                return reason
         if fails_when["producesStdout"] and (
             self.stdout or self.stdout_discarded
         ):
@@ -3216,6 +3221,31 @@ class RunningJob:
         ):
             return "command wrote to stderr (configured to count as a failure)"
         return None
+
+    def _exit_code_fail_reason(self) -> str | None:
+        """Why the exit code fails ``failsWhen.nonzeroReturn``, or ``None``.
+
+        The code passes when the job's ``successExitCodes`` lists it. A
+        nonzero code passes only for a command that started and exited by
+        itself. A run that cronstable terminated (a timeout, a cancel) and
+        a command that never started fail with any nonzero code, listed or
+        not: a process that Windows terminates exits with code 1, and a
+        failed launch is recorded as 127.
+
+        The reason names the accepted codes when the job sets them and the
+        command exited by itself.
+        """
+        code = self.retcode
+        codes = self.config.successExitCodes
+        own_exit = not (self._terminated or self.start_failed)
+        if code in codes and (code == 0 or own_exit):
+            return None
+        reason = "command exited with code {}".format(code)
+        if own_exit and codes != DEFAULT_SUCCESS_EXIT_CODES:
+            reason += " (successExitCodes accepts {})".format(
+                ", ".join(map(str, codes))
+            )
+        return reason
 
     def _end_at_check_cancel(self) -> None:
         """End this run: its canceled verification check has no process."""

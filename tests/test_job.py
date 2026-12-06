@@ -5437,6 +5437,224 @@ def test_fail_reason_none_when_no_condition_met():
 
 
 # ---------------------------------------------------------------------------
+# successExitCodes: the exit codes that pass failsWhen.nonzeroReturn
+# ---------------------------------------------------------------------------
+
+
+def _exit_codes_job(*codes):
+    """A fresh job that accepts ``codes``, judged on its exit code alone."""
+    job = _fresh_job()
+    _set_fails_when(job, nonzero=True)
+    job.config.successExitCodes = codes
+    return job
+
+
+def test_fail_reason_accepts_the_listed_exit_codes():
+    job = _exit_codes_job(0, 1, 24)
+    for retcode in (0, 1, 24):
+        job.retcode = retcode
+        assert job.fail_reason is None
+        assert job.failed is False
+    # any other code fails, and the reason names the accepted ones
+    job.retcode = 2
+    assert job.fail_reason == (
+        "command exited with code 2 (successExitCodes accepts 0, 1, 24)"
+    )
+    assert job.failed is True
+
+
+def test_fail_reason_names_no_codes_for_the_default_list():
+    # with the default list, the reason names the exit code alone
+    job = _exit_codes_job(0)
+    job.retcode = 2
+    assert job.fail_reason == "command exited with code 2"
+
+
+def test_fail_reason_success_exit_codes_are_exact():
+    # a list that leaves 0 out makes a clean exit a failure
+    job = _exit_codes_job(1)
+    job.retcode = 0
+    assert job.fail_reason == (
+        "command exited with code 0 (successExitCodes accepts 1)"
+    )
+    job.retcode = 1
+    assert job.fail_reason is None
+
+
+def test_fail_reason_listed_code_leaves_the_other_tests_in_place():
+    # nonzeroReturn: false keeps its meaning: the exit code never fails
+    # the run, listed or not
+    job = _exit_codes_job(1)
+    _set_fails_when(job, nonzero=False)
+    for retcode in (0, 1, 7):
+        job.retcode = retcode
+        assert job.fail_reason is None
+    # an accepted code passes only the exit-code test
+    job = _exit_codes_job(0, 1)
+    job.retcode = 1
+    _set_fails_when(job, nonzero=True, stderr=True)
+    job.stderr = "an error\n"
+    assert job.fail_reason == (
+        "command wrote to stderr (configured to count as a failure)"
+    )
+    _set_fails_when(job, nonzero=True, stdout=True)
+    job.stdout = "some output\n"
+    assert job.fail_reason == (
+        "command wrote to stdout (configured to count as a failure)"
+    )
+    _set_fails_when(job, nonzero=True, always=True)
+    assert (
+        job.fail_reason
+        == "configured to mark every run as failed (failsWhen.always)"
+    )
+    _set_fails_when(job, nonzero=True)
+    assert job.fail_reason is None
+    job.verification = {"outcome": "failure", "fail_reason": "check failed"}
+    assert job.fail_reason == "verification failed: check failed"
+
+
+def test_fail_reason_listed_code_does_not_pass_a_failed_launch():
+    # A launch failure is recorded as 127, which is also the code a shell
+    # exits with by itself for a command it cannot find.
+    job = _exit_codes_job(0, 127)
+    job.retcode = 127
+    assert job.fail_reason is None
+    job.start_failed = True
+    assert job.fail_reason == "command exited with code 127"
+    assert job.failed is True
+
+
+def test_fail_reason_listed_code_does_not_pass_a_terminated_run():
+    # Windows gives a terminated process exit code 1, and a command can
+    # exit with a listed code from its SIGTERM handler.
+    job = _exit_codes_job(0, 1)
+    job.retcode = 1
+    assert job.fail_reason is None
+    job._terminated = True
+    assert job.fail_reason == "command exited with code 1"
+    # the executionTimeout code and a kill by a signal, which no list holds
+    for retcode in (-100, -15, -9):
+        job.retcode = retcode
+        assert job.fail_reason == "command exited with code {}".format(retcode)
+    # exit code 0 passes, as it does for a job that sets no list
+    job.retcode = 0
+    assert job.fail_reason is None
+    # and fails when the list leaves it out
+    job.config.successExitCodes = (1,)
+    assert job.fail_reason == "command exited with code 0"
+
+
+def test_fail_reason_signal_kill_fails_under_any_list():
+    # a run that a signal killed has a negative code, which no list holds
+    job = _exit_codes_job(0, 1)
+    job.retcode = -9
+    assert job.fail_reason == (
+        "command exited with code -9 (successExitCodes accepts 0, 1)"
+    )
+
+
+def test_fail_reason_listed_code_does_not_pass_a_limits_failure():
+    job = _exit_codes_job(0, 1)
+    job.retcode = 1
+    job.limits_record = _limits_record(memory_exceeded=True)
+    assert job.fail_reason == "memory limit exceeded (64 MiB)"
+    job.limits_record = _limits_record()
+    assert job.fail_reason is None
+
+
+def test_fail_reason_skip_code_is_decided_ahead_of_the_listed_codes():
+    job = _exit_codes_job(0, 1)
+    job.skip_exit_codes = (99,)
+    job.retcode = 99
+    assert job.skipped and job.fail_reason is None
+    job.retcode = 1
+    assert not job.skipped and job.fail_reason is None
+    job.retcode = 2
+    assert not job.skipped
+    assert job.fail_reason == (
+        "command exited with code 2 (successExitCodes accepts 0, 1)"
+    )
+
+
+def _exit_codes_run_yaml(argv, codes, extra=""):
+    return (
+        "jobs:\n  - name: test\n"
+        + yaml_command(argv)
+        + '\n    schedule: "* * * * *"\n    successExitCodes:\n'
+        + "".join("      - {}\n".format(code) for code in codes)
+        + extra
+    )
+
+
+@pytest.mark.parametrize(
+    "code, codes, fail_reason",
+    [
+        pytest.param(1, (0, 1), None, id="listed"),
+        pytest.param(0, (0, 1), None, id="zero-still-listed"),
+        pytest.param(
+            2,
+            (0, 1),
+            "command exited with code 2 (successExitCodes accepts 0, 1)",
+            id="unlisted",
+        ),
+        pytest.param(
+            0,
+            (1,),
+            "command exited with code 0 (successExitCodes accepts 1)",
+            id="zero-left-out",
+        ),
+    ],
+)
+async def test_run_is_judged_by_its_success_exit_codes(
+    code, codes, fail_reason
+):
+    job = _running_job(_exit_codes_run_yaml(cmd_print(code=code), codes))
+    await job.start()
+    await job.wait()
+    assert job.retcode == code
+    assert job.fail_reason == fail_reason
+    assert job.failed is (fail_reason is not None)
+
+
+async def test_listed_exit_code_does_not_pass_a_command_that_cannot_start():
+    job = _running_job(
+        _exit_codes_run_yaml(["/no/such/cronstable-test-binary"], (0, 127))
+    )
+    await job.start()
+    await job.wait()
+    assert job.start_failed and job.retcode == 127
+    assert job.fail_reason == "command exited with code 127"
+
+
+async def test_listed_exit_code_does_not_pass_an_execution_timeout():
+    job = _running_job(
+        _exit_codes_run_yaml(
+            cmd_sleep(30),
+            (0, 1),
+            "    executionTimeout: 0.25\n    killTimeout: 1\n",
+        )
+    )
+    await job.start()
+    await job.wait()
+    assert job.retcode == -100
+    assert job.fail_reason == "command exited with code -100"
+
+
+async def test_listed_exit_code_does_not_pass_a_cancelled_run():
+    job = _running_job(
+        _exit_codes_run_yaml(cmd_sleep(30), (0, 1), "    killTimeout: 1\n")
+    )
+    await job.start()
+    collected = asyncio.ensure_future(job.wait())
+    await job.cancel()
+    await asyncio.wait_for(collected, 20)
+    # A signal leaves a negative code on POSIX. A process that Windows
+    # terminates exits with 1, which the list holds.
+    assert job.retcode != 0
+    assert job.fail_reason == "command exited with code {}".format(job.retcode)
+
+
+# ---------------------------------------------------------------------------
 # _report_common exception handling
 # ---------------------------------------------------------------------------
 

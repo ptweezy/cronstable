@@ -54,6 +54,9 @@ these properties:
   * The effective scheduling time zone: the resolved `utc` / `timezone` frame,
     so behaviorally identical spellings match.
   * `enabled`, `onlyIfLastSucceeded`, `failsWhen`.
+  * `successExitCodes` when the list differs from the default: the codes
+    in ascending order with each one counted once, so two spellings of one
+    set of codes match.
   * `onFailure` / `onPermanentFailure` / `onSuccess`, including the retry and
     reporting policy, with secret values redacted.
   * The sorted *names* of `environment` variables.

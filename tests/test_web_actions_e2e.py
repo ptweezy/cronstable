@@ -150,6 +150,27 @@ def test_run_failure_shows_in_row_verdict_and_title(browser, tmp_path):
             ]
 
 
+def test_run_that_succeeds_with_a_nonzero_code_reads_as_a_success(
+    browser, tmp_path
+):
+    jobs = [e2e.job("copy-one", "exit 1", successExitCodes=[0, 1])]
+    with e2e.Daemon(tmp_path, jobs=jobs) as daemon:
+        with e2e.open_page(
+            browser, daemon.url, prefs={"pollMs": 1000}
+        ) as page:
+            _click(page, '#rows [data-run="copy-one"]')
+            e2e.wait_toast(page, "started copy-one")
+            e2e.wait_row_status(page, "copy-one", "OK")
+            chip = '#rows tr[data-job="copy-one"] .exit'
+            # the chip keeps the code and takes the color of a passing run
+            assert page.inner_text(chip) == "exit 1"
+            assert page.get_attribute(chip, "class") == "exit zero"
+        last = daemon.jobs()["copy-one"]["last_run"]
+        assert last["outcome"] == "success"
+        assert last["exit_code"] == 1
+        assert last["fail_reason"] is None
+
+
 def test_run_queued_behind_a_pool_reports_202(browser, tmp_path):
     jobs = [
         e2e.job("pool-a", "sleep 60", pool="db"),

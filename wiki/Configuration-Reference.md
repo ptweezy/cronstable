@@ -463,7 +463,7 @@ Per-task keys:
 | `type` | `task` / `sensor` / `approval` | `task` | Node kind. |
 | `dependsOn` | `Seq(Str)` | `[]` | Upstream task ids. |
 | `triggerRule` | `all_success` / `all_done` / `none_failed` / `none_failed_min_one_success` / `all_done_min_one_failed` | `all_success` | When the task becomes ready, read from its upstreams once all of them are terminal. The last two rules need at least one `dependsOn` entry. See the [rule table](Orchestration-and-DAGs#tasks-and-dependencies). |
-| `skipExitCodes` | `Seq(Int)` | none | Exit codes, each from `1` to `255`, with which the task's command ends the task `skipped`. A `ConfigError` on an `approval` task. See [conditional branching](Orchestration-and-DAGs#conditional-branching). |
+| `skipExitCodes` | `Seq(Int)` | none | Exit codes, each from `1` to `255`, with which the task's command ends the task `skipped`. A `ConfigError` on an `approval` task, and for a code that the task's `successExitCodes` also lists. See [conditional branching](Orchestration-and-DAGs#conditional-branching). |
 | `when` | `Seq(Map)` | none | Comparisons that all have to hold for the task to run. A task whose condition does not hold ends `skipped`, and its command never starts. The entry keys follow this table. See [conditions](Orchestration-and-DAGs#conditions-on-parameters-and-xcom-values). |
 | `retries` | `Int` | `0` | Per-task retry attempts (DAG-owned). Must be `>= 0`: the job-level `-1` retry-forever sentinel is a `ConfigError` here. |
 | `retryDelaySeconds` | `Int`/`Float` | `0` | Delay between attempts. |
@@ -499,10 +499,11 @@ parameter's constraints do not apply to it.
 
 Plus the shared launch fields a job takes: `shell`, `environment`,
 `captureStdout` / `captureStderr`, `monitorResources`, `saveLimit`,
-`maxLineLength`, `streamPrefix`, `failsWhen`, `executionTimeout`,
-`killTimeout`, `priority`, `resourceLimits`, `statsd`, `user` / `group`,
-`env_file`, `workingDirectory`, `secrets`, `stateAllowedScopes`, `verify`,
-`pool`, `poolSlots`, `queuePriority`, `queueTimeout`, and report-only
+`maxLineLength`, `streamPrefix`, `failsWhen`, `successExitCodes`,
+`executionTimeout`, `killTimeout`, `priority`, `resourceLimits`, `statsd`,
+`user` / `group`, `env_file`, `workingDirectory`, `secrets`,
+`stateAllowedScopes`, `verify`, `pool`, `poolSlots`, `queuePriority`,
+`queueTimeout`, and report-only
 `onFailure` / `onSuccess` hooks (each accepts a `report` block that fires on
 the task's runs; there is no `onFailure.retry` on a task, because a task's
 attempts come from the node's `retries` field listed earlier). Where a task's
@@ -634,8 +635,9 @@ block the job inherits, so a key that the block omits keeps the value from a
 | --- | --- | --- | --- |
 | `failsWhen.producesStdout` | `Bool` | `false` | Fail if any stdout was captured. |
 | `failsWhen.producesStderr` | `Bool` | `true` | Fail if any stderr was captured. |
-| `failsWhen.nonzeroReturn` | `Bool` | `true` | Fail if the process exits with a nonzero return code. |
+| `failsWhen.nonzeroReturn` | `Bool` | `true` | Fail if the process exits with a code that `successExitCodes` leaves out. By default, that is every nonzero return code. |
 | `failsWhen.always` | `Bool` | `false` | Fail whenever the process exits, regardless of output or return code. |
+| `successExitCodes` | `Seq(Int)` | `[0]` | The exit codes that pass `failsWhen.nonzeroReturn`, each from `0` to `255`. The list is exact, so a list without `0` makes exit code `0` a failure. A job's list replaces an inherited one. A nonzero code passes only for a command that started and exited by itself, so a launch failure (recorded as `127`) and a run that cronstable terminated never pass through the list. Part of the [job-set ID](Job-Set-ID) when it differs from the default. See [success exit codes](Failure-Detection-and-Retries#success-exit-codes). |
 
 The following job sets one key and keeps the defaults of the other three:
 
@@ -646,6 +648,19 @@ jobs:
     schedule: "* * * * *"
     failsWhen:
       producesStderr: false
+```
+
+The following job accepts the two exit codes that `grep` returns for a
+search that worked, `0` for a match and `1` for no match:
+
+```yaml
+jobs:
+  - name: scan-log
+    command: grep -c ERROR /var/log/app.log
+    schedule: "*/15 * * * *"
+    successExitCodes:
+      - 0
+      - 1
 ```
 
 See [failure detection and retries](Failure-Detection-and-Retries).
@@ -971,8 +986,9 @@ strictyaml enforces only the type (`Int`/`Float`). After type validation,
 `JobConfig._validate_numeric_ranges` enforces value ranges (plus one
 cross-field rule) and raises a `ConfigError` (prefixed `Job <name>:`) on
 violation. `JobConfig._validate_resource_limits` checks the `resourceLimits`
-rows the same way after it reads each cap from its text. These checks run at
-load time, not at run time.
+rows the same way after it reads each cap from its text, and
+`JobConfig._validate_success_exit_codes` checks the `successExitCodes` row.
+These checks run at load time, not at run time.
 
 | Rule | Condition |
 | --- | --- |
@@ -991,6 +1007,7 @@ load time, not at run time.
 | an `onLate` reporter requires an `sla` threshold | when a reporter is configured (a mail `to`/`from`, a sentry `dsn`, a shell `command`, a webhook `url`, or an enabled `push` or `eventlog` block) while all three `sla` keys are unset |
 | `monitorResources.interval >= 0.1` | always (a sub-100ms cadence would busy-loop the process-table walk) |
 | `0 <= monitorResources.history <= 2000` | always (bounds what one run adds to a durable ledger record) |
+| `0 <= code <= 255` for each `successExitCodes` entry | always |
 | `0.01 <= resourceLimits.cpu <= 1000000` | only when `cpu` is a number (the floor is the kernel's smallest `cpu.max` quota, 1 ms per 100 ms period) |
 | `1 MiB <= resourceLimits.memory < 8 EiB` | only when `memory` is a size (the ceiling keeps the cap inside a signed 64-bit field) |
 | `1 <= resourceLimits.processes <= 4194304` | only when `processes` is a number (4194304 is the largest `pids.max` a 64-bit Linux kernel accepts; a 32-bit kernel accepts up to 32768) |
