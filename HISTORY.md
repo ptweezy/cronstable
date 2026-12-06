@@ -28,6 +28,13 @@
   The list is part of the job-set ID and of a workflow's recovery revision
   only when it differs from the default, so a job or workflow that doesn't
   set it keeps both.
+- A job's `schedule` and a workflow's `schedule` accept the `@midnight`
+  nickname from `man 5 crontab`, a synonym of `@daily`: the job or workflow
+  runs at 00:00 every day. `GET /schedule/preview` and the schedule preview
+  in the web and terminal dashboards describe it as "Every day at
+  midnight", and duplicate schedule detection groups it with `@daily` jobs.
+  A job has the same job-set ID whether its schedule is `@midnight` or
+  `@daily`, in YAML and in a classic crontab.
 
 ## 1.2.76
 

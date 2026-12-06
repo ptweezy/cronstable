@@ -40,8 +40,8 @@ these properties:
 * **Equivalent schedule spellings match.** The `minute:`/`hour:` object form
   collapses to the same crontab line as the equivalent string form, and runs of
   whitespace in a string schedule are collapsed, so a reformatted crontab line
-  fingerprints the same (see
-  [schedules and time zones](Schedules-and-Timezones)).
+  fingerprints the same. The `@midnight` nickname fingerprints as its synonym
+  `@daily` (see [schedules and time zones](Schedules-and-Timezones)).
 * **`user` / `group` are fingerprinted as configured** (for example,
   `www-data`), not as the resolved numeric uid/gid, which can differ host to
   host.

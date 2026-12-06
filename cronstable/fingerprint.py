@@ -9,7 +9,8 @@ only if they are running the same set of jobs, regardless of:
   ``defaults`` block (the fingerprint is taken over the *merged*, effective
   :class:`~cronstable.config.JobConfig`, not the raw YAML text);
 * equivalent spellings of the same schedule (the ``minute:``/``hour:`` object
-  form normalizes to the same five-field crontab line as the string form).
+  form normalizes to the same five-field crontab line as the string form, and
+  the ``@midnight`` nickname to its synonym ``@daily``).
 
 This is intended for coordinating replicas: several cronstable instances
 deployed
@@ -168,7 +169,8 @@ def _schedule_repr(job: JobConfig) -> str:
     line as the equivalent string form, so the two spellings fingerprint
     identically -- a plain 5-field line when neither ``second`` nor ``year`` is
     used (unchanged from before), and the matching 7-/6-field line when they
-    are.  Bare strings (a crontab line, or ``@reboot``) are used verbatim.
+    are.  Bare strings (a crontab line, or ``@reboot``) are used verbatim,
+    except ``@midnight``, which reads as ``@daily``.
     """
     unparsed = job.schedule_unparsed
     if isinstance(unparsed, str):
@@ -176,7 +178,12 @@ def _schedule_repr(job: JobConfig) -> str:
         # crontab line, or an '@'-macro with stray spacing, fingerprints the
         # same. Cron syntax (and the '@reboot'/'@daily'/... sentinels) is
         # whitespace-delimited single tokens, so this is lossless.
-        return " ".join(unparsed.split())
+        text = " ".join(unparsed.split())
+        # ``@midnight`` is the ``man 5 crontab`` synonym of ``@daily``, and
+        # the classic-crontab loader hands it to the job as ``@daily``. A
+        # YAML job takes the same identity, so the two spellings of one
+        # schedule share a job-set ID in either format.
+        return "@daily" if text == "@midnight" else text
     # Shared object->crontab builder, so the fingerprint, the parsed schedule
     # and the web UI label can never disagree on how the object form maps to a
     # crontab line (including the second/year columns).

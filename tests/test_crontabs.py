@@ -162,9 +162,11 @@ def test_nicknames():
     daily, midnight, reboot = conf.jobs
     assert daily.schedule_unparsed == "@daily"
     assert isinstance(daily.schedule, CronTab)
-    # @midnight is a man-page synonym for @daily; it is rewritten because
-    # the crontab expression library knows every nickname except it.
+    # @midnight is a man-page synonym for @daily; the loader rewrites it,
+    # so the job reports the schedule a crontab @daily entry reports.
     assert midnight.schedule_unparsed == "@daily"
+    assert midnight.schedule_display == "@daily"
+    assert midnight.schedule == daily.schedule
     # @reboot stays the scheduler-level special string, as in YAML configs.
     assert reboot.schedule == "@reboot"
 

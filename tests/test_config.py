@@ -2699,6 +2699,7 @@ def test_schedule_string_seven_field_has_seconds():
         ('    schedule: "0 0 12 * * * *"\n', True),  # 7-field, explicit second
         ('    schedule: "@reboot"\n', False),
         ('    schedule: "@daily"\n', False),
+        ('    schedule: "@midnight"\n', False),
     ],
 )
 def test_has_seconds_string_forms(schedule, expect_seconds):
@@ -2744,6 +2745,37 @@ def test_schedule_object_minute_only_unchanged():
 def test_bad_schedule_string_reports_config_error(schedule):
     with pytest.raises(ConfigError, match="invalid schedule"):
         _one_job(schedule)
+
+
+def test_midnight_nickname_loads_as_the_daily_schedule():
+    # @midnight is man 5 crontab's synonym of @daily, so a line copied from
+    # a crontab into a YAML job loads.  The job keeps its own spelling and
+    # runs on the schedule @daily spells.
+    from cronstable.cronexpr import CronTab
+
+    job = _one_job('    schedule: "@midnight"\n')
+    daily = _one_job('    schedule: "@daily"\n')
+    assert job.schedule_unparsed == "@midnight"
+    assert job.schedule_display == "@midnight"
+    assert isinstance(job.schedule, CronTab)
+    assert job.schedule == daily.schedule
+    assert str(job.schedule) == "@midnight"
+    assert job.has_seconds is False
+    assert job.schedule_findings == []
+    assert job.schedule_resolved_or_none is None
+    # letter case and stray spacing read like every other nickname's
+    for spelling in ("@MIDNIGHT", "@Midnight", " @midnight "):
+        other = _one_job('    schedule: "{}"\n'.format(spelling))
+        assert other.schedule == daily.schedule, spelling
+        assert other.schedule_unparsed == spelling
+
+
+@pytest.mark.parametrize("nickname", ["@midnite", "@noon", "@midnight 5"])
+def test_unknown_schedule_nickname_is_a_config_error(nickname):
+    with pytest.raises(ConfigError, match="invalid schedule") as exc:
+        _one_job('    schedule: "{}"\n'.format(nickname))
+    assert nickname in str(exc.value)
+    assert "@-nickname" in str(exc.value)
 
 
 @pytest.mark.parametrize("blank", ['""', '" "'])

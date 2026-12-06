@@ -44,6 +44,7 @@ from typing import (
 
 from cronstable.cronexpr import (
     _DOW_NAMES,
+    _MACROS,
     _MONTH_NAMES,
     _ONE_SECOND,
     LOCAL_ZONE,
@@ -99,15 +100,7 @@ _DOWN = [
     "Friday",
     "Saturday",
 ]
-_MACROS = {
-    "@yearly": "0 0 1 1 *",
-    "@annually": "0 0 1 1 *",
-    "@monthly": "0 0 1 * *",
-    "@weekly": "0 0 * * 0",
-    "@daily": "0 0 * * *",
-    "@midnight": "0 0 * * *",
-    "@hourly": "0 * * * *",
-}
+#: One sentence per nickname in the engine's ``_MACROS`` table.
 _MACRO_TEXT = {
     "@yearly": "Once a year, at midnight on 1 January",
     "@annually": "Once a year, at midnight on 1 January",
@@ -251,14 +244,13 @@ def _engine_accepts(expr: str, hash_key: str | None) -> bool:
     The tolerant parsers the describers lean on (the splitters below and
     :func:`cronstable.cronexpr.expand_field`) deliberately accept a
     superset of the engine (wrap-around ranges like ``fri-mon``, steps
-    whose first stride escapes the field, the classic-crontab-only
-    ``@midnight``).  Without this gate, the prose would stay affirmative
-    for text the daemon refuses to load.  The confident phrasing is gated
-    on the engine's own verdict instead, per the module contract: what
-    the engine rejects reads as a Custom line.  The web page's
-    ``describeCron`` gates on the same rules (``cronRejected``); the two
-    must move together, and the Playwright differential in
-    tests/test_web_engine_parity.py pins them.
+    whose first stride escapes the field).  Without this gate, the prose
+    would stay affirmative for text the daemon refuses to load.  The
+    confident phrasing is gated on the engine's own verdict instead, per
+    the module contract: what the engine rejects reads as a Custom line.
+    The web page's ``describeCron`` gates on the same rules
+    (``cronRejected``); the two must move together, and the Playwright
+    differential in tests/test_web_engine_parity.py pins them.
     """
     try:
         if hash_key is None:
@@ -269,11 +261,6 @@ def _engine_accepts(expr: str, hash_key: str | None) -> bool:
         return False
     return True
 
-
-#: The macros the engine itself parses, computed once at import: macro
-#: acceptance is a fact of the engine's grammar, fixed for the process
-#: lifetime (@midnight is the one _MACRO_TEXT key the engine refuses).
-_ENGINE_MACROS = frozenset(m for m in _MACRO_TEXT if _engine_accepts(m, None))
 
 #: The ``*/n`` step form of a time field, shared by the time and seconds
 #: describers.
@@ -303,13 +290,7 @@ def describe_cron(
     low = (expr or "").strip().lower()
     if low == "@reboot":
         return "Once, when cronstable starts (@reboot)"
-    # @midnight is absent from the engine-accepted set: it is classic-
-    # crontab-only (the loader rewrites it to @daily before the engine
-    # ever sees it), so the literal is a config parse error and must not
-    # read as a supported spelling. It falls through to the fields path
-    # below, whose own engine gate on the ORIGINAL text sends it to the
-    # Custom line.
-    if low in _ENGINE_MACROS:
+    if low in _MACRO_TEXT:
         return _MACRO_TEXT[low]
     if hash_key is not None and _HASH_HINT.search(expr or ""):
         try:
@@ -322,7 +303,7 @@ def describe_cron(
             return "%s (H slots hashed from the job name)" % describe_cron(
                 tab.resolved_source, tab=tab
             )
-    fields = _MACROS.get(low, expr).split()
+    fields = expr.split()
     try:
         sec_spec, year_spec = "0", "*"
         if len(fields) == 5:

@@ -1150,13 +1150,32 @@ def test_dag_reboot_schedule_rejected():
 def test_dag_alias_schedules_parse():
     # aliases the crontab library expands into a real CronTab stay valid --
     # the rejection is structural (whatever stays a string), not a blacklist.
-    for alias in ("@daily", "@hourly"):
+    for alias in ("@daily", "@hourly", "@midnight"):
         cfg = parse_config_string(
             "dags:\n  - name: d\n    schedule: '{}'\n    tasks:\n"
             "      - id: t\n        command: 'echo'\n".format(alias),
             "",
         )
         assert cfg.dags[0].schedule_job is not None
+
+
+def test_dag_midnight_schedule_is_the_daily_schedule():
+    # @midnight is the engine's synonym of @daily: a workflow scheduled
+    # with either starts its runs on the same instants, and its schedule
+    # job keeps the spelling the configuration used
+    def schedule_job(alias):
+        cfg = parse_config_string(
+            "dags:\n  - name: d\n    schedule: '{}'\n    tasks:\n"
+            "      - id: t\n        command: 'echo'\n".format(alias),
+            "",
+        )
+        return cfg.dags[0].schedule_job
+
+    midnight, daily = schedule_job("@midnight"), schedule_job("@daily")
+    assert midnight.name == "dag:d"
+    assert midnight.schedule == daily.schedule
+    assert midnight.schedule_unparsed == "@midnight"
+    assert str(midnight.schedule) == "@midnight"
 
 
 # the job-level maximumRetries documents -1 as retry-forever; on a dag

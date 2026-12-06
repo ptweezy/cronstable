@@ -6114,14 +6114,12 @@ var qrcode = function() {
   // The daemon engine's REJECTIONS that the tolerant parsers above accept
   // while the user types (see the asymmetry note in
   // tests/test_web_engine_parity.py): wrap-around ranges, out-of-range
-  // endpoints, oversized steps, steps whose first stride escapes the field,
-  // and the classic-crontab-only "@midnight" (the daemon's loader rewrites
-  // it to @daily; the literal is a config parse error).  describeCron gates
-  // its confident prose on this so the sandbox never affirms a schedule the
-  // daemon refuses to load; parseCron and the fire previews stay tolerant
-  // on purpose.  Mirrors cronexpr._parse_field's checks and
-  // croninfo._engine_accepts' role; the Playwright differential pins the
-  // describe output byte-for-byte.
+  // endpoints, oversized steps, and steps whose first stride escapes the
+  // field.  describeCron gates its confident prose on this so the sandbox
+  // never affirms a schedule the daemon refuses to load; parseCron and the
+  // fire previews stay tolerant on purpose.  Mirrors
+  // cronexpr._parse_field's checks and croninfo._engine_accepts' role; the
+  // Playwright differential pins the describe output byte-for-byte.
   function fieldRejected(spec, min, max, stepEnd, names, isDow, specials) {
     spec = String(spec).trim().toLowerCase();
     if (spec === "*" || spec === "?") return false;
@@ -6157,7 +6155,6 @@ var qrcode = function() {
   }
   function cronRejected(expr) {
     const low = String(expr || "").trim().toLowerCase();
-    if (low === "@midnight") return true;
     if (MACROS[low]) return false;
     const f = low.split(/\s+/);
     let sec = null, yr = null, core;
@@ -6192,16 +6189,15 @@ var qrcode = function() {
       "@annually": "Once a year, at midnight on 1 January",
       "@monthly": "At midnight on the 1st of every month",
       "@weekly": "At midnight every Sunday",
-      // no "@midnight" here: classic-crontab-only, the daemon rejects the
-      // literal (cronRejected below sends it to the Custom line)
       "@daily": "Every day at midnight",
+      "@midnight": "Every day at midnight",
       "@hourly": "Every hour, on the hour",
     };
     if (macroText[low]) return macroText[low];
     if (cronRejected(expr)) return "Custom schedule: " + expr;
     const p = parseCron(expr);
     if (p.type !== "fields") return "Custom schedule: " + expr;
-    const f = (MACROS[low] || expr).split(/\s+/);
+    const f = expr.split(/\s+/);
     // normalise to [second, minute, hour, dom, month, dow, year] tokens, so the
     // 5-/6-/7-field forms all describe consistently (see _parseCron).
     let sec = "0", yr = "*", core;

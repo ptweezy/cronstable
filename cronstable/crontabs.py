@@ -56,8 +56,9 @@ CRONTAB_BASENAME = "crontab"
 PARSED_SCHEDULE_KEY = "_parsed_schedule"
 
 #: The ``man 5 crontab`` schedule nicknames.  All are accepted;
-#: ``@midnight`` is rewritten to its synonym ``@daily`` (the cron
-#: expression engine understands every nickname except that one) and
+#: ``@midnight`` is rewritten to its synonym ``@daily``, so the job's
+#: schedule reads ``@daily`` wherever it is reported (the status payload,
+#: ``CRONSTABLE_JOB_SCHEDULE``, the ``cronstable_job_info`` label), and
 #: ``@reboot`` passes through untouched for the scheduler to interpret
 #: (JobConfig._parse_schedule).
 _NICKNAMES = frozenset(
