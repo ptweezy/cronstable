@@ -114,6 +114,82 @@ def test_inline_default_retry_block_matches_inherited():
     assert _id(bare) == _id(full_retry)
 
 
+# every failsWhen and retry key at the value the partial blocks in the two
+# tests below leave a job with
+_SPELLED_OUT_BLOCKS = (
+    "    failsWhen:\n"
+    "      producesStdout: false\n"
+    "      producesStderr: false\n"
+    "      nonzeroReturn: true\n"
+    "      always: true\n"
+    "    onFailure:\n"
+    "      retry:\n"
+    "        maximumRetries: 3\n"
+    "        initialDelay: 5\n"
+    "        maximumDelay: 300\n"
+    "        backoffMultiplier: 2\n"
+)
+
+
+def test_partial_blocks_match_the_same_blocks_spelled_out():
+    # a partial failsWhen or retry block takes its other keys from
+    # DEFAULT_CONFIG, where the retry delays are ints; written inline they
+    # parse to floats
+    partial = job_yaml(
+        "a",
+        extra=(
+            "    failsWhen:\n"
+            "      producesStderr: false\n"
+            "      always: true\n"
+            "    onFailure:\n"
+            "      retry:\n"
+            "        maximumRetries: 3\n"
+            "        initialDelay: 5\n"
+        ),
+    )
+    spelled_out = job_yaml("a", extra=_SPELLED_OUT_BLOCKS)
+    assert _id(partial) == _id(spelled_out)
+    (partial_job,) = _jobs(partial)
+    (spelled_out_job,) = _jobs(spelled_out)
+    assert job_digest(partial_job) == job_digest(spelled_out_job)
+    # the blocks are part of the id
+    assert _id(partial) != _id(job_yaml("a"))
+
+
+def test_partial_blocks_split_between_defaults_and_job_match_spelled_out():
+    split = """
+defaults:
+  failsWhen:
+    producesStderr: false
+  onFailure:
+    retry:
+      maximumRetries: 3
+jobs:
+  - name: a
+    command: echo a
+    schedule: "* * * * *"
+    failsWhen:
+      always: true
+    onFailure:
+      retry:
+        initialDelay: 5
+"""
+    assert _id(split) == _id(job_yaml("a", extra=_SPELLED_OUT_BLOCKS))
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "    failsWhen:\n      producesStderr: true\n",
+        "    onFailure:\n      retry:\n        maximumRetries: 0\n",
+        "    onFailure:\n      retry:\n        maximumDelay: 300\n",
+    ],
+    ids=["failsWhen", "retry-int", "retry-float"],
+)
+def test_partial_block_restating_a_default_keeps_the_id(block):
+    assert _id(job_yaml("a", extra=block)) == _id(job_yaml("a"))
+
+
 def test_fractional_float_is_preserved():
     # normalization must only collapse whole-number floats, not lose precision
     half = job_yaml("a", extra="    killTimeout: 0.5\n")
