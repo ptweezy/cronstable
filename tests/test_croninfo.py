@@ -909,6 +909,67 @@ def test_describe_degrades_when_the_engine_rejects():
         assert not describe_cron(expr).startswith("Custom schedule"), expr
 
 
+def test_describe_steps_print_the_parsed_number():
+    # the prose prints the step as a number, so zero padding drops out
+    assert describe_cron("*/05 * * * *") == "Every 5 minutes, every day"
+    assert describe_cron("* */02 * * *") == (
+        "Every minute, every 2 hours, every day"
+    )
+    assert describe_cron("5 */06 * * *") == "At :05 every 6 hours, every day"
+    assert describe_cron("*/015 * * * * * *") == "Every 15 seconds"
+
+
+@pytest.mark.parametrize(
+    "stepped, starred, text",
+    [
+        ("*/1 * * * *", "* * * * *", "Every minute, every day"),
+        ("*/01 * * * *", "* * * * *", "Every minute, every day"),
+        ("0 */1 * * *", "0 * * * *", "Every hour at :00, every day"),
+        ("* */1 * * *", "* * * * *", "Every minute, every day"),
+        ("*/1 */1 * * *", "* * * * *", "Every minute, every day"),
+        (
+            "*/1 5 * * *",
+            "* 5 * * *",
+            "At every minute past hour 05, every day",
+        ),
+        ("*/1 * * * * * *", "* * * * * * *", "Every second"),
+        ("5 */1 * * * * *", "5 * * * * * *", "At second 05"),
+        (
+            "*/1 30 4 * * * *",
+            "* 30 4 * * * *",
+            "At 04:30, every day, every second",
+        ),
+    ],
+)
+def test_describe_reads_a_time_step_of_one_as_a_star(stepped, starred, text):
+    # a step of 1 selects every value, the same set as "*", so the two
+    # spellings share one sentence, never "Every 1 minutes"
+    assert describe_cron(stepped) == describe_cron(starred) == text
+
+
+def test_describe_seconds_clause_follows_the_parsed_values():
+    # a seconds column that parses to second 0 alone is the 5- and 6-field
+    # default however it is spelled, so it adds no seconds clause
+    for sec in ("0", "00", "0,0", "0-0"):
+        assert describe_cron(sec + " 0 0 * * * *") == "At 00:00, every day"
+        assert describe_cron(sec + " * * * * * *") == (
+            "Every minute, every day"
+        )
+
+
+def test_describe_star_beside_l_ranges_that_name_no_day():
+    # a reversed L range (L6-3) is legal and matches no day, so beside a
+    # star the field still covers every day: it adds no day clause, and
+    # the seconds phrase stands alone, as it does for a plain "*"
+    assert describe_cron("0 0 * * *,L6-3") == "At 00:00, every day"
+    assert describe_cron("0 0 1 * *,L7-3") == (
+        "At 00:00, on the 1st of the month"
+    )
+    assert describe_cron("5 * * * * *,L6-3 *") == "At second 05"
+    # alone, a reversed L range leaves no day to describe
+    assert describe_cron("0 0 * * L6-3") == "Custom schedule: 0 0 * * L6-3"
+
+
 def test_every_engine_nickname_has_its_own_sentence():
     # describe_cron answers a nickname from _MACRO_TEXT and reads anything
     # else as fields, so a nickname the engine parses without a sentence
