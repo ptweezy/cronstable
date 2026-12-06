@@ -7761,7 +7761,8 @@ var qrcode = function() {
     let last = '<span class="faint">never</span>';
     if (lr) {
       const code = lr.exit_code;
-      const exit = code == null ? "" : '<span class="exit ' + (code === 0 ? "zero" : "nonzero") + '">exit ' + esc(code) + "</span>";
+      // a nonzero code reads as a success in a run that succeeded with it (successExitCodes, or failsWhen.nonzeroReturn: false)
+      const exit = code == null ? "" : '<span class="exit ' + (code === 0 || lr.outcome === "success" ? "zero" : "nonzero") + '">exit ' + esc(code) + "</span>";
       last = '<span class="nowrap" data-ago="' + escAttr(lr.finished_at) + '">' + fmtAgo(lr.finished_at) + "</span>" + exit;
     }
     const nsec = nextRunSeconds(job);
@@ -12065,7 +12066,7 @@ var qrcode = function() {
       ? e.attempt + (spec && spec.retries ? "/" + (spec.retries + 1) : "")
       : (e.attempt === 0 ? "—" : "—");
     const exit = e.exitCode != null
-      ? '<span class="exit ' + (e.exitCode === 0 ? "zero" : "nonzero") + '">' + esc(e.exitCode) + "</span>"
+      ? '<span class="exit ' + (e.exitCode === 0 || e.state === "success" ? "zero" : "nonzero") + '">' + esc(e.exitCode) + "</span>"
       : "—";
     let dur = "—";
     if (e.startedAt && e.finishedAt) dur = fmtDuration(e.finishedAt - e.startedAt);

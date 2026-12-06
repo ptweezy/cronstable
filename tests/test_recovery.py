@@ -1336,6 +1336,7 @@ def _launch(**over):
         poolSlots=1,
         queueTimeout=None,
         queuePriority=0,
+        successExitCodes=(0,),
         environment=[],
     )
     fields.update(over)
@@ -1439,6 +1440,25 @@ def test_configuration_revision_reads_skip_exit_codes_only_when_set():
     assert with_codes != recovery.configuration_revision(
         _pinned_config(skip_exit_codes=(98,))
     )
+
+
+def test_configuration_revision_reads_success_exit_codes_only_when_set():
+    # the pinned digest above is the "unset" half: the digest leaves the
+    # default list out, so a task that accepts only exit code 0 has the
+    # pinned revision.
+    assert recovery._OPTIONAL_LAUNCH_KEYS == {"successExitCodes": (0,)}
+    assert not set(recovery._OPTIONAL_LAUNCH_KEYS) & set(recovery._LAUNCH_KEYS)
+    plain = recovery.configuration_revision(_pinned_config())
+
+    def revision(codes):
+        config = _pinned_config()
+        config.tasks[0].job_template.successExitCodes = codes
+        return recovery.configuration_revision(config)
+
+    assert revision((0,)) == plain
+    with_codes = revision((0, 1))
+    assert with_codes != plain
+    assert with_codes != revision((0, 2))
 
 
 def test_recovery_refuses_a_run_above_the_engine_level():

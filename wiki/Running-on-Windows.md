@@ -409,6 +409,46 @@ For the full shell-vs.-list semantics (including how `defaults.shell` is
 inherited and how launch failures are handled), see
 [commands and environment](Commands-and-Environment).
 
+### Programs that exit nonzero on success
+
+Some Windows programs exit with a nonzero code after a run that worked.
+`robocopy` is the common case. Its exit code is a set of flags, and every
+code below `8` means that the copy met no error: `1` means that it copied
+files, and `3` means that it copied files and found extra files in the
+destination. With the default failure detection, each of those runs fails
+with `command exited with code <n>`.
+
+List the codes that mean success in
+[`successExitCodes`](Failure-Detection-and-Retries#success-exit-codes). The
+following job passes for the codes `0` to `7` and fails for `8` and higher,
+which `robocopy` returns when a copy fails:
+
+```yaml
+jobs:
+  - name: mirror-share
+    command:
+      - robocopy
+      - C:\data
+      - \\backup\data
+      - /MIR
+    schedule: "0 2 * * *"
+    successExitCodes:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+```
+
+The list is exact, so it names `0` along with the nonzero codes. A listed
+code passes only for a command that started and exited by itself. Windows
+gives a process that cronstable terminates exit code `1`, and such a run
+never passes through the list: a run that `executionTimeout` ends fails
+with code `-100`, and a canceled run stays canceled.
+
 ### Output encoding
 
 Captured job output is decoded as UTF-8 first, strictly. A line that is not

@@ -20,7 +20,9 @@ job API context. `command` accepts a shell string or an argument list.
 `timeout` defaults to 60 seconds and must be finite and positive. Set
 `verify: null` to clear an inherited verifier.
 
-The verifier must exit with code zero. A nonzero exit, timeout, or launch
+The verifier must exit with code zero, whatever the job's
+[`successExitCodes`](Failure-Detection-and-Retries#success-exit-codes) lists
+for the command. A nonzero exit, timeout, or launch
 failure fails the whole run, triggers its failure reporters, and follows its
 retry policy. Retrying runs the command and verifier again. A failed or
 canceled main command skips verification, and so does a workflow task whose

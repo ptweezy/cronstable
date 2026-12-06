@@ -1145,10 +1145,26 @@ fields of the job's `failsWhen` option:
 
 | Field | Default | When `true` |
 | --- | --- | --- |
-| `nonzeroReturn` | `true` | A nonzero exit status fails the run. |
+| `nonzeroReturn` | `true` | An exit status that `successExitCodes` leaves out fails the run. By default, that is every nonzero status. |
 | `producesStderr` | `true` | Output on a captured stderr fails the run. |
 | `producesStdout` | `false` | Output on a captured stdout fails the run. |
 | `always` | `false` | Every run fails, whatever its exit status or output. |
+
+Some programs exit with a nonzero status after a run that worked: `grep` exits
+with `1` when it finds no match, and `robocopy` exits with `1` when it copies
+files. To accept those statuses and still fail on any other, list them in the
+job's `successExitCodes` option. The list is exact, so include `0` unless a
+clean exit is a failure for the job:
+
+```yaml
+jobs:
+  - name: scan-log
+    command: grep -c ERROR /var/log/app.log
+    schedule: "*/15 * * * *"
+    successExitCodes:
+      - 0
+      - 1
+```
 
 A `retry` block inside `onFailure` retries a failed run with exponential
 backoff. The `onPermanentFailure` hook runs only after the last retry fails:

@@ -88,8 +88,9 @@ in use.
 
 Per-task launch fields mirror a job: `shell`, `environment`, `captureStdout` /
 `captureStderr`, `executionTimeout`, `killTimeout`, `user` / `group`,
-`workingDirectory`, `priority`, `failsWhen`, run-scoped `secrets`,
-`monitorResources`, `resourceLimits`, and the rest of the shared launch keys.
+`workingDirectory`, `priority`, `failsWhen`, `successExitCodes`, run-scoped
+`secrets`, `monitorResources`, `resourceLimits`, and the rest of the shared
+launch keys.
 The [configuration reference](Configuration-Reference#dags) has the complete
 list, with types and defaults.
 
@@ -420,6 +421,10 @@ How a skip interacts with the rest of a task:
 
 - The skip is decided ahead of `failsWhen`. A command that exits with a
   listed code ends the task `skipped`, whatever `failsWhen` says.
+- A code is a skip code or a success code, never both. A task that lists
+  one code in `skipExitCodes` and in its
+  [`successExitCodes`](Failure-Detection-and-Retries#success-exit-codes),
+  set on the task or inherited from `defaults:`, is a configuration error.
 - Only a command that started and exited by itself can skip. A run stopped by
   `executionTimeout` or a cancel is never a skip, and neither is a run that
   goes over its [memory cap](Resource-Limits#memory) or that
@@ -429,9 +434,12 @@ How a skip interacts with the rest of a task:
 - A skip is terminal and uses no attempt. A task that failed twice and then
   exits with a listed code ends `skipped`.
 - For a sensor, exit `0` means the condition is met, a listed code ends the
-  sensor `skipped`, and any other code pokes again.
-- An approval gate runs no command, so `skipExitCodes` on a gate is a
-  configuration error.
+  sensor `skipped`, and any other code pokes again. When the sensor has
+  `successExitCodes`, the codes in that list are the ones that mean the
+  condition is met.
+- An approval gate runs no command, so `skipExitCodes` or
+  `successExitCodes` on a gate is a configuration error. A gate ignores a
+  `successExitCodes` list that it inherits from `defaults:`.
 - In a fan-out, each mapped instance decides for itself. A group with skipped
   instances and no failed one reads `skipped`. For
   `none_failed_min_one_success`, such a group counts as a success when at

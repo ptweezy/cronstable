@@ -3244,6 +3244,301 @@ def test_a_raise_that_may_be_refused_is_advised_at_load(
         assert "high" in advisories[0]
 
 
+# ---- successExitCodes: the exact list, its range, and inheritance ----------
+
+
+def _exit_codes(*codes):
+    """``codes`` as an already-indented ``successExitCodes`` job key."""
+    items = "".join("      - {}\n".format(code) for code in codes)
+    return "    successExitCodes:\n" + items
+
+
+def _exit_codes_job(snippet):
+    """The single job of a config carrying ``snippet`` as an extra key."""
+    return config.parse_config_string(
+        "jobs:\n"
+        "  - name: copy\n"
+        "    command: echo hi\n"
+        '    schedule: "* * * * *"\n' + snippet,
+        "",
+    ).jobs[0]
+
+
+def test_success_exit_codes_default_to_zero():
+    assert _exit_codes_job("").successExitCodes == (0,)
+    assert config.DEFAULT_SUCCESS_EXIT_CODES == (0,)
+    assert DEFAULT_CONFIG["successExitCodes"] == [0]
+
+
+def test_success_exit_codes_load_sorted_and_deduplicated():
+    job = _exit_codes_job(_exit_codes(3, 0, 1, 3))
+    assert job.successExitCodes == (0, 1, 3)
+    # the list is exact: it holds 0 only when the job writes it
+    assert _exit_codes_job(_exit_codes(1)).successExitCodes == (1,)
+    # both ends of the range of an exit code
+    assert _exit_codes_job(_exit_codes(255, 0)).successExitCodes == (0, 255)
+
+
+_INHERITED_EXIT_CODES = """
+defaults:
+  successExitCodes:
+    - 0
+    - 1
+
+jobs:
+  - name: inherits
+    command: echo hi
+    schedule: "* * * * *"
+  - name: replaces
+    command: echo hi
+    schedule: "* * * * *"
+    successExitCodes:
+      - 24
+  - name: resets
+    command: echo hi
+    schedule: "* * * * *"
+    successExitCodes:
+      - 0
+"""
+
+
+def test_success_exit_codes_replace_an_inherited_list():
+    # A job's list takes the place of the one in `defaults:`. Appending, as
+    # most lists do, would leave a job with no way to drop an inherited code.
+    merged = config.mergedicts(
+        {"successExitCodes": [0, 1]}, {"successExitCodes": [24]}
+    )
+    assert merged == {"successExitCodes": [24]}
+    conf = config.parse_config_string(_INHERITED_EXIT_CODES, "")
+    assert {job.name: job.successExitCodes for job in conf.jobs} == {
+        "inherits": (0, 1),
+        "replaces": (24,),
+        "resets": (0,),
+    }
+
+
+@pytest.mark.parametrize(
+    "codes, listed",
+    [
+        pytest.param((256,), "256", id="above-255"),
+        pytest.param((0, -1), "-1", id="negative"),
+        # every code out of range is named once, in order
+        pytest.param((300, 0, -100, 300), "-100, 300", id="several"),
+    ],
+)
+def test_success_exit_codes_outside_the_exit_code_range_are_refused(
+    codes, listed
+):
+    with pytest.raises(ConfigError) as exc:
+        _exit_codes_job(_exit_codes(*codes))
+    message = "Job copy: successExitCodes must be exit codes from 0 to 255"
+    assert "{}, got {}".format(message, listed) in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        pytest.param("    successExitCodes: 1\n", id="scalar"),
+        pytest.param("    successExitCodes:\n      - one\n", id="text"),
+    ],
+)
+def test_success_exit_codes_are_a_list_of_integers(snippet):
+    with pytest.raises(ConfigError):
+        _exit_codes_job(snippet)
+
+
+def test_success_exit_codes_from_a_dict_built_config_cannot_be_empty():
+    # with no code listed, every run would fail its exit-code test
+    job_dict = mergedicts(
+        DEFAULT_CONFIG,
+        {
+            "name": "copy",
+            "command": "echo hi",
+            "schedule": "* * * * *",
+            "successExitCodes": [],
+        },
+    )
+    with pytest.raises(
+        ConfigError,
+        match="Job copy: successExitCodes must list at least one exit code",
+    ):
+        JobConfig(job_dict)
+
+
+_EXIT_CODE_DAG = """
+defaults:
+  successExitCodes:
+    - 0
+    - 1
+
+dags:
+  - name: pipe
+    tasks:
+      - id: inherits
+        command: foo
+      - id: own
+        command: foo
+        successExitCodes:
+          - 0
+          - 24
+      - id: gate
+        type: approval
+"""
+
+
+def test_success_exit_codes_apply_to_dag_tasks():
+    # A launch key, like failsWhen: a task sets its own list, or inherits
+    # the one in `defaults:`.
+    conf = config.parse_config_string(_EXIT_CODE_DAG, "")
+    templates = conf.dags[0].task_templates
+    assert templates["inherits"].successExitCodes == (0, 1)
+    assert templates["own"].successExitCodes == (0, 24)
+    # a gate runs no command, so the inherited list does not reach it
+    assert templates["gate"].successExitCodes == (0,)
+
+
+@pytest.mark.parametrize(
+    "task, message",
+    [
+        pytest.param(
+            "      - id: a\n        command: foo\n"
+            "        skipExitCodes:\n          - 99\n          - 3\n"
+            "        successExitCodes:\n          - 0\n          - 99\n"
+            "          - 3\n",
+            "dag 'pipe': task 'a': skipExitCodes and successExitCodes both "
+            "list 3, 99. An exit code either skips the task or ends it as a "
+            "success, so list each code under one of the two keys",
+            id="code-in-both-lists",
+        ),
+        pytest.param(
+            "      - id: gate\n        type: approval\n"
+            "        successExitCodes:\n          - 0\n          - 1\n",
+            "dag 'pipe': task 'gate': an approval gate runs no command, so "
+            "it cannot set successExitCodes",
+            id="codes-on-a-gate",
+        ),
+        pytest.param(
+            "      - id: a\n        command: foo\n"
+            "        successExitCodes:\n          - 256\n",
+            "dag 'pipe': task 'a': Job pipe.a: successExitCodes must be "
+            "exit codes from 0 to 255, got 256",
+            id="out-of-range",
+        ),
+    ],
+)
+def test_success_exit_codes_on_a_dag_task_are_checked(task, message):
+    dags_yaml = "dags:\n  - name: pipe\n    tasks:\n" + task
+    with pytest.raises(ConfigError) as exc:
+        config.parse_config_string(dags_yaml, "")
+    assert message in str(exc.value)
+
+
+_SKIP_CODE_INHERITED_AS_SUCCESS = """
+defaults:
+  successExitCodes:
+    - 0
+    - 99
+
+dags:
+  - name: pipe
+    tasks:
+      - id: a
+        command: foo
+        skipExitCodes:
+          - 99
+"""
+
+
+def test_a_skip_code_cannot_be_an_inherited_success_code():
+    # the overlap is read from the effective list, wherever it was written
+    with pytest.raises(ConfigError) as exc:
+        config.parse_config_string(_SKIP_CODE_INHERITED_AS_SUCCESS, "")
+    overlap = "task 'a': skipExitCodes and successExitCodes both list 99."
+    assert overlap in str(exc.value)
+    # the task's own list replaces the inherited one, which ends the overlap
+    own_list = "        successExitCodes:\n          - 0\n"
+    conf = config.parse_config_string(
+        _SKIP_CODE_INHERITED_AS_SUCCESS + own_list, ""
+    )
+    task = conf.dags[0].tasks[0]
+    assert task.spec.skip_exit_codes == (99,)
+    assert task.job_template.successExitCodes == (0,)
+
+
+_UNRUNNABLE_EXIT_CODES = """
+jobs:
+  - name: grep
+    command: x
+    schedule: "* * * * *"
+    successExitCodes:
+      - 0
+      - 1
+      - 2
+  - name: odd
+    command: x
+    schedule: "* * * * *"
+    successExitCodes:
+      - 127
+      - 0
+      - 126
+  - name: plain
+    command: x
+    schedule: "* * * * *"
+
+dags:
+  - name: pipe
+    tasks:
+      - id: copy
+        command: x
+        successExitCodes:
+          - 0
+          - 1
+      - id: find
+        command: x
+        successExitCodes:
+          - 0
+          - 127
+"""
+
+_UNRUNNABLE_CODE_WARNING = (
+    "{}: successExitCodes holds {}. A shell exits with 126 for a file it "
+    "cannot run and 127 for a command it cannot find, so a broken command "
+    "would end the run as a success. List only the codes that the program "
+    "returns for a run that worked"
+)
+
+
+def test_unrunnable_success_exit_codes_warn_at_load(caplog):
+    conf = config.parse_config_string(_UNRUNNABLE_EXIT_CODES, "")
+    with caplog.at_level(logging.WARNING, logger="cronstable.config"):
+        config._warn_if_success_exit_codes_hide_failures(conf)
+    # 1 and 2 are what grep, diff, and robocopy return for a run that
+    # worked, so they are no cause for a warning
+    assert [record.getMessage() for record in caplog.records] == [
+        _UNRUNNABLE_CODE_WARNING.format("job 'odd'", "126, 127"),
+        _UNRUNNABLE_CODE_WARNING.format("dag 'pipe': task 'find'", "127"),
+    ]
+    # the warning changes nothing: the job keeps the codes it lists
+    assert conf.jobs[1].successExitCodes == (0, 126, 127)
+
+
+def test_a_config_load_warns_about_unrunnable_success_exit_codes(
+    tmp_path, caplog
+):
+    path = tmp_path / "cronstable.yaml"
+    job = "jobs:\n  - name: copy\n    command: x\n    schedule: '@reboot'\n"
+    path.write_text(job + _exit_codes(0, 127), encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="cronstable.config"):
+        conf = config.parse_config(str(path))
+    warned = [
+        record.getMessage()
+        for record in caplog.records
+        if "successExitCodes" in record.getMessage()
+    ]
+    assert warned == [_UNRUNNABLE_CODE_WARNING.format("job 'copy'", "127")]
+    assert conf.jobs[0].successExitCodes == (0, 127)
+
+
 # ---- resourceLimits: grammar, bounds, inheritance and the OS advisory ------
 
 _MIB = 1024 * 1024

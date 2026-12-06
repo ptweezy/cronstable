@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 from cronstable import dag
 from cronstable import params as run_params
+from cronstable.config import DEFAULT_SUCCESS_EXIT_CODES
 
 
 class RecoveryError(Exception):
@@ -51,6 +52,11 @@ _LAUNCH_KEYS = (
     "queuePriority",
 )
 
+# Launch fields the digest reads only when a task sets them, keyed by field
+# name with the default that is left out. A field added here leaves the
+# revision of every DAG that does not set it unchanged.
+_OPTIONAL_LAUNCH_KEYS = {"successExitCodes": DEFAULT_SUCCESS_EXIT_CODES}
+
 
 _SPEC_KEYS = (
     "id",
@@ -81,7 +87,8 @@ def configuration_revision(config):
     The digest reads the task fields named in ``_SPEC_KEYS``, plus each
     ``_OPTIONAL_SPEC_KEYS`` field a task sets to something other than its
     default. A ``TaskSpec`` field in neither list leaves every stored
-    revision as it is.
+    revision as it is. The launch fields follow the same rule through
+    ``_LAUNCH_KEYS`` and ``_OPTIONAL_LAUNCH_KEYS``.
 
     A DAG that declares run parameters also digests the declaration, minus
     each description and in name order, so neither a description nor the
@@ -93,6 +100,10 @@ def configuration_revision(config):
     for task in config.tasks:
         job = task.job_template
         launch = {key: getattr(job, key) for key in _LAUNCH_KEYS}
+        for key, default in _OPTIONAL_LAUNCH_KEYS.items():
+            value = getattr(job, key)
+            if value != default:
+                launch[key] = value
         launch["environment"] = sorted(e["key"] for e in job.environment)
         spec = {key: getattr(task.spec, key) for key in _SPEC_KEYS}
         if spec["expand"] is not None:
