@@ -105,7 +105,7 @@ Behavior comes from `Cron.job_should_run` (`cronstable/cron.py`). On the first s
 
 To keep a long-running process alive, `README.md` recommends a `@reboot` schedule combined with `onFailure.retry.maximumRetries: -1` (retry forever), so cronstable relaunches the process whenever it exits or fails.
 
-`"@reboot"` is the only `@`-keyword recognized by cronstable itself. `_parse_schedule` does *not* intercept other shorthands. The cron engine accepts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily` and `@hourly` (their classic five-field expansions). `@midnight` is accepted only in [classic crontab files](Classic-Crontabs), whose loader rewrites it to `@daily`.
+`"@reboot"` is the only `@`-keyword recognized by cronstable itself. `_parse_schedule` does *not* intercept other shorthands. The cron engine accepts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly` (their classic five-field expansions). `@midnight` is a synonym of `@daily`: both run at 00:00 every day, and a job has the same [job-set ID](Job-Set-ID) with either one.
 
 ## Form 3: schedule object
 

@@ -11,11 +11,11 @@ needs the old package; this script is only for regenerating or extending
 them.
 
 One carve-out: the in-house dialect EXTENDS the legacy one with the ``L-n``,
-``nW``/``LW`` and ``d#n`` day forms, every one of which the old library
-rejected.  An expression the old library refuses but the new engine parses
-is recorded from the NEW engine and flagged ``"extension": true``, so the
-extended behavior is pinned by the same replay while the legacy vectors
-keep proving nothing pre-existing moved.
+``nW``/``LW`` and ``d#n`` day forms and the ``@midnight`` nickname, every one
+of which the old library rejected.  An expression the old library refuses
+but the new engine parses is recorded from the NEW engine and flagged
+``"extension": true``, so the extended behavior is pinned by the same replay
+while the legacy vectors keep proving nothing pre-existing moved.
 
 Usage (needs the old library, which is NOT a cronstable dependency anymore)::
 
@@ -415,9 +415,10 @@ def main() -> None:
             ct = CronTab(expr)
         except ValueError:
             # The in-house dialect extends the legacy one: a form the old
-            # library rejects but the new engine parses (L-n, nW/LW, d#n)
-            # is recorded from the NEW engine, flagged, so the replay pins
-            # the extension's behavior just like the legacy vectors.
+            # library rejects but the new engine parses (L-n, nW/LW, d#n,
+            # @midnight) is recorded from the NEW engine, flagged, so the
+            # replay pins the extension's behavior just like the legacy
+            # vectors.
             try:
                 new_only = NewCronTab(expr)
             except ValueError:
@@ -481,8 +482,8 @@ def main() -> None:
             "except entries flagged 'extension': true, whose expressions "
             "the legacy library rejected and whose vectors are recorded "
             "from the in-house engine (the L-n, nW/LW and d#n day "
-            "forms). Regenerate with tests/gen_cron_golden.py; do not "
-            "edit by hand."
+            "forms and the @midnight nickname). Regenerate with "
+            "tests/gen_cron_golden.py; do not edit by hand."
         ),
         "naive_next_nows": NAIVE_NEXT_NOWS,
         "aware_next_nows": AWARE_NEXT_NOWS,

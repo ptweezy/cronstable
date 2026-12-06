@@ -923,6 +923,92 @@ def test_jobs_payload_ships_schedule_resolved_only_for_h():
 
 
 # ---------------------------------------------------------------------------
+# the @midnight nickname: man 5 crontab's synonym of @daily
+# ---------------------------------------------------------------------------
+
+_MIDNIGHT_YAML = """
+jobs:
+  - name: rotate
+    command: "true"
+    schedule: "@midnight"
+  - name: report
+    command: "true"
+    schedule: "@daily"
+  - name: sweep
+    command: "true"
+    schedule: "0 0 * * *"
+dags:
+  - name: nightly
+    schedule: "@midnight"
+    tasks:
+      - id: load
+        command: "true"
+"""
+
+
+@pytest.mark.parametrize("expr", ["@midnight", "@MIDNIGHT", " @Midnight "])
+async def test_schedule_preview_reads_midnight_as_daily(expr):
+    cron = _cron(_RETRY_JOB)
+    resp = await cron._web_schedule_preview(
+        Req(query={"expr": expr, "count": "3"})
+    )
+    assert resp.status == 200
+    body = json.loads(resp.text)
+    assert body["valid"] is True
+    assert body["reboot"] is False
+    assert body["normalized"] == "@midnight"
+    assert body["description"] == "Every day at midnight"
+    assert body["never_fires"] is False
+    assert body["lint"] == []
+    # the next three midnights in the preview's zone, a day apart
+    fires = [datetime.datetime.fromisoformat(f) for f in body["fires"]]
+    assert [f.time() for f in fires] == [datetime.time(0)] * 3
+    day = datetime.timedelta(days=1)
+    assert [fires[1] - fires[0], fires[2] - fires[1]] == [day, day]
+
+
+async def test_schedule_duplicates_group_midnight_with_daily():
+    # a @midnight job, a @daily job, the five-field spelling and a workflow
+    # scheduled @midnight all start on the same instants: one herd
+    cron = _cron(_MIDNIGHT_YAML)
+    resp = await cron._web_schedule_duplicates(Req())
+    assert resp.status == 200
+    body = json.loads(resp.text)
+    assert body["jobs"] == 4
+    assert len(body["groups"]) == 1
+    group = body["groups"][0]
+    assert group["count"] == 4
+    assert group["jobs"] == ["dag:nightly", "report", "rotate", "sweep"]
+    assert group["expression"] == "@midnight"
+    assert group["description"] == "Every day at midnight"
+    assert group["timezone"] == "UTC"
+
+
+async def test_midnight_job_and_dag_run_on_the_daily_schedule():
+    cron = _cron(_MIDNIGHT_YAML)
+    jobs = {j["name"]: j for j in cron.jobs_payload()}
+    # the job keeps the spelling its configuration used
+    assert jobs["rotate"]["schedule"] == "@midnight"
+    assert jobs["rotate"]["schedule_findings"] == []
+    assert jobs["rotate"]["never_fires"] is False
+    for job in ("rotate", "dag:nightly"):
+        resp = await cron._web_schedule_why(
+            Req(query={"job": job, "at": "2026-07-14T00:00:00"})
+        )
+        body = json.loads(resp.text)
+        assert body["expression"] == "@midnight"
+        assert body["matches"] is True
+        resp = await cron._web_schedule_why(
+            Req(query={"job": job, "at": "2026-07-14T09:30:00"})
+        )
+        body = json.loads(resp.text)
+        assert body["matches"] is False
+        assert body["failed"] == ["minute", "hour"]
+        assert body["previous_fire"] == "2026-07-14T00:00:00+00:00"
+        assert body["next_fire"] == "2026-07-15T00:00:00+00:00"
+
+
+# ---------------------------------------------------------------------------
 # the iCal feed: /calendar.ics and /jobs/{name}/calendar.ics
 # ---------------------------------------------------------------------------
 

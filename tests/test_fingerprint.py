@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from cronstable.config import parse_config_string
+from cronstable.config import parse_config_string, parse_crontab_string
 from cronstable.fingerprint import (
     _SECRET_PLACEHOLDER,
     SCHEME_VERSION,
@@ -26,6 +26,10 @@ def _jobs(yaml: str):
 
 def _id(yaml: str) -> str:
     return job_set_id(_jobs(yaml))
+
+
+def _crontab_jobs(text: str):
+    return parse_crontab_string(text, "legacy.crontab").jobs
 
 
 ALPHA = """
@@ -271,6 +275,70 @@ jobs:
       year: "2030"
 """
     assert _id(as_string) == _id(as_object)
+
+
+def test_midnight_nickname_shares_the_daily_identity():
+    # @midnight and @daily spell one schedule, and a crontab's @midnight
+    # entry reaches the job as @daily.  A YAML job written either way is
+    # the same job: one job-set ID for the cluster's drift check, one
+    # digest for the retry ladders and @reboot markers keyed by it.
+    midnight = _jobs(job_yaml("a", schedule="@midnight"))
+    daily = _jobs(job_yaml("a", schedule="@daily"))
+    assert midnight[0].schedule_unparsed == "@midnight"
+    assert canonical_job(midnight[0])["schedule"] == "@daily"
+    assert canonical_job(midnight[0]) == canonical_job(daily[0])
+    assert job_digest(midnight[0]) == job_digest(daily[0])
+    assert job_set_id(midnight) == job_set_id(daily)
+    # stray spacing collapses first, as for every schedule string
+    assert _id(job_yaml("a", schedule="  @midnight ")) == job_set_id(daily)
+
+
+def test_midnight_identity_covers_the_exact_nickname_only():
+    # The identity hashes a schedule string as written, and @midnight is
+    # the one synonym it folds.  Every other spelling of the daily schedule
+    # keeps its own identity, @MIDNIGHT exactly like @DAILY.
+    daily = _id(job_yaml("a", schedule="@daily"))
+    seen = {daily}
+    for spelling in ("@MIDNIGHT", "@Midnight", "@DAILY", "0 0 * * *"):
+        jobs = _jobs(job_yaml("a", schedule=spelling))
+        assert canonical_job(jobs[0])["schedule"] == spelling
+        assert job_set_id(jobs) not in seen, spelling
+        seen.add(job_set_id(jobs))
+
+
+def test_crontab_midnight_entry_shares_the_daily_identity():
+    # the same holds for a classic crontab on every platform: the @midnight
+    # entry and the entry written @daily are one job
+    midnight = _crontab_jobs("@midnight /usr/local/bin/rotate-logs\n")
+    daily = _crontab_jobs("@daily /usr/local/bin/rotate-logs\n")
+    assert canonical_job(midnight[0])["schedule"] == "@daily"
+    assert canonical_job(midnight[0]) == canonical_job(daily[0])
+    assert job_digest(midnight[0]) == job_digest(daily[0])
+    assert job_set_id(midnight) == job_set_id(daily)
+
+
+# The identity a deployed crontab's @midnight entry has.  Cluster peers
+# compare the job-set ID, and pending retries and @reboot markers are keyed
+# by the job digest, so a change to either literal repoints live state:
+# treat one as a bug, like the goldens below.  POSIX reference values (the
+# fingerprint is platform-scoped, and a crontab's SHELL=/bin/sh line is a
+# load error on Windows).
+CRONTAB_MIDNIGHT = "SHELL=/bin/sh\n@midnight /usr/local/bin/rotate-logs\n"
+CRONTAB_MIDNIGHT_JOB_SET_ID = (
+    "v1:ef819609e349ba564dd658163f27007b078b17f6ea55f7e62db35845bd647412"
+)
+CRONTAB_MIDNIGHT_DIGEST = (
+    "a899fe89adf5bcffd6129d5c2b1fef598656bf9157e552aefbe664f1ecdd33b5"
+)
+
+
+@pytest.mark.skipif(
+    IS_WINDOWS, reason="golden digest is the POSIX reference (platform-scoped)"
+)
+def test_crontab_midnight_entry_golden_value():
+    jobs = _crontab_jobs(CRONTAB_MIDNIGHT)
+    assert job_set_id(jobs) == CRONTAB_MIDNIGHT_JOB_SET_ID
+    assert job_digest(jobs[0]) == CRONTAB_MIDNIGHT_DIGEST
 
 
 def test_environment_order_independent():

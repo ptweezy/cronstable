@@ -85,15 +85,15 @@ Specifically:
   Ranges (`1-5`), steps (`*/5`), lists (`1,15,30`), and month/weekday names
   (`jan`, `mon-fri`) are supported. Day-of-week accepts both `0` and `7` as
   Sunday. The fields go through the same built-in cron engine that parses
-  YAML `schedule` strings, so both formats share one field dialect; a
-  crontab entry is always five fields (no year or seconds column), and only
-  crontabs accept `@midnight` (see
-  [schedules and time zones](Schedules-and-Timezones)).
+  YAML `schedule` strings, so both formats share one field dialect (see
+  [schedules and time zones](Schedules-and-Timezones)). A crontab entry is
+  always five fields (no year or seconds column).
 - **Nicknames:** `@reboot`, `@yearly`, `@annually`, `@monthly`, `@weekly`,
-  `@daily`, `@midnight`, `@hourly`. `@midnight` is rewritten to its synonym
-  `@daily` at load time. `@reboot` behaves exactly like a YAML `@reboot`
-  schedule: it runs once at startup, and it understands leadership under
-  [clustering](Clustering-and-Leader-Election).
+  `@daily`, `@midnight`, `@hourly`, the same nicknames a YAML `schedule`
+  accepts. The loader rewrites `@midnight` to its synonym `@daily`, so the
+  job reports its schedule as `@daily`. `@reboot` behaves exactly like a
+  YAML `@reboot` schedule: it runs once at startup, and it understands
+  leadership under [clustering](Clustering-and-Leader-Election).
 - **Environment assignments:** `NAME = value` lines apply to the entries
   *below* them, exactly as in cron. A later reassignment affects later
   entries only. Values may be single- or double-quoted to preserve leading
