@@ -267,6 +267,16 @@ def _engine_accepts(expr: str, hash_key: str | None) -> bool:
 _STAR_STEP = re.compile(r"^\*/(\d+)$")
 
 
+def _star_step(spec: str) -> int | None:
+    """The step of a ``*/n`` time field as a number, or ``None``.
+
+    The prose prints this number rather than the typed digits, so
+    ``*/05`` reads as "Every 5 minutes".
+    """
+    match = _STAR_STEP.match(spec)
+    return None if match is None else int(match.group(1))
+
+
 def describe_cron(
     expr: str, hash_key: str | None = None, tab: CronTab | None = None
 ) -> str:
@@ -315,6 +325,12 @@ def describe_cron(
         else:
             return "Custom schedule: %s" % expr
         mi, hr, dom, mon, dow = core
+        # a step of 1 selects every value, the same set as "*", so a time
+        # field spelled "*/1" reads as "*" does ("Every minute")
+        sec_spec, mi, hr = (
+            "*" if _star_step(spec) == 1 else spec
+            for spec in (sec_spec, mi, hr)
+        )
         dom_plain, dom_phrases = _split_special_dom(dom)
         dow_plain, dow_phrases = _split_special_dow(dow)
         minutes = expand_field(mi, 0, 59)
@@ -397,25 +413,25 @@ def _describe_time(
     hours: list[int] | None,
 ) -> str:
     """The leading time-of-day phrase of :func:`describe_cron`."""
-    step_m = _STAR_STEP.match(mi)
-    step_h = _STAR_STEP.match(hr)
+    step_m = _star_step(mi)
+    step_h = _star_step(hr)
     # "*/n" only reads as a true fixed interval when n divides the span;
     # otherwise the pre-boundary gap is shorter, so enumerate instead.
-    step_m_ok = step_m is not None and 60 % int(step_m.group(1)) == 0
-    step_h_ok = step_h is not None and 24 % int(step_h.group(1)) == 0
+    step_m_ok = step_m is not None and 60 % step_m == 0
+    step_h_ok = step_h is not None and 24 % step_h == 0
     if minutes is None and hours is None:
         return "Every minute"
     if step_m_ok and hours is None:
         assert step_m is not None
-        return "Every %s minutes" % step_m.group(1)
+        return "Every %d minutes" % step_m
     if minutes is None and step_h_ok:
         assert step_h is not None
-        return "Every minute, every %s hours" % step_h.group(1)
+        return "Every minute, every %d hours" % step_h
     if minutes is not None and hours is None and mi.isdigit():
         return "Every hour at :%s" % pad2(int(mi))
     if step_h_ok and mi.isdigit():
         assert step_h is not None
-        return "At :%s every %s hours" % (pad2(int(mi)), step_h.group(1))
+        return "At :%s every %d hours" % (pad2(int(mi)), step_h)
     if mi.isdigit() and hr.isdigit():
         return "At %s:%s" % (pad2(int(hr)), pad2(int(mi)))
     mp = (
@@ -449,14 +465,14 @@ def _describe_seconds(
     merely sub-select within the matched minutes, so they append as a
     qualifying clause instead of overstating the frequency.
     """
-    step_s = _STAR_STEP.match(sec_spec)
-    step_s_ok = step_s is not None and 60 % int(step_s.group(1)) == 0
+    step_s = _star_step(sec_spec)
+    step_s_ok = step_s is not None and 60 % step_s == 0
     if top_free:
         if seconds is None:
             return "Every second"
         if step_s_ok:
             assert step_s is not None
-            return "Every %s seconds" % step_s.group(1)
+            return "Every %d seconds" % step_s
         return "At second%s %s" % (
             "s" if len(seconds) > 1 else "",
             ", ".join(pad2(x) for x in seconds),

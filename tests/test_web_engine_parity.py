@@ -116,6 +116,23 @@ _PROTOTYPE_NAMES = [
     "0 0 * * __proto__#2",
 ]
 
+#: Daemon-valid spellings for the describers: seconds columns that parse
+#: to second 0 alone, a star beside L ranges that name no day, and star
+#: steps with zero padding or a step of 1. The golden corpus holds the
+#: engine vectors that tests/gen_cron_golden.py records, so these stay
+#: here.
+_DESCRIBE_CASES = [
+    "00 0 0 * * * *",
+    "00 * * * * * *",
+    "0 0 * * *,L6-3",
+    "0 0 1 * *,L7-3",
+    "5 * * * * *,L6-3 *",
+    "*/1 * * * *",
+    "*/05 * * * *",
+    "0 */1 * * *",
+    "*/1 * * * * * *",
+]
+
 
 def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
     with open(GOLDEN, encoding="utf-8") as f:
@@ -123,8 +140,12 @@ def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
             set(json.load(f)["exprs"])
             | set(_STEP_REJECTS)
             | set(_PROTOTYPE_NAMES)
+            | set(_DESCRIBE_CASES)
         )
     expected = _python_side(exprs)
+    # each describer case reaches the byte-for-byte comparison below
+    for expr in _DESCRIBE_CASES:
+        assert expected[expr]["valid"], expr
 
     with playwright_api.sync_playwright() as p:
         try:

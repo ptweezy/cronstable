@@ -7233,23 +7233,29 @@ var qrcode = function() {
     if (f.length === 6) { core = f.slice(0, 5); yr = f[5]; }
     else if (f.length === 7) { sec = f[0]; core = f.slice(1, 6); yr = f[6]; }
     else core = f;
-    const [mi, h, dom, mon, dow] = core;
-    // '?' reads as '*' in the day fields (Quartz spelling), like the engine
-    const unres = (t) => t === "*" || t === "?";
-    const everyMin = mi === "*", everyHr = h === "*", everyDom = unres(dom), everyMon = mon === "*", everyDow = unres(dow);
-    const stepM = mi.match(/^\*\/(\d+)$/), stepH = h.match(/^\*\/(\d+)$/);
+    // the step of a "*/n" time field as a number, so "*/05" reads as
+    // "Every 5 minutes" (croninfo._star_step)
+    const starStep = (t) => { const m = t.match(/^\*\/(\d+)$/); return m ? +m[1] : null; };
+    // a step of 1 selects every value, the same set as "*", so a time
+    // field spelled "*/1" reads as "*" does ("Every minute")
+    const asStar = (t) => (starStep(t) === 1 ? "*" : t);
+    sec = asStar(sec);
+    const [, , dom, mon, dow] = core;
+    const mi = asStar(core[0]), h = asStar(core[1]);
+    const everyMin = mi === "*", everyHr = h === "*", everyMon = mon === "*";
+    const stepM = starStep(mi), stepH = starStep(h);
     // "*/n" only reads as a true fixed interval when n divides the field's span
     // (60 minutes / 24 hours); otherwise the last gap before the boundary is
     // shorter, so fall through to enumerating the actual values instead.
-    const stepMok = stepM && (60 % +stepM[1] === 0);
-    const stepHok = stepH && (24 % +stepH[1] === 0);
+    const stepMok = stepM != null && 60 % stepM === 0;
+    const stepHok = stepH != null && 24 % stepH === 0;
 
     let timePart;
     if (everyMin && everyHr) timePart = "Every minute";
-    else if (stepMok && everyHr) timePart = "Every " + stepM[1] + " minutes";
-    else if (everyMin && stepHok) timePart = "Every minute, every " + stepH[1] + " hours";
+    else if (stepMok && everyHr) timePart = "Every " + stepM + " minutes";
+    else if (everyMin && stepHok) timePart = "Every minute, every " + stepH + " hours";
     else if (!everyMin && everyHr && /^\d+$/.test(mi)) timePart = "Every hour at :" + pad2(+mi);
-    else if (stepHok && /^\d+$/.test(mi)) timePart = "At :" + pad2(+mi) + " every " + stepH[1] + " hours";
+    else if (stepHok && /^\d+$/.test(mi)) timePart = "At :" + pad2(+mi) + " every " + stepH + " hours";
     else if (/^\d+$/.test(mi) && /^\d+$/.test(h)) timePart = "At " + pad2(+h) + ":" + pad2(+mi);
     else {
       const mins = p.minute.values, hrs = p.hour.values;
@@ -7263,20 +7269,24 @@ var qrcode = function() {
     // keeps parse-crontab's AND rule ('0 0 13 * 5' is Friday the 13th),
     // unlike standard cron's OR, so the prose must say so too; the
     // wording mirrors the server describer (croninfo.describe_cron),
-    // including the special day-form phrases in source order.
+    // including the special day-form phrases in source order. The two
+    // Custom fallbacks below are croninfo._finish_split's.
     // A star among the plain items ("*,L" or "1,*,L") already covers
     // every day; the phrases would overstate the restriction, so punt.
     const starItem = (t) => String(t).trim().toLowerCase().split(",").some((s) => s === "*" || s === "?");
-    const dowPhr = everyDow ? [] : dowPhrases(dow);
-    const domPhr = everyDom ? [] : domPhrases(dom);
-    if ((!everyDom && (p.dom.values === null || (domPhr.length && starItem(dom)))) ||
-        (!everyDow && (p.dow.values === null || (dowPhr.length && starItem(dow)))))
+    const dowPhr = dowPhrases(dow);
+    const domPhr = domPhrases(dom);
+    if ((domPhr.length && starItem(dom)) || (dowPhr.length && starItem(dow)))
       return "Custom schedule: " + expr;
-    const dowVals = everyDow ? [] : (p.dow.values || []);
-    const domVals = everyDom ? [] : (p.dom.values || []);
-    // restricted but nothing usable (a reversed L range): no honest prose
-    if ((!everyDow && !dowVals.length && !dowPhr.length) ||
-        (!everyDom && !domVals.length && !domPhr.length))
+    // A null value list is a plain star ('*' or the Quartz '?'), alone or
+    // beside L ranges that name no day ("*,L6-3"), so the field restricts
+    // nothing, as in croninfo.
+    const freeDom = p.dom.values === null, freeDow = p.dow.values === null;
+    const dowVals = p.dow.values || [];
+    const domVals = p.dom.values || [];
+    // restricted but nothing usable (only a reversed L range): no honest prose
+    if ((!freeDow && !dowVals.length && !dowPhr.length) ||
+        (!freeDom && !domVals.length && !domPhr.length))
       return "Custom schedule: " + expr;
     const dayClauses = [];
     if (dowVals.length || dowPhr.length)
@@ -7295,20 +7305,23 @@ var qrcode = function() {
     // restrict to specific year(s) when a year column is present (6-/7-field)
     if (yr !== "*") clauses.push("in " + listJoin(p.year.values.map(String)));
     let base = [timePart, ...clauses].join(", ");
-    // A leading second column (7-field) with a non-default seconds value.
-    if (p.hasSeconds && sec !== "0") {
-      const stepS = sec.match(/^\*\/(\d+)$/), everySec = sec === "*";
-      const stepSok = stepS && (60 % +stepS[1] === 0);
+    // A leading second column (7-field) whose parsed values differ from the
+    // default second 0. The test reads values, not text, like croninfo's:
+    // "00" and "0,0" are second 0 alone and add no clause.
+    const secs = p.second.values;
+    if (p.hasSeconds && !(secs && secs.length === 1 && secs[0] === 0)) {
+      const stepS = starStep(sec), everySec = sec === "*";
+      const stepSok = stepS != null && 60 % stepS === 0;
       // A standalone cadence phrase ("Every second" / "Every N seconds") is
       // only TRUE when nothing above the seconds column is restricted -- the
       // job really does fire every (Nth) second of every minute. When a
       // minute/hour/day IS restricted the seconds only sub-select within those
       // matched minutes, so leading with "Every second" would overstate the
       // frequency (e.g. "* 30 * * * * *" fires 60x during :30, not 3600x/hr).
-      const topFree = everyMin && everyHr && everyDom && everyMon && everyDow && yr === "*";
+      const topFree = everyMin && everyHr && freeDom && everyMon && freeDow && yr === "*";
       if (topFree) {
         if (everySec) return "Every second";
-        if (stepSok) return "Every " + stepS[1] + " seconds";
+        if (stepSok) return "Every " + stepS + " seconds";
         return "At second" + (p.second.values.length > 1 ? "s " : " ") + p.second.values.map((x) => pad2(x)).join(", ");
       }
       // Restricted above seconds: append the seconds as a qualifying clause,
