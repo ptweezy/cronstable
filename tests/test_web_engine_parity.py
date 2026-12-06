@@ -73,7 +73,7 @@ def _python_side(exprs):
         try:
             tab = CronTab(expr)
         except (ValueError, KeyError):
-            out[expr] = {"valid": False}
+            out[expr] = {"valid": False, "describe": describe_cron(expr)}
             continue
         fires = [
             int(dt.replace(tzinfo=datetime.UTC).timestamp() * 1000)
@@ -100,6 +100,22 @@ _STEP_REJECTS = [
     "0 0 * * */2.5",
 ]
 
+#: Text that names an ``Object.prototype`` member once lowercased, as a
+#: whole expression (the nickname tables) and as a month or weekday item
+#: (the name tables). The daemon rejects each one and describes it as a
+#: custom schedule; the client must not throw on it, must not affirm it,
+#: and must describe it the same way. Like ``_STEP_REJECTS``, these stay
+#: out of the golden corpus.
+_PROTOTYPE_NAMES = [
+    "constructor",
+    "__proto__",
+    "CONSTRUCTOR",
+    "0 0 * constructor *",
+    "0 0 * jan-__proto__ *",
+    "0 0 * * mon,constructor",
+    "0 0 * * __proto__#2",
+]
+
 #: Daemon-valid spellings for the describers: seconds columns that parse
 #: to second 0 alone, a star beside L ranges that name no day, and star
 #: steps with zero padding or a step of 1. The golden corpus holds the
@@ -123,6 +139,7 @@ def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
         exprs = sorted(
             set(json.load(f)["exprs"])
             | set(_STEP_REJECTS)
+            | set(_PROTOTYPE_NAMES)
             | set(_DESCRIBE_CASES)
         )
     expected = _python_side(exprs)
@@ -140,40 +157,47 @@ def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.set_content("<html><body></body></html>")
         page.add_script_tag(content=_engine_script())
-        got = page.evaluate(
-            """(args) => {
-                const out = {};
-                for (const expr of args.exprs) {
+        # One result per expression, in order: in an object keyed by the
+        # expression text, the "__proto__" entry would set the object's
+        # prototype instead of adding a key.
+        results = page.evaluate(
+            """(args) => args.exprs.map((expr) => {
+                try {
                     const p = window.__engine.parseCron(expr);
+                    const rejected = window.__engine.cronRejected(expr);
                     // what the schedule sandbox affirms: a fields-typed
                     // parse the validity gate does not veto (describeCron
                     // gates its confident prose on exactly this pair)
-                    const affirmed = p.type === "fields" &&
-                        !window.__engine.cronRejected(expr);
+                    const affirmed = p.type === "fields" && !rejected;
+                    const describe = window.__engine.describeCron(expr);
                     if (p.type !== "fields") {
-                        out[expr] = {
-                            valid: false, type: p.type, affirmed
+                        return {
+                            valid: false, type: p.type, affirmed, describe
                         };
-                        continue;
                     }
                     const runs = window.__engine.nextRuns(
                         p, args.count, "UTC", args.fromMs);
-                    out[expr] = {
+                    return {
                         valid: true,
                         affirmed,
                         fires: runs.map((x) => x.t),
-                        describe: window.__engine.describeCron(expr),
+                        describe,
                     };
+                } catch (err) {
+                    return { threw: String(err) };
                 }
-                return out;
-            }""",
+            })""",
             {"exprs": exprs, "fromMs": _FROM_MS, "count": _COUNT},
         )
         browser.close()
 
     assert not errors, errors
+    got = dict(zip(exprs, results, strict=True))
     for expr in exprs:
         py, js = expected[expr], got[expr]
+        assert "threw" not in js, "client engine threw on {!r}: {}".format(
+            expr, js.get("threw")
+        )
         if not py["valid"]:
             # The tolerant PARSER may still chew on it (it degrades while
             # the user types), but the sandbox must not AFFIRM it: a
@@ -187,6 +211,8 @@ def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
                 "client affirmed a daemon-rejected expression: "
                 "{!r}".format(expr)
             )
+            if expr in _PROTOTYPE_NAMES:
+                assert py["describe"] == js["describe"], expr
             continue
         if not js["valid"]:
             # @reboot and unkeyed H forms never reach here (the daemon
