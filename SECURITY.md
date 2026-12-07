@@ -89,3 +89,13 @@ post-quantum hybrid of ML-KEM-768 and X25519, where the platform supports it,
 and an X25519 sealed box elsewhere. The maintainer treats a finding as high
 severity if it lets a relay operator or a network observer recover alert
 content or link devices.
+
+## Release verification
+
+Each release carries `SHA256SUMS`, `SHA512SUMS`, and `SHA512SUMS.sig`, a
+detached ML-DSA-87 signature of `SHA512SUMS`. The public key is
+`packaging/release-signing/cronstable-release-mldsa87.pub.pem`. See
+[verify a release](https://github.com/ptweezy/cronstable/wiki/Release-Pipeline#verify-a-release).
+The
+[cryptographic inventory](https://github.com/ptweezy/cronstable/wiki/Cryptographic-Inventory)
+lists every algorithm that cronstable uses and where.

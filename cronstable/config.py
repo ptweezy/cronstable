@@ -6346,8 +6346,18 @@ _DIR_FILE_INCLUDED = threading.local()
 #: hashes to it, so a signature that holds it never validates.
 _DIGEST_CONFLICT = "conflict"
 
+
+def _source_digest(data: bytes) -> str:
+    """The digest that change detection takes of a source's bytes.
+
+    The first 32 hex digits of the SHA-256 digest. The digest stays in this
+    process: nothing stores it or sends it to a peer.
+    """
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
 #: The digest _read_source reports for a read that returned no bytes.
-_NO_BYTES_DIGEST = hashlib.blake2b(b"", digest_size=16).hexdigest()
+_NO_BYTES_DIGEST = _source_digest(b"")
 
 #: Reported by _read_source in place of a digest when a read through a
 #: descriptor path began past the start of a regular file.
@@ -6439,11 +6449,7 @@ def _read_source(path: str) -> bytes:
         tail = _descriptor_path(path) and _read_past_start(stream, len(data))
     if getattr(_DIR_FILE_PARSED, "stack", None):
         # the digest _dir_file_content_sig takes of the same bytes
-        digest = (
-            _DIGEST_TAIL
-            if tail
-            else hashlib.blake2b(data, digest_size=16).hexdigest()
-        )
+        digest = _DIGEST_TAIL if tail else _source_digest(data)
         _note_parsed(((os.path.abspath(path), digest),))
     return data
 
@@ -6513,9 +6519,7 @@ def _dir_file_content_sig(
     for src in sorted(sources):
         try:
             with open(src, "rb") as handle:
-                digest: str | None = hashlib.blake2b(
-                    handle.read(), digest_size=16
-                ).hexdigest()
+                digest: str | None = _source_digest(handle.read())
         except OSError:
             digest = None
         parts.append((src, digest))
