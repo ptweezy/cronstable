@@ -36,7 +36,7 @@ from strictyaml import (
 from strictyaml import Optional as Opt
 from strictyaml.ruamel.error import YAMLError
 
-from cronstable import crontabs, netutil, platform
+from cronstable import crontabs, cryptoprofile, netutil, platform
 from cronstable.cronexpr import LOCAL_ZONE, CronTab
 from cronstable.croninfo import Finding, lint_schedule
 
@@ -1578,6 +1578,12 @@ CONFIG_SCHEMA = EmptyDict() | Map(
                 # web.authToken. See _validate_push_config.
                 Opt("allowUnauthenticated"): Bool(),
             }
+        ),
+        # The cryptographic profile for the whole process: every TLS
+        # listener and client, and the push suites a device may pair under.
+        # See cronstable.cryptoprofile and _validate_crypto_config.
+        Opt("crypto"): Map(
+            {"profile": Enum(list(cryptoprofile.PROFILES))},
         ),
     }
 )
@@ -5029,9 +5035,25 @@ def _validate_push_config(config: "CronstableConfig") -> None:
         return
     # Imported here, not at module top: cronstable.push pulls in aiohttp,
     # which a bare config parse should not pay for.
+    from cronstable import push
     from cronstable.push import HAVE_PYNACL
 
-    if not HAVE_PYNACL:
+    profile = crypto_profile(config)
+    if cryptoprofile.restricted(profile):
+        # A restricted profile permits one suite, which PyNaCl does not
+        # seal, so the gate moves to the library that does.
+        if not push.sealable_suites(profile):
+            raise ConfigError(
+                "a `push:` section is configured under crypto.profile {}, "
+                "which permits the {} suite only, and this install cannot "
+                "seal it; install cryptography 50.0.2 or newer (pip "
+                'install "cryptography>=50.0.2,<51") or remove the '
+                "section. Push alerts fail closed rather than silently "
+                "self-disabling.".format(
+                    profile, ", ".join(sorted(push.PROFILE_SUITES))
+                )
+            )
+    elif not HAVE_PYNACL:
         raise ConfigError(
             "a `push:` section is configured but PyNaCl is not installed; "
             'install the push extra (pip install "cronstable[push]") or '
@@ -5070,6 +5092,80 @@ def _validate_push_config(config: "CronstableConfig") -> None:
                 "protected by other means (an mTLS-terminating proxy, a "
                 "network policy).".format(", ".join(routable))
             )
+
+
+def crypto_profile(config: "CronstableConfig") -> str:
+    """The cryptographic profile ``config`` asks the process to run under.
+
+    ``crypto.profile`` when a ``crypto:`` section exists, and otherwise the
+    profile the environment names (see :mod:`cronstable.cryptoprofile`).
+    Raises :exc:`ConfigError` for an unknown name in the environment.
+    """
+    section = config.crypto_config
+    if section is not None:
+        return str(section["profile"])
+    try:
+        return cryptoprofile.from_environment()
+    except cryptoprofile.ProfileError as ex:
+        raise ConfigError(str(ex)) from ex
+
+
+def _validate_crypto_config(config: "CronstableConfig") -> None:
+    """Refuse a restricted cryptographic profile that cannot be enforced.
+
+    Runs at the top-level parse (from :func:`_validate_cross_sections`).
+    A restricted profile is a promise about every connection the process
+    makes, so each check refuses the configuration: a daemon that starts
+    under ``cnsa2`` and then negotiates something else has broken the one
+    thing the setting is for.
+    """
+    name = crypto_profile(config)
+    if not cryptoprofile.restricted(name):
+        return
+    # Imported here, not at module top: a parse under the default profile
+    # never needs the TLS helpers.
+    from cronstable import tlsutil
+
+    reason = tlsutil.profile_unsupported_reason(name)
+    if reason is not None:
+        raise ConfigError(
+            "crypto.profile: {}. The container images include a runtime "
+            "that can enforce it.".format(reason)
+        )
+    # The Sentry SDK opens its own TLS connections and takes no context,
+    # so nothing here can hold them to the profile.
+    sentry_users = sorted(
+        {
+            where
+            for where, report in _report_blocks(config)
+            if any(
+                source is not None
+                for source in (
+                    (report.get("sentry") or {}).get("dsn") or {}
+                ).values()
+            )
+        }
+    )
+    if sentry_users:
+        raise ConfigError(
+            "crypto.profile {} cannot cover the Sentry reporter, whose SDK "
+            "opens its own TLS connections; remove report.sentry from {} "
+            "or report through a webhook, which runs under the "
+            "profile".format(name, ", ".join(sentry_users))
+        )
+    # The same holds for the official Kubernetes client. `auto` takes the
+    # built-in HTTP transport under a restricted profile.
+    cluster: dict[str, Any] = config.cluster_config or {}
+    if (
+        cluster.get("backend") == "kubernetes"
+        and (cluster.get("kubernetes") or {}).get("clientLibrary") == "library"
+    ):
+        raise ConfigError(
+            "crypto.profile {} cannot cover the official Kubernetes "
+            "client, which opens its own TLS connections; set "
+            "cluster.kubernetes.clientLibrary to http or auto, which use "
+            "the built-in transport under the profile".format(name)
+        )
 
 
 def _merge_pools(base, extra):
@@ -5127,6 +5223,9 @@ class CronstableConfig:
     mcp_config: MCPConfig | None = None
     notify_config: dict[str, Any] | None = None
     push_config: dict[str, Any] | None = None
+    # The `crypto:` section, or None where no file has one. Read the
+    # profile through crypto_profile(), which then asks the environment.
+    crypto_config: dict[str, Any] | None = None
     pools: dict[str, dict[str, int]] = field(default_factory=dict)
     # This file's defaults: block merged over its includes' deltas, without
     # DEFAULT_CONFIG. Includers merge this, never job_defaults, which holds
@@ -5507,6 +5606,16 @@ def resolve_bonjour_config(
     return {"name": None}
 
 
+def _adopt_included_section(kind: str, current: Any, included: Any) -> Any:
+    """An at-most-once section after one include: ``current``, or the
+    included file's, and a :exc:`ConfigError` when both files have one."""
+    if not included:
+        return current
+    if current:
+        raise ConfigError("multiple {} configs".format(kind))
+    return included
+
+
 def _config_from_doc(
     doc: dict,
     path: str,
@@ -5538,6 +5647,7 @@ def _config_from_doc(
         _build_notify_config(doc["notify"]) if "notify" in doc else None
     )
     pushconf = _build_push_config(doc["push"]) if "push" in doc else None
+    cryptoconf = doc.get("crypto")
     pools = _merge_pools({}, doc.get("pools", {}))
     for include in doc.get("include", ()):
         inc_path = os.path.join(os.path.dirname(path), include)
@@ -5580,6 +5690,9 @@ def _config_from_doc(
             if pushconf:
                 raise ConfigError("multiple push configs")
             pushconf = inc_config.push_config
+        cryptoconf = _adopt_included_section(
+            "crypto", cryptoconf, inc_config.crypto_config
+        )
     own_defaults = doc.get("defaults", {})
     defaults = mergedicts(DEFAULT_CONFIG, inc_defaults_merged)
     defaults = mergedicts(defaults, own_defaults)
@@ -5611,6 +5724,7 @@ def _config_from_doc(
         mcp_config=mcpconf,
         notify_config=notifyconf,
         push_config=pushconf,
+        crypto_config=cryptoconf,
         pools=pools,
         defaults_delta=mergedicts(inc_defaults_merged, own_defaults),
     )
@@ -5735,6 +5849,7 @@ def _validate_cross_sections(config: CronstableConfig) -> None:
     _validate_dags(config)
     _validate_mcp_config(config)
     _validate_push_config(config)
+    _validate_crypto_config(config)
     _validate_eventlog_config(config)
     _warn_if_resource_limits_unsupported(config)
     _warn_if_mail_login_unencrypted(config)
@@ -6346,8 +6461,20 @@ _DIR_FILE_INCLUDED = threading.local()
 #: hashes to it, so a signature that holds it never validates.
 _DIGEST_CONFLICT = "conflict"
 
+
+def _source_digest(data: bytes) -> str:
+    """The digest that change detection takes of a source's bytes.
+
+    The call names no digest size and keeps the first 32 hex digits of the
+    full BLAKE2b digest. A Python that serves ``hashlib`` from OpenSSL
+    alone, such as RHEL's in FIPS mode, has BLAKE2b at its full length
+    only.
+    """
+    return hashlib.blake2b(data, usedforsecurity=False).hexdigest()[:32]
+
+
 #: The digest _read_source reports for a read that returned no bytes.
-_NO_BYTES_DIGEST = hashlib.blake2b(b"", digest_size=16).hexdigest()
+_NO_BYTES_DIGEST = _source_digest(b"")
 
 #: Reported by _read_source in place of a digest when a read through a
 #: descriptor path began past the start of a regular file.
@@ -6439,11 +6566,7 @@ def _read_source(path: str) -> bytes:
         tail = _descriptor_path(path) and _read_past_start(stream, len(data))
     if getattr(_DIR_FILE_PARSED, "stack", None):
         # the digest _dir_file_content_sig takes of the same bytes
-        digest = (
-            _DIGEST_TAIL
-            if tail
-            else hashlib.blake2b(data, digest_size=16).hexdigest()
-        )
+        digest = _DIGEST_TAIL if tail else _source_digest(data)
         _note_parsed(((os.path.abspath(path), digest),))
     return data
 
@@ -6513,9 +6636,7 @@ def _dir_file_content_sig(
     for src in sorted(sources):
         try:
             with open(src, "rb") as handle:
-                digest: str | None = hashlib.blake2b(
-                    handle.read(), digest_size=16
-                ).hexdigest()
+                digest: str | None = _source_digest(handle.read())
         except OSError:
             digest = None
         parts.append((src, digest))
@@ -6646,9 +6767,9 @@ def _claim_config_dir_section(
 ) -> tuple[Any, str | None]:
     """Adopt one at-most-once section from a config-dir file.
 
-    web/cluster/state/mcp/logging/notify/push may each appear in at most
-    one file of a config directory; a second appearance is refused with
-    an error naming both files.
+    web/cluster/state/mcp/logging/notify/push/crypto may each appear in at
+    most one file of a config directory; a second appearance is refused
+    with an error naming both files.
     """
     if new_value is None:
         return current, current_source
@@ -6715,6 +6836,8 @@ def _parse_config_dir(
     notify_config_source_fname: str | None = None
     push_config: dict[str, Any] | None = None
     push_config_source_fname: str | None = None
+    crypto_config: dict[str, Any] | None = None
+    crypto_config_source_fname: str | None = None
     pools: dict[str, dict[str, int]] = {}
     defaults_delta: dict[str, Any] = {}
     entries = _config_dir_entries(config_arg)
@@ -6789,6 +6912,13 @@ def _parse_config_dir(
             push_config_source_fname,
             direntry.path,
         )
+        crypto_config, crypto_config_source_fname = _claim_config_dir_section(
+            "crypto",
+            config.crypto_config,
+            crypto_config,
+            crypto_config_source_fname,
+            direntry.path,
+        )
         defaults_delta = mergedicts(defaults_delta, config.defaults_delta)
     if config_errors:
         raise ConfigError("\n---".join(config_errors.values()))
@@ -6808,6 +6938,7 @@ def _parse_config_dir(
         mcp_config=mcp_config,
         notify_config=notify_config,
         push_config=push_config,
+        crypto_config=crypto_config,
         pools=pools,
         defaults_delta=defaults_delta,
     )

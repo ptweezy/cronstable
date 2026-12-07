@@ -32,8 +32,22 @@ class RecoveryUnavailable(RecoveryError):
 
 def digest(value):
     return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode(),
+        usedforsecurity=False,
     ).hexdigest()
+
+
+def _kept_artifact(record):
+    """The fields of an artifact record that a recovery copies.
+
+    ``sha384`` is the integrity digest of a record published under a
+    restricted cryptographic profile. It travels with the copy, so the
+    recovery run's reads are checked like the source run's.
+    """
+    kept = {key: record.get(key) for key in ("name", "sha256", "size", "meta")}
+    if record.get("sha384"):
+        kept["sha384"] = record["sha384"]
+    return kept
 
 
 _LAUNCH_KEYS = (
@@ -218,7 +232,7 @@ def plan(config, source, *, mode="failed", tasks=(), artifacts=()):
     selected.update(k for k, e in entries.items() if e["id"] in reset)
     preserved = sorted(k for k in entries if k not in selected)
     kept_artifacts = [
-        {key: record.get(key) for key in ("name", "sha256", "size", "meta")}
+        _kept_artifact(record)
         for record in artifacts
         if str(record.get("name", "")).partition("/")[0] in preserved
     ]

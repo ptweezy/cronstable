@@ -1,16 +1,23 @@
-"""Regenerate the cross-implementation X-Wing push vector.
+"""Regenerate the cross-implementation push vectors.
 
 The daemon seals alerts and the app opens them, and each repo's own suite
 proves only that a side can open what that side sealed, so the two can
-drift apart while both stay green.  One frozen fixture closes that gap: a
-32-byte X-Wing seed, the 1216-byte public key both libraries derive from it,
-and one alert plaintext sealed to that key by the daemon's own seal path.
-Install the push extra (``pip install -e ".[push]"``) and run
-this script to print the constant blocks for ``tests/test_push_vectors.py``
-and the app's ``XWingVectorTests.swift``.  The keypair is a pure function of
-``--seed``, so re-running reproduces the committed key exactly; the sealed
-blob is fresh every run because HPKE encapsulates per message, and any blob
-the frozen key opens serves as the vector.
+drift apart while both stay green.  One frozen fixture per HPKE suite
+closes that gap: a seed, the public key both libraries derive from it, and
+one alert plaintext sealed to that key by the daemon's own seal path.
+Install the push extra (``pip install -e ".[push]"``) and run this script
+to print the constant blocks for the Python test module and the app's
+Swift test.  The keypair is a pure function of ``--seed``, so re-running
+reproduces the committed key exactly; the sealed blob is fresh every run
+because HPKE encapsulates per message, and any blob the frozen key opens is
+a valid vector.
+
+``--suite xwing`` (the default) prints the blocks for
+``tests/test_push_vectors.py`` and ``XWingVectorTests.swift``: a 32-byte
+X-Wing seed and a 1216-byte public key.  ``--suite mlkem1024`` prints the
+blocks for ``tests/test_push_vectors_mlkem1024.py`` and
+``MLKEM1024VectorTests.swift``: a 64-byte ML-KEM seed and a 1568-byte
+public key.
 """
 
 import argparse
@@ -37,6 +44,13 @@ import cronstable.push as push
 #: reproduces the committed keypair rather than a new one each run.
 DEFAULT_SEED_HEX = (
     "b4c1e70d5f2a9384c6ee1027bd4f83a51c9de6027f3b48a0d5127ec9a3641f8e"
+)
+
+#: The frozen ML-KEM-1024 seed: the 64 bytes FIPS 203 calls ``d || z``,
+#: which every ML-KEM-1024 key pair is a function of.
+DEFAULT_MLKEM1024_SEED_HEX = (
+    "6f1d0a53c8e2947bb05e3fa1d6c4287e913bd07f4a5c62e8f09b174d2ac6835e"
+    "a4c97e10d35b2f68c1e04a7d93f6520b8e5d1c7a306f94b2e87d0531c6a9f24b"
 )
 
 #: The frozen plaintext: one failure alert in the shape
@@ -83,6 +97,41 @@ def keypair(seed: bytes):
     return hpke.MLKEM768X25519PrivateKey(mlkem_private, x_private), wire
 
 
+def mlkem1024_keypair(seed: bytes):
+    """The ML-KEM-1024 keypair for ``seed``: (private key, 1568-byte key).
+
+    ``seed`` is the 64-byte ``d || z`` of FIPS 203, the form CryptoKit's
+    ``MLKEM1024.PrivateKey`` stores as its ``seedRepresentation``.  The
+    wire key is the encapsulation key as FIPS 203 encodes it.
+    """
+    private = mlkem.MLKEM1024PrivateKey.from_seed_bytes(seed)
+    return private, private.public_key().public_bytes_raw()
+
+
+#: Per suite: the default seed, the seed's size, the keypair builder, the
+#: wire key's size, the sealing overhead, and the two test files' names.
+SUITES = {
+    "xwing": (
+        DEFAULT_SEED_HEX,
+        32,
+        keypair,
+        1216,
+        1136,
+        "tests/test_push_vectors.py",
+        "XWingVectorTests.swift",
+    ),
+    "mlkem1024": (
+        DEFAULT_MLKEM1024_SEED_HEX,
+        64,
+        mlkem1024_keypair,
+        1568,
+        1584,
+        "tests/test_push_vectors_mlkem1024.py",
+        "MLKEM1024VectorTests.swift",
+    ),
+}
+
+
 def _chunks(text: str, width: int) -> list[str]:
     return [text[i : i + width] for i in range(0, len(text), width)]
 
@@ -124,17 +173,36 @@ def _swift_escape(text: str) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--suite",
+        choices=sorted(SUITES),
+        default="xwing",
+        help="the sealing suite to print a vector for (default: xwing)",
+    )
+    parser.add_argument(
         "--seed",
-        default=DEFAULT_SEED_HEX,
-        help="32-byte X-Wing seed, hex (default: the frozen one)",
+        default=None,
+        help="the suite's seed, hex (default: the frozen one)",
     )
     args = parser.parse_args()
 
-    seed = bytes.fromhex(args.seed)
-    if len(seed) != 32:
-        sys.exit("seed must be exactly 32 bytes ({} hex chars)".format(64))
+    (
+        default_seed,
+        seed_bytes,
+        build_keypair,
+        key_bytes,
+        overhead,
+        python_file,
+        swift_file,
+    ) = SUITES[args.suite]
+    seed = bytes.fromhex(args.seed or default_seed)
+    if len(seed) != seed_bytes:
+        sys.exit(
+            "seed must be exactly {} bytes ({} hex chars)".format(
+                seed_bytes, seed_bytes * 2
+            )
+        )
 
-    _, wire = keypair(seed)
+    _, wire = build_keypair(seed)
     public_b64 = base64.b64encode(wire).decode("ascii")
     plaintext = json.dumps(
         PLAINTEXT_DOC, separators=(",", ":"), ensure_ascii=False
@@ -142,11 +210,11 @@ def main() -> None:
 
     # Seal through the daemon's own path, so the fixture is what a real
     # alert looks like on the wire rather than a hand-rolled lookalike.
-    ciphertext_b64 = push.seal_to_device(public_b64, plaintext, "xwing")
+    ciphertext_b64 = push.seal_to_device(public_b64, plaintext, args.suite)
     sealed = base64.b64decode(ciphertext_b64)
 
-    assert len(wire) == 1216, len(wire)
-    assert len(sealed) == len(plaintext) + 1136, len(sealed)
+    assert len(wire) == key_bytes, len(wire)
+    assert len(sealed) == len(plaintext) + overhead, len(sealed)
 
     import cryptography
 
@@ -162,13 +230,13 @@ def main() -> None:
     print("# plaintext     {} bytes".format(len(plaintext)))
     print("# ciphertext    {} bytes".format(len(sealed)))
     print()
-    print("--- tests/test_push_vectors.py ---")
+    print("--- {} ---".format(python_file))
     print(_python_block("SEED_B64", seed_b64))
     print(_python_block("PUBLIC_KEY_B64", public_b64))
     print(_python_block("CIPHERTEXT_B64", ciphertext_b64))
     print(_python_block("PLAINTEXT_JSON", plaintext_text, quote="'"))
     print()
-    print("--- XWingVectorTests.swift ---")
+    print("--- {} ---".format(swift_file))
     print(_swift_block("seedBase64", seed_b64))
     print(_swift_block("publicKeyBase64", public_b64))
     print(_swift_block("ciphertextBase64", ciphertext_b64))

@@ -6,8 +6,8 @@ can decrypt alert contents.
 
 The encryption model: the daemon seals each alert to every paired device's
 public key under the device's sealing suite (a libsodium sealed box for
-`x25519`, X-Wing HPKE for `xwing`), so only that device's private key can
-open the payload. That key is generated on the phone and never leaves it.
+`x25519`, X-Wing HPKE for `xwing`, ML-KEM-1024 HPKE for `mlkem1024`), so
+only that device's private key can open the payload. That key is generated on the phone and never leaves it.
 The relay forwards alerts to the platform push service (APNs), and sees only
 a device token, a ciphertext, an opaque coalescing hash (keyed with a
 per-installation salt the relay never sees), a priority, and an event flag,
@@ -23,8 +23,8 @@ pip install "cronstable[push]"
 
 The extra carries two libraries. PyNaCl, which bundles libsodium, seals
 the `x25519` suite on every platform. `cryptography` seals the post-quantum
-`xwing` suite (see [pairing devices](#pairing-devices)) and comes along on
-every platform it publishes a wheel for. The release binaries and the
+`xwing` and `mlkem1024` suites (see [pairing devices](#pairing-devices)) and
+comes along on every platform it publishes a wheel for. The release binaries and the
 container images bundle both. A build that cannot carry PyNaCl ships
 without push, and the daemon then refuses to start with a config that asks
 for it and reports an error that says so. A build that cannot carry
@@ -88,7 +88,7 @@ binaries do, by running `cronstable --sealable-suites` and requiring
 Install `cryptography` on every node that shares a device registry. The
 pairing is stored once and read by all of them, while the library is per
 node, so a node without `cryptography` cannot page a device that paired
-under `xwing`.
+under `xwing` or `mlkem1024`.
 
 Then configure the daemon-global `push:` section, which says where alerts
 go and where device pairings are stored:
@@ -231,10 +231,10 @@ $ curl -X POST http://127.0.0.1:8080/push/devices \
 ```
 
 `publicKey` must be base64 decoding to the length its `suite` requires (32
-bytes for the default `x25519`, 1216 bytes for `xwing`) and be a usable key
-for that suite. At pairing, rather than on the first alert, the daemon
-rejects a key its library refuses to seal to: an all-zero or low-order
-X25519 key, or an unusable X-Wing key. `suite` is optional and defaults to
+bytes for the default `x25519`, 1216 bytes for `xwing`, 1568 bytes for
+`mlkem1024`) and be a usable key for that suite. At pairing, rather than on
+the first alert, the daemon rejects a key its library refuses to seal to: an
+all-zero or low-order X25519 key, or an unusable X-Wing or ML-KEM-1024 key. `suite` is optional and defaults to
 `x25519`. The daemon refuses a pairing that names a suite it cannot seal
 to, rather than storing a record whose every alert would fail. `name`,
 `platform`, and `pushToken` are bounded strings. Validation failures are a
@@ -323,6 +323,43 @@ Revoking the pairing stops future alerts to that device. To also revoke its
 API access, drop its `web.authTokens` entry and reload. Endpoint details are
 in the [HTTP control API](HTTP-API#get-pushdevices).
 
+### The `mlkem1024` suite and cryptographic profiles
+
+`mlkem1024` seals with HPKE under ML-KEM-1024, HKDF-SHA384, and AES-256-GCM,
+which are all CNSA 2.0 algorithms. Sealing under it requires the
+`cryptography` library, the same one that seals `xwing`, and the daemon
+proves it with a probe seal before advertising it. Its ciphertext is the
+widest of the three suites, so its alerts carry the shortest log tail (see
+[size limits](#size-limits-and-what-an-alert-contains)). The wire construction is
+normative in the
+[relay protocol](https://github.com/ptweezy/cronstable/blob/main/docs/relay-protocol.md#mlkem1024-construction).
+
+Under the default profile, the daemon advertises `mlkem1024` beside the other
+two suites. Under a restricted
+[cryptographic profile](Cryptographic-Profiles) (`cnsa2` or
+`cnsa2-transition`), `mlkem1024` is the only suite:
+
+- `sealableSuites` and `cronstable --sealable-suites` list `mlkem1024` alone.
+- The daemon answers a pairing under `x25519` or `xwing`, or one that names
+  no suite, with a `400` that names the profile.
+- A device paired under another suite before the profile was turned on stays
+  in the registry and receives no alerts. The daemon logs a warning that
+  names each such device, and the device list shows it with
+  `sealableHere: false`. Pair the device again under `mlkem1024`, then revoke
+  the old record.
+- A `push:` section needs `cryptography` and has no use for PyNaCl. An
+  install that cannot seal `mlkem1024` refuses to start with that
+  configuration.
+
+A device pairs under `mlkem1024` from an app that implements the suite. To
+move a fleet without a gap in alerting, pair every device under `mlkem1024`
+while the daemon still runs the default profile, and then turn the profile
+on.
+
+The relay connection follows the profile too: under a restricted profile,
+the daemon posts to the relay over TLS 1.3 with ML-KEM-1024 key agreement,
+so `push.relay.url` must name a relay whose TLS endpoint offers it.
+
 ### Pair over a trusted transport, then compare fingerprints
 
 Pairing endpoints sit behind the web API's bearer token whenever one is
@@ -355,8 +392,9 @@ network.
 Key substitution is detectable after the fact, and the check takes 10
 seconds. The pairing response and the device listing carry a `fingerprint`
 (the first 12 hex characters of SHA-256 over the raw key bytes, grouped for
-reading aloud), and the companion app displays the same fingerprint for the
-key it generated. Compare them. If they differ, the daemon stored a key that
+reading aloud; for an `mlkem1024` key, the first 24 hex characters of
+SHA-384), and the companion app displays the same fingerprint for the key it
+generated. Compare them. If they differ, the daemon stored a key that
 is not your phone's: revoke the device and pair again over a trusted
 transport.
 
@@ -410,7 +448,8 @@ APNs rejects notifications over 4096 bytes, so the daemon caps the sealed,
 base64-encoded ciphertext at 3800 characters: 4096 minus the 189 bytes of the
 relay's own APNs envelope, minus a 107-byte reserve for future protocol
 fields. The daemon fits each device's payload to that device's own suite
-budget (2802 bytes of plaintext under `x25519`, 1714 under `xwing`), so a
+budget (2802 bytes of plaintext under `x25519`, 1714 under `xwing`, 1266
+under `mlkem1024`), so a
 device paired under a wider-ciphertext suite is trimmed harder without
 costing the devices beside it any log lines. It trims an oversized payload
 in order: log-tail lines oldest-first (the newest lines carry the failure),
@@ -432,6 +471,10 @@ runtime degradations:
 
 - a `push:` section on an install without PyNaCl (install the `push` extra
   or remove the section);
+- a `push:` section under a restricted
+  [cryptographic profile](Cryptographic-Profiles) on an install that cannot
+  seal `mlkem1024` (install `cryptography` 50.0.2 or newer, or remove the
+  section);
 - `report.push.enabled: true` anywhere (a job, a DAG task, `notify:`)
   without a `push:` section; the error names the offenders;
 - a `push:` section with neither a `state:` section nor `devicesFile`

@@ -192,8 +192,9 @@ semantics in [per-job policy](#per-job-policy), however, apply to every backend.
 
 A **job-set ID** is an order-independent fingerprint of selected fields in each
 job's *effective* (post-merge) configuration. It excludes secret values and
-certain host-specific settings, and has a `v1:` prefix so ids are compared only
-within one scheme. See [job-set ID](Job-Set-ID) for field coverage, secret
+certain host-specific settings, and has a scheme prefix (`v1:`, or `v2:` under
+a restricted [cryptographic profile](Cryptographic-Profiles)) so ids are
+compared only within one scheme. See [job-set ID](Job-Set-ID) for field coverage, secret
 handling, and where to find the id.
 
 The cluster compares these ids to check agreement on the fingerprinted settings.
@@ -285,7 +286,7 @@ dashboard panel carries one of these statuses (the constants live in
 | --- | --- |
 | `agreed` | Reachable over mTLS and reporting the same job-set ID. |
 | `syncing` | Reachable, but its id differs and the mismatch has not yet persisted for `driftAfter` rounds (a transient/rolling-deploy mismatch). |
-| `drifted` | Reachable, but its id has differed for `driftAfter` consecutive rounds (an actual disagreement). Also used immediately (no debounce) when the peer reports a different fingerprint **scheme** (`v1:` vs another), because such ids are not comparable. |
+| `drifted` | Reachable, but its id has differed for `driftAfter` consecutive rounds (an actual disagreement). Also used immediately (no debounce) when the peer reports a different fingerprint **scheme** (`v1:` vs another), because such ids are not comparable. A peer under another [cryptographic profile](Cryptographic-Profiles) reports another scheme. |
 | `unreachable` | Connect/timeout/`OSError`: the peer could not be contacted this round. |
 | `untrusted` | TLS/certificate verification failed: the peer is not (or not provably) a cluster member. |
 | `self` | The peer reported *this* node's own `nodeName` **and** its own instance id (an operator listed this node's own address in its peer list). It never counts toward agreement. |

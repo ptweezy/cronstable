@@ -1256,6 +1256,7 @@ def test_every_required_build_and_preparation_gates_publication():
         "backends-live",
         "cgroups-live",
         "tls-openssl1",
+        "fips-mode",
         "tox-static",
         "licenses",
         "preflight",
@@ -1292,6 +1293,7 @@ def test_builds_overlap_tests_but_advisory_jobs_wait_for_required_rows():
         "backends-live",
         "cgroups-live",
         "tls-openssl1",
+        "fips-mode",
         "dist",
     }
     for name in checks:
@@ -1650,12 +1652,15 @@ def test_prepared_release_rejects_changed_bytes(tmp_path):
     (tmp_path / "binaries").mkdir()
     binary = tmp_path / "binaries/cronstable-linux-amd64"
     binary.write_bytes(b"validated")
-    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    (tmp_path / "SHA256SUMS").write_text(digest + "  " + binary.name + "\n")
-    verifier.verify(tmp_path)
+    for manifest, algorithm in verifier.MANIFESTS:
+        digest = hashlib.new(algorithm, binary.read_bytes()).hexdigest()
+        (tmp_path / manifest).write_text(digest + "  " + binary.name + "\n")
+    # no committed release key: tests/test_release_manifest.py covers signing
+    unsigned = tmp_path / "no-key.pem"
+    assert verifier.verify(tmp_path, unsigned) is False
     binary.write_bytes(b"changed")
     with pytest.raises(ValueError, match="checksum mismatch"):
-        verifier.verify(tmp_path)
+        verifier.verify(tmp_path, unsigned)
 
 
 def image_archive(

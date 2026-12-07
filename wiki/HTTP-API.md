@@ -1386,7 +1386,7 @@ Body: `{"decision": "approve"|"reject", "by": "<who>"}`. `200` on success,
 #### `GET /dags/{name}/runs/{run_key}/xcom`
 
 The XCom outputs the run's tasks published, as an `entries` list of
-`{taskkey, key, sha256, size, at}`, with small text values inlined as `value`. `truncated` flags a run with more entries than the cap. `404`
+`{taskkey, key, sha256, size, at}`, with small text values inlined as `value`. An entry published under a restricted [cryptographic profile](Cryptographic-Profiles) also carries `sha384`. `truncated` flags a run with more entries than the cap. `404`
 if the DAG or run is unknown, or if no [`state:` store](Durable-State) is
 configured; the `error` says which.
 
@@ -1445,8 +1445,10 @@ whether it is an all-scopes token, the base URL of the pairing QR's deep
 link (the origin of `push.relay.url` plus `/pair`, the hosted landing while
 no `push:` section is applied), and the push sealing suites this daemon can
 seal under. `sealableSuites` is `["x25519"]` on a daemon without
-`cryptography` and adds `xwing` with it; a daemon that omits the field
-seals `x25519` only. A client picks a fresh pairing's suite from it.
+`cryptography` and adds `xwing` and `mlkem1024` with it; a daemon that omits
+the field seals `x25519` only. Under a restricted
+[cryptographic profile](Cryptographic-Profiles), the list holds `mlkem1024`
+alone. A client picks a fresh pairing's suite from it.
 
 The reply also carries `instance` and `listeners`, which describe the
 daemon. `instance` is an ID that the daemon draws at random when it starts
@@ -1551,7 +1553,9 @@ Pairs a device for encrypted push alerts. The JSON body carries four
 required fields: `name` (up to 64 characters), `platform` (up to 32),
 `publicKey` (base64, decoding to the length its optional `suite` requires:
 32 bytes for the default `x25519`), and `pushToken` (the platform push
-token, up to 512 characters). Requires the `control` scope.
+token, up to 512 characters). Requires the `control` scope. Under a
+restricted [cryptographic profile](Cryptographic-Profiles), the daemon
+answers `400` to a pairing under any suite except `mlkem1024`.
 
 A new pairing answers `201` with `{"device": …, "created": true}`. Pairing
 is keyed on the public key: the same key pairing again answers `200` with
@@ -1612,7 +1616,9 @@ executing. See [job-set ID](Job-Set-ID) for the included and excluded fields.
 The response is `text/plain` by default. When `Accept` lists
 `application/json` among its media ranges, it is a JSON object that also
 carries the job count (wildcards keep the text default, as on
-[`GET /status`](#get-status)): `{"job_set_id": "v1:…", "jobs": 3}`.
+[`GET /status`](#get-status)): `{"job_set_id": "v1:…", "jobs": 3}`. Under a
+restricted [cryptographic profile](Cryptographic-Profiles) the ID starts with
+`v2:` (see [scheme versioning](Job-Set-ID#scheme-versioning-and-platform-caveats)).
 
 ### `GET /metrics`
 
@@ -2256,9 +2262,9 @@ All routes are under `/v1/` and registered in `JobStateAPI._routes`:
 | `POST` | `/v1/cursor/advance` | `{scope?, name, value, force?}` | `{value, advanced}` |
 | `POST` | `/v1/idempotency/claim` | `{scope?, key, ttl?}` | `{fresh, claimedAt}` |
 | `POST` | `/v1/idempotency/release` | `{scope?, key}` | `{released}` |
-| `POST` | `/v1/artifact/put` | `?scope=&name=`, raw body | `{sha256, size}` |
-| `GET` | `/v1/artifact/get` | `?scope=&name=` | raw bytes plus `X-Cronstable-Sha256` / `X-Cronstable-Size`, or `404` |
-| `GET` | `/v1/artifact/list` | `?scope=` | `{scope, artifacts: [{name, sha256, size, at}]}` |
+| `POST` | `/v1/artifact/put` | `?scope=&name=`, raw body | `{sha256, size}`, plus `sha384` under a restricted [cryptographic profile](Cryptographic-Profiles) |
+| `GET` | `/v1/artifact/get` | `?scope=&name=` | raw bytes plus `X-Cronstable-Sha256` / `X-Cronstable-Size`, and `X-Cronstable-Sha384` when the record carries that digest; `404` for an unknown name; `500` when the stored bytes fail the SHA-384 digest |
+| `GET` | `/v1/artifact/list` | `?scope=` | `{scope, artifacts: [{name, sha256, size, at}]}`, each with `sha384` when the record carries it |
 | `POST` | `/v1/lock/acquire` | `{scope?, name, permits?, ttl?, wait?, blockSeconds?}` | `{acquired, token?, slot?, fence?, ttl?}` |
 | `POST` | `/v1/lock/release` | `{token}` | `{released}` |
 | `GET` | `/v1/secret/get` | `?name=` | `{value}`, or `404` |

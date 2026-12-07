@@ -249,7 +249,8 @@ def _hash_value(hash_key: str, label: str) -> int:
     minute and hour.
     """
     digest = hashlib.sha256(
-        "{}\n{}".format(label, hash_key).encode("utf-8")
+        "{}\n{}".format(label, hash_key).encode("utf-8"),
+        usedforsecurity=False,
     ).digest()
     return int.from_bytes(digest[:8], "big")
 

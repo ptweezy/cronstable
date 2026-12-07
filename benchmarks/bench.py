@@ -87,6 +87,21 @@ class Skip(Exception):
     """Raised by a benchmark that cannot run in this environment."""
 
 
+def _cluster_scheme(cluster_mod):
+    """The job-set scheme that ``cluster_mod`` advertises to its peers.
+
+    A tree with ``scheme_version()`` answers for its active cryptographic
+    profile. A tree without it carries the ``SCHEME_VERSION`` constant.
+    Raises :exc:`Skip` for a tree with neither.
+    """
+    probe = getattr(cluster_mod, "scheme_version", None)
+    if probe is not None:
+        return probe()
+    if hasattr(cluster_mod, "SCHEME_VERSION"):
+        return cluster_mod.SCHEME_VERSION
+    raise Skip("cronstable.cluster lacks a job-set scheme version")
+
+
 _BENCHMARKS = []
 _FIX = {}
 _FIX_FINAL = {}
@@ -10071,9 +10086,9 @@ def bench_webapi_fleet_bytes():
         from cronstable import cluster as cluster_mod
     except ImportError as exc:
         raise Skip("cronstable.cluster unavailable: %r" % exc) from None
-    for attr in ("ClusterManager", "SCHEME_VERSION"):
-        if not hasattr(cluster_mod, attr):
-            raise Skip("cronstable.cluster lacks %s" % attr)
+    if not hasattr(cluster_mod, "ClusterManager"):
+        raise Skip("cronstable.cluster lacks ClusterManager")
+    scheme = _cluster_scheme(cluster_mod)
     nodes = 15
     jobs = _n(400, floor=4)
 
@@ -10113,7 +10128,7 @@ def bench_webapi_fleet_bytes():
                     host,
                     peer_name=names[i],
                     peer_id="bench-jobset",
-                    peer_scheme=cluster_mod.SCHEME_VERSION,
+                    peer_scheme=scheme,
                     my_id="bench-jobset",
                     now=_NOW,
                     my_name=names[0],
@@ -10422,9 +10437,9 @@ def _cluster_manager_50():
             from cronstable import cluster as cluster_mod
         except ImportError as exc:
             raise Skip("cronstable.cluster unavailable: %r" % exc) from None
-        for attr in ("ClusterManager", "SCHEME_VERSION"):
-            if not hasattr(cluster_mod, attr):
-                raise Skip("cronstable.cluster lacks %s" % attr)
+        if not hasattr(cluster_mod, "ClusterManager"):
+            raise Skip("cronstable.cluster lacks ClusterManager")
+        scheme = _cluster_scheme(cluster_mod)
         ca = os.path.join(_CERT_DIR, "bench-ca.pem")
         cert = os.path.join(_CERT_DIR, "bench-node.pem")
         key = os.path.join(_CERT_DIR, "bench-node-key.pem")
@@ -10460,7 +10475,7 @@ def _cluster_manager_50():
                     host,
                     peer_name=names[i],
                     peer_id="bench-jobset",
-                    peer_scheme=cluster_mod.SCHEME_VERSION,
+                    peer_scheme=scheme,
                     my_id="bench-jobset",
                     now=_NOW,
                     my_name=names[0],
@@ -10635,9 +10650,9 @@ def bench_cluster_fleet_view():
         from cronstable import cluster as cluster_mod
     except ImportError as exc:
         raise Skip("cronstable.cluster unavailable: %r" % exc) from None
-    for attr in ("ClusterManager", "SCHEME_VERSION"):
-        if not hasattr(cluster_mod, attr):
-            raise Skip("cronstable.cluster lacks %s" % attr)
+    if not hasattr(cluster_mod, "ClusterManager"):
+        raise Skip("cronstable.cluster lacks ClusterManager")
+    scheme = _cluster_scheme(cluster_mod)
     nodes = 15
     jobs = _n(400)
 
@@ -10684,7 +10699,7 @@ def bench_cluster_fleet_view():
                     host,
                     peer_name=names[i],
                     peer_id="bench-jobset",
-                    peer_scheme=cluster_mod.SCHEME_VERSION,
+                    peer_scheme=scheme,
                     my_id="bench-jobset",
                     now=_NOW,
                     my_name=names[0],
@@ -10746,9 +10761,10 @@ def _gossip_manager(members, prefix):
         from cronstable import cluster as cluster_mod
     except ImportError as exc:
         raise Skip("cronstable.cluster unavailable: %r" % exc) from None
-    for attr in ("ClusterManager", "SCHEME_VERSION", "STATUS_AGREED"):
+    for attr in ("ClusterManager", "STATUS_AGREED"):
         if not hasattr(cluster_mod, attr):
             raise Skip("cronstable.cluster lacks %s" % attr)
+    _cluster_scheme(cluster_mod)
     ca = os.path.join(_CERT_DIR, "bench-ca.pem")
     cert = os.path.join(_CERT_DIR, "bench-node.pem")
     key = os.path.join(_CERT_DIR, "bench-node-key.pem")
@@ -10801,7 +10817,7 @@ def _gossip_bodies(cluster_mod, names, hosts, jobs):
         payload = {
             "node_name": names[index],
             "job_set_id": "bench-jobset",
-            "scheme_version": cluster_mod.SCHEME_VERSION,
+            "scheme_version": _cluster_scheme(cluster_mod),
             "instance_id": "inst-%02d" % index,
             "cluster_size": len(names),
             "distribution": "spread",

@@ -60,6 +60,7 @@ pools: { ... }      # optional: shared capacity and durable admission queues
 logging: { ... }    # optional: Python logging dictConfig
 notify: { ... }     # optional: daemon/orchestration event notifications
 push: { ... }       # optional: E2E-encrypted push alerts (relay + device registry)
+crypto: { ... }     # optional: the cryptographic profile for the whole process
 ```
 
 | Key | Type | Required | Description |
@@ -76,6 +77,7 @@ push: { ... }       # optional: E2E-encrypted push alerts (relay + device regist
 | `logging` | `Map` (Python `logging.config` dictConfig) | No | Custom logging configuration. See [logging configuration](Logging-Configuration). |
 | `notify` | `Map` | No | Daemon and orchestration event notifications (DAG failures, approval gates, leadership changes) through the standard reporter block. See [`notify`](#notify) later and [reporting](Reporting). |
 | `push` | `Map` | No | The daemon-global relay endpoint and paired-device registry behind the end-to-end encrypted `push` reporter. See [`push`](#push) later and [push notifications](Push-Notifications). |
+| `crypto` | `Map` | No | The cryptographic profile that the daemon runs under. See [`crypto`](#crypto) later and [cryptographic profiles](Cryptographic-Profiles). |
 
 ### `web`
 
@@ -551,6 +553,29 @@ configuration that has a `push:` section. See
 | `relay.timeout` | `Float` | `10` | Total relay request timeout, seconds. |
 | `devicesFile` | `EmptyNone() \| Str` | none | Path of the paired-device registry for stateless installs. With a `state:` section the registry rides the durable store instead (cluster-visible); one of the two must exist. |
 | `allowUnauthenticated` | `Bool` | `false` | Escape hatch for the fail-closed web-auth gate (the twin of `mcp.allowUnauthenticated`): serve the `/push/devices` pairing endpoints on a routable listener that has no `web.authToken`. |
+
+### `crypto`
+
+The cryptographic profile for the whole process: every TLS listener and
+client, the push suites a device may pair under, and the hashes that do a
+security job. A configuration holds at most one `crypto` section across the
+main file and its includes. See
+[cryptographic profiles](Cryptographic-Profiles).
+
+```yaml
+crypto:
+  profile: cnsa2
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `profile` | `Enum(["default", "cnsa2", "cnsa2-transition"])` | required | `default` takes each library's defaults. `cnsa2` holds the process to CNSA 2.0 algorithms: TLS 1.3 with ML-KEM-1024, ML-DSA-87, and AES-256-GCM, the `mlkem1024` push suite, and SHA-384. `cnsa2-transition` is `cnsa2` that also accepts the hybrid SecP384r1MLKEM1024 group and ECDSA P-384 or RSA 3072-bit certificates. A restricted profile needs Python 3.15 or later with OpenSSL 3.5 or later, and the daemon refuses to start under one on any other runtime. |
+
+With no `crypto` section, the process takes the profile from the
+`CRONSTABLE_CRYPTO_PROFILE` environment variable, and runs under `default`
+when the variable is unset. The daemon keeps the profile it started with: a
+reload that names another profile is a `ConfigError`, and a restart applies
+the change.
 
 ## Per-job options
 

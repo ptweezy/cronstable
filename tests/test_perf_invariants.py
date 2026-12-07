@@ -2806,9 +2806,10 @@ def test_a_load_opens_each_config_file_once(tmp_path, monkeypatch):
 # `cronstable state get` and its siblings run inside jobs, once per call,
 # so their cold start is paid by every script that uses them.  What keeps
 # it small is the import graph: the job client and its dispatch path load
-# the web client and the argument leaf and nothing else of cronstable, and
-# never asyncio, aiohttp or the YAML parser.  A count of modules, taken in
-# a child because this process has long since imported everything.
+# the web client, the argument leaf and the cryptographic-profile leaf, and
+# nothing else of cronstable, and never asyncio, aiohttp or the YAML parser.
+# A count of modules, taken in a child because this process has long since
+# imported everything.
 
 
 def _configcli_child(code, env=None):
@@ -2830,7 +2831,12 @@ def test_importing_jobcli_loads_only_the_client_modules():
         "import sys, cronstable.jobcli; " + _CONFIGCLI_LOADED
     )
     assert out == str(
-        ["cronstable._cliargs", "cronstable.jobcli", "cronstable.webclient"]
+        [
+            "cronstable._cliargs",
+            "cronstable.cryptoprofile",
+            "cronstable.jobcli",
+            "cronstable.webclient",
+        ]
     )
 
 
@@ -2869,6 +2875,7 @@ def test_state_get_dispatch_loads_only_the_client_modules():
         [
             "cronstable.__main__",
             "cronstable._cliargs",
+            "cronstable.cryptoprofile",
             "cronstable.jobcli",
             "cronstable.platform",
             "cronstable.version",
@@ -3317,7 +3324,7 @@ async def test_all_304_gossip_round_parses_no_body(monkeypatch):
             {
                 "node_name": names[index],
                 "job_set_id": "v1:jobs",
-                "scheme_version": cluster_mod.SCHEME_VERSION,
+                "scheme_version": cluster_mod.scheme_version(),
                 "instance_id": "instance-%d" % index,
                 "cluster_size": len(names),
                 "members": [

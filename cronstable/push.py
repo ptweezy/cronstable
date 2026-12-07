@@ -3,8 +3,8 @@
 The daemon seals a compact alert payload to each paired device's public
 key and hands the ciphertext, plus an opaque coalescing id, to a hosted
 relay that forwards it to the platform push service (APNs).  X25519
-devices get libsodium sealed boxes (PyNaCl); X-Wing devices get
-single-shot HPKE over the post-quantum hybrid KEM (cryptography).  The
+devices get libsodium sealed boxes (PyNaCl); X-Wing and ML-KEM-1024
+devices get single-shot HPKE over a post-quantum KEM (cryptography).  The
 relay never sees plaintext: it learns only a device token, a ciphertext
 and a hash, so a self-hosted daemon can use a shared relay without
 trusting it with job names, log lines or hostnames.  See
@@ -28,12 +28,17 @@ Three pieces live here:
 
 Both crypto libraries ride the ``push`` extra
 (``pip install "cronstable[push]"``): PyNaCl seals X25519 on every
-platform, and cryptography adds X-Wing wherever it publishes a wheel.
-Both imports are guarded and both gates fail closed: config validation
-refuses a ``push:`` block when PyNaCl is absent, and pairing refuses a
-suite the running daemon cannot seal.  On purpose: an alerting channel
-that silently self-disables is a missed page, the one failure mode a
-paging feature must never have.
+platform, and cryptography adds X-Wing and ML-KEM-1024 wherever it
+publishes a wheel.  Both imports are guarded and both gates fail closed:
+config validation refuses a ``push:`` block when the library its profile
+needs is absent, and pairing refuses a suite the running daemon cannot
+seal.  On purpose: an alerting channel that silently self-disables is a
+missed page, the one failure mode a paging feature must never have.
+
+A restricted cryptographic profile (:mod:`cronstable.cryptoprofile`)
+permits the ``mlkem1024`` suite only.  Under one, the daemon advertises
+that suite alone, refuses a pairing under another, and seals nothing to a
+device paired under another.
 """
 
 import asyncio
@@ -42,6 +47,7 @@ import binascii
 import contextlib
 import datetime
 import hashlib
+import hmac
 import importlib.util
 import json
 import logging
@@ -50,8 +56,10 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 from urllib.parse import urlparse
+
+from cronstable import cryptoprofile, tlsutil
 
 if TYPE_CHECKING:
     # aiohttp is the relay client, and nothing else here touches it.  Importing
@@ -79,9 +87,10 @@ except (ImportError, ValueError):  # pragma: no cover - no-push baseline
 try:
     # Probed, not imported, for the same start-cost reasons as PyNaCl
     # above.  find_spec answers "is it findable", not "can it seal": the
-    # real import lives in :func:`_xwing_sealer`, inside the try that
-    # turns a cryptography too old or too broken to seal X-Wing into a
-    # PushError rather than an ImportError out of a never-raises path.
+    # real import lives in :func:`_hpke_sealer`, inside the try that
+    # turns a cryptography too old or too broken to seal into a PushError
+    # rather than an ImportError out of a never-raises path.  The flag
+    # gates both HPKE suites, ``xwing`` and ``mlkem1024``.
     HAVE_XWING = (
         importlib.util.find_spec("cryptography.hazmat.primitives.hpke")
         is not None
@@ -118,7 +127,7 @@ APNS_PAYLOAD_MAX = 4096
 
 #: What the relay's own APNs envelope costs: ``apnsPayload()`` in the
 #: relay's src/apns.ts, serialized the way ``JSON.stringify`` emits it,
-#: with an empty ciphertext and the longest suite token below, is 189
+#: with an empty ciphertext and the ``x25519`` suite token, is 189
 #: bytes.  A measurement, not an estimate -- the relay's
 #: tests/apns-size.spec.ts asserts it against the payload that function
 #: really builds, which is what lets the cap below be derived.
@@ -126,7 +135,9 @@ RELAY_ENVELOPE_BYTES = 189
 
 #: Slack kept between the two above and the cap, so a protocol field added
 #: later (or a longer suite token) cannot silently push a max-length
-#: notification over the APNs limit and start bouncing alerts.
+#: notification over the APNs limit and start bouncing alerts.  The
+#: ``mlkem1024`` token is three bytes longer than ``x25519`` and draws on
+#: this slack.
 RELAY_ENVELOPE_RESERVE = 107
 
 #: What the APNs frame leaves for the ciphertext once the relay's envelope
@@ -158,13 +169,19 @@ CIPHERTEXT_B64_FLOOR = 3000
 #:
 #: ``x25519`` seals as a libsodium sealed box (PyNaCl).  ``xwing`` seals
 #: as single-shot HPKE base mode over the X-Wing hybrid KEM, ML-KEM-768 +
-#: X25519 (cryptography, which the ``push`` extra carries wherever a
-#: wheel exists).  Each entry's ``sealable`` flag records what this
-#: runtime can actually do, and pairing refuses a suite whose flag is
-#: down: a paging channel accepting a device it cannot deliver to would
-#: be a silently missed page, so the gate fails closed.
+#: X25519, and ``mlkem1024`` as single-shot HPKE base mode over
+#: ML-KEM-1024 with HKDF-SHA384 (cryptography, which the ``push`` extra
+#: carries wherever a wheel exists).  Each entry's ``sealable`` flag
+#: records what this runtime can actually do, and pairing refuses a suite
+#: whose flag is down: a paging channel accepting a device it cannot
+#: deliver to would be a silently missed page, so the gate fails closed.
 SUITE_X25519 = "x25519"
 SUITE_XWING = "xwing"
+SUITE_MLKEM1024 = "mlkem1024"
+
+#: The suites a restricted cryptographic profile permits: the one whose
+#: every algorithm is in CNSA 2.0 (ML-KEM-1024, SHA-384, AES-256).
+PROFILE_SUITES = frozenset({SUITE_MLKEM1024})
 
 #: The suite a pairing that names none belongs to.  A record or envelope
 #: carrying no suite is X25519: that is what an app omitting the field
@@ -203,7 +220,17 @@ SUITES: dict[str, _Suite] = {
     # X25519's 32), a 1120-byte HPKE ``enc`` (1088 + 32) and a 16-byte
     # AEAD tag.  draft-connolly-cfrg-xwing-kem-10.
     SUITE_XWING: _Suite(SUITE_XWING, 1216, 1136, HAVE_XWING),
+    # ML-KEM-1024 (FIPS 203): a 1568-byte encapsulation key, a 1568-byte
+    # HPKE ``enc`` (the KEM ciphertext) and a 16-byte AEAD tag.
+    SUITE_MLKEM1024: _Suite(SUITE_MLKEM1024, 1568, 1584, HAVE_XWING),
 }
+
+
+def permitted_suites(profile: str | None = None) -> frozenset[str]:
+    """The suites ``profile`` (default: the active one) lets a device use."""
+    if cryptoprofile.restricted(profile):
+        return PROFILE_SUITES
+    return frozenset(SUITES)
 
 
 def suite_or_error(name: str | None) -> _Suite:
@@ -226,20 +253,28 @@ def suite_or_error(name: str | None) -> _Suite:
     return suite
 
 
-def sealable_suites() -> list[str]:
-    """Sorted names of the suites this daemon can seal to.
+def sealable_suites(profile: str | None = None) -> list[str]:
+    """Sorted names of the suites this daemon can and may seal to.
 
     What ``GET /whoami`` advertises, and what the app picks a fresh
     pairing's suite from, so the answer must be proven rather than
-    assumed: ``xwing``'s ``sealable`` flag only says the HPKE module is
-    findable, and a cryptography built against an OpenSSL without ML-KEM
-    is findable yet cannot seal.  Advertising it would steer every fresh
-    pairing into a 400.  :func:`_xwing_probe` settles the question with
-    one real seal (cached for the life of the process).
+    assumed: an HPKE suite's ``sealable`` flag only says the HPKE module
+    is findable, and a cryptography built against an OpenSSL without
+    ML-KEM is findable yet cannot seal.  Advertising it would steer every
+    fresh pairing into a 400.  :func:`_xwing_probe` and
+    :func:`_mlkem1024_probe` settle the question with one real seal each
+    (cached for the life of the process).
+
+    The list holds only what ``profile`` permits (default: the active
+    cryptographic profile), so a daemon under a restricted profile
+    advertises ``mlkem1024`` alone.
     """
-    names = [n for n, s in SUITES.items() if s.sealable]
+    permitted = permitted_suites(profile)
+    names = [n for n, s in SUITES.items() if s.sealable and n in permitted]
     if SUITE_XWING in names and not _xwing_probe():
         names.remove(SUITE_XWING)
+    if SUITE_MLKEM1024 in names and not _mlkem1024_probe():
+        names.remove(SUITE_MLKEM1024)
     return sorted(names)
 
 
@@ -252,9 +287,19 @@ async def sealable_suites_async() -> list[str]:
     ``GET /whoami`` serves this on every daemon that runs the web app,
     including one with no ``push:`` section, where no
     :class:`PushService` exists to have warmed it at start-up.  The
-    cached case answers inline; only the cold one pays for a thread.
+    cached case answers inline; only the cold one pays for a thread.  A
+    suite that the active profile leaves out is never probed, so its
+    empty cache counts as warm.
     """
-    if HAVE_XWING and _XWING_PROBE is None:
+    permitted = permitted_suites()
+    cold = HAVE_XWING and any(
+        cached is None and suite in permitted
+        for suite, cached in (
+            (SUITE_XWING, _XWING_PROBE),
+            (SUITE_MLKEM1024, _MLKEM1024_PROBE),
+        )
+    )
+    if cold:
         return await asyncio.to_thread(sealable_suites)
     return sealable_suites()
 
@@ -265,10 +310,11 @@ def max_plaintext_bytes(
     """The largest plaintext whose sealed, base64 form fits ``cap``.
 
     Suite-dependent: X-Wing's ciphertext is 1088 bytes wider than a sealed
-    box's, so a device paired under it has that much less room for log
-    lines.  The fan-out fits each device's payload to its own suite rather
-    than to the narrowest one present, so a v1 device keeps its full tail
-    while a v2 device sits beside it.
+    box's and ML-KEM-1024's is 1536 bytes wider, so a device paired under
+    either has that much less room for log lines.  The fan-out fits each
+    device's payload to its own suite rather than to the narrowest one
+    present, so a v1 device keeps its full tail while a v2 device sits
+    beside it.
 
     ``cap`` is the base64 ciphertext cap to fit under; the fallback post to
     a relay enforcing :data:`CIPHERTEXT_B64_FLOOR` passes that.
@@ -442,28 +488,43 @@ def _sealed_box(raw: bytes) -> Any:
     return SealedBox(PublicKey(raw))
 
 
-#: HPKE ``info`` for X-Wing sealing.  Daemon and app bind to these
+#: HPKE ``info`` for each HPKE suite.  Daemon and app bind to these
 #: exact ASCII bytes (docs/relay-protocol.md); a ciphertext sealed
 #: under any other info string does not open.
 _XWING_INFO = b"cronstable-push-xwing"
+_MLKEM1024_INFO = b"cronstable-push-mlkem1024"
+
+#: What the log and the fixed sentences call each HPKE suite's KEM.
+_KEM_NAMES = {SUITE_XWING: "X-Wing", SUITE_MLKEM1024: "ML-KEM-1024"}
 
 
-#: The sentence for a cryptography that is findable but cannot seal
-#: X-Wing.  Fixed because pairing 400s and test-alert 502s return it
-#: verbatim; the library's own reason goes to the log instead.
-_XWING_BROKEN = (
-    "cryptography is installed but cannot seal X-Wing; the reason is in "
-    "the cronstable log (reinstall cryptography 50.0.2 or newer: "
-    'pip install "cryptography>=50.0.2,<51")'
-)
+def _hpke_broken(suite: str) -> str:
+    """The sentence for a cryptography that is findable but cannot seal
+    ``suite``.  Fixed because pairing 400s and test-alert 502s return it
+    verbatim; the library's own reason goes to the log instead."""
+    return (
+        "cryptography is installed but cannot seal {}; the reason is in "
+        "the cronstable log (reinstall cryptography 50.0.2 or newer: "
+        'pip install "cryptography>=50.0.2,<51")'.format(_KEM_NAMES[suite])
+    )
+
+
+_XWING_BROKEN = _hpke_broken(SUITE_XWING)
+_MLKEM1024_BROKEN = _hpke_broken(SUITE_MLKEM1024)
+
+
+def _hpke_library_failure(suite: str, exc: BaseException) -> PushError:
+    """Log a library failure's reason; return the fixed PushError for it."""
+    logger.warning(
+        "push: cryptography is findable but cannot seal %s: %s",
+        _KEM_NAMES[suite],
+        exc,
+    )
+    return PushError(_hpke_broken(suite))
 
 
 def _xwing_library_failure(exc: BaseException) -> PushError:
-    """Log a library failure's reason; return the fixed PushError for it."""
-    logger.warning(
-        "push: cryptography is findable but cannot seal X-Wing: %s", exc
-    )
-    return PushError(_XWING_BROKEN)
+    return _hpke_library_failure(SUITE_XWING, exc)
 
 
 def _xwing_sealer() -> Callable[[bytes, bytes], bytes]:
@@ -513,6 +574,35 @@ def _xwing_sealer() -> Callable[[bytes, bytes], bytes]:
             return sealed
         except UnsupportedAlgorithm as exc:
             raise _xwing_library_failure(exc) from None
+
+    return seal
+
+
+def _mlkem1024_sealer() -> Callable[[bytes, bytes], bytes]:
+    """A ``seal(raw_key, plaintext)`` over the HPKE ML-KEM-1024 suite.
+
+    ``raw_key`` is the decoded 1568-byte ML-KEM-1024 encapsulation key;
+    the result is single-shot HPKE base mode (ML-KEM-1024, HKDF-SHA384,
+    AES-256-GCM) bound to :data:`_MLKEM1024_INFO`.  Library failures
+    surface as they do in :func:`_xwing_sealer`.
+    """
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+        from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
+
+        suite = Suite(KEM.MLKEM1024, KDF.HKDF_SHA384, AEAD.AES_256_GCM)
+    except Exception as exc:  # noqa: BLE001 - a library failure
+        # No key material is in scope yet, so this is the library's.
+        raise _hpke_library_failure(SUITE_MLKEM1024, exc) from None
+
+    def seal(raw_key: bytes, plaintext: bytes) -> bytes:
+        try:
+            key = mlkem.MLKEM1024PublicKey.from_public_bytes(raw_key)
+            sealed: bytes = suite.encrypt(plaintext, key, info=_MLKEM1024_INFO)
+            return sealed
+        except UnsupportedAlgorithm as exc:
+            raise _hpke_library_failure(SUITE_MLKEM1024, exc) from None
 
     return seal
 
@@ -569,6 +659,51 @@ def _xwing_probe() -> bool:
     return _XWING_PROBE
 
 
+#: :func:`_mlkem1024_probe`'s cached verdict, on :data:`_XWING_PROBE`'s
+#: terms.
+_MLKEM1024_PROBE: bool | None = None
+
+
+def _mlkem1024_probe() -> bool:
+    """Whether this install actually seals ML-KEM-1024, proven by one seal.
+
+    The same contract as :func:`_xwing_probe`: one probe seal to a
+    throwaway key through the suite the alert path uses, with the verdict
+    cached for the life of the process.
+    """
+    global _MLKEM1024_PROBE
+    if _MLKEM1024_PROBE is None:
+        try:
+            seal = _mlkem1024_sealer()
+            from cryptography.hazmat.primitives.asymmetric import mlkem
+
+            wire = (
+                mlkem.MLKEM1024PrivateKey.generate()
+                .public_key()
+                .public_bytes_raw()
+            )
+            seal(wire, b"probe")
+            _MLKEM1024_PROBE = True
+        except PushError:
+            _MLKEM1024_PROBE = False  # the sealer already logged the reason
+        except Exception as exc:  # noqa: BLE001 - a library failure
+            _hpke_library_failure(SUITE_MLKEM1024, exc)
+            _MLKEM1024_PROBE = False
+    return _MLKEM1024_PROBE
+
+
+def _profile_refusal(suite: str) -> str | None:
+    """Why the active cryptographic profile refuses ``suite``, or ``None``."""
+    if suite in permitted_suites():
+        return None
+    return (
+        "the {} cryptographic profile does not permit suite {}; pair the "
+        "device under suite {}".format(
+            cryptoprofile.active(), suite, ", ".join(sorted(PROFILE_SUITES))
+        )
+    )
+
+
 def _utcnow_iso() -> str:
     return (
         datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat()
@@ -581,9 +716,13 @@ def validate_public_key(value: Any, suite: str = DEFAULT_SUITE) -> str:
     Returns the canonical (re-encoded) base64 form; raises
     :class:`PushError` with an operator-readable reason otherwise.  The
     expected length comes from the suite, so an X-Wing key is checked
-    against its own 1216 bytes rather than X25519's 32.
+    against its own 1216 bytes rather than X25519's 32.  A suite outside
+    the active cryptographic profile is refused before the key is read.
     """
     spec = suite_or_error(suite)
+    refusal = _profile_refusal(spec.name)
+    if refusal is not None:
+        raise PushError(refusal)
     if not isinstance(value, str) or not value.strip():
         raise PushError(
             "publicKey is required (base64 {} key)".format(spec.name)
@@ -599,17 +738,23 @@ def validate_public_key(value: Any, suite: str = DEFAULT_SUITE) -> str:
         )
     if not spec.sealable:
         # Refuse the pairing rather than store a record every later alert
-        # would fail on.  Same fail-closed reasoning as the PyNaCl gate in
-        # config: a paging channel must never accept something it cannot
-        # actually deliver through.  X-Wing is the one suite whose flag
-        # can be down (X25519 is sealable by construction), so its remedy
-        # is the message; a third such suite would carry its own on
-        # :class:`_Suite`.
+        # would fail on.  Same fail-closed reasoning as the library gate
+        # in config: a paging channel must never accept something it
+        # cannot actually deliver through.  The HPKE suites are the ones
+        # whose flag can be down (X25519 is sealable by construction),
+        # and one library carries both, so its remedy is the message.
+        # The X25519 fallback is offered only where the profile permits
+        # it.
+        fallback = (
+            "pair with suite {} instead, or ".format(DEFAULT_SUITE)
+            if DEFAULT_SUITE in permitted_suites()
+            else ""
+        )
         raise PushError(
-            "suite {} is not sealable by this daemon; pair with suite "
-            "{} instead, or install cryptography 50.0.2 or newer "
+            "suite {} is not sealable by this daemon; {}install "
+            "cryptography 50.0.2 or newer "
             '(pip install "cryptography>=50.0.2,<51")'.format(
-                spec.name, DEFAULT_SUITE
+                spec.name, fallback
             )
         )
     if HAVE_PYNACL and spec.name == SUITE_X25519:
@@ -643,6 +788,18 @@ def validate_public_key(value: Any, suite: str = DEFAULT_SUITE) -> str:
             logger.warning("push: X-Wing pairing key rejected: %s", exc)
             raise PushError(
                 "publicKey is not a usable X-Wing public key"
+            ) from None
+    if HAVE_XWING and spec.name == SUITE_MLKEM1024:
+        # And for ML-KEM-1024: FIPS 203 has the sender check the
+        # encapsulation key's encoding, which a seal does.
+        try:
+            _mlkem1024_sealer()(raw, b"probe")
+        except PushError:
+            raise  # a broken cryptography, not a broken key
+        except Exception as exc:  # noqa: BLE001 - an unusable key
+            logger.warning("push: ML-KEM-1024 pairing key rejected: %s", exc)
+            raise PushError(
+                "publicKey is not a usable ML-KEM-1024 public key"
             ) from None
     return base64.b64encode(raw).decode("ascii")
 
@@ -698,16 +855,26 @@ def seal_to_device(
 ) -> str:
     """Seal ``plaintext`` to a device public key; return base64 text.
 
-    An X25519 device gets a libsodium sealed box; an X-Wing device gets
-    single-shot HPKE base mode over the hybrid key (see
-    :func:`_xwing_sealer`).  Both constructions are anonymous-sender: a
-    fresh ephemeral key pair (sealed box) or encapsulation (HPKE) per
-    message, so the daemon holds no long-lived sending secret and only
-    the device's private key (which never leaves the phone) can open
-    the result.  Everything around the dispatch (pairing validation,
-    size fitting, the wire envelope, the registry) is suite-driven.
+    An X25519 device gets a libsodium sealed box; an X-Wing or
+    ML-KEM-1024 device gets single-shot HPKE base mode over its key (see
+    :func:`_xwing_sealer` and :func:`_mlkem1024_sealer`).  Every
+    construction is anonymous-sender: a fresh ephemeral key pair (sealed
+    box) or encapsulation (HPKE) per message, so the daemon holds no
+    long-lived sending secret and only the device's private key (which
+    never leaves the phone) can open the result.  Everything around the
+    dispatch (pairing validation, size fitting, the wire envelope, the
+    registry) is suite-driven.
+
+    Raises :class:`PushError` for a suite outside the active cryptographic
+    profile, so a device paired under another suite gets no alert sealed
+    with an algorithm the profile excludes.
     """
     spec = suite_or_error(suite)
+    refusal = _profile_refusal(spec.name)
+    if refusal is not None:
+        raise PushError(
+            "cannot seal to suite {}: {}".format(spec.name, refusal)
+        )
     if not spec.sealable:
         raise PushError(
             "cannot seal to suite {}: no implementation in this daemon; "
@@ -723,6 +890,8 @@ def seal_to_device(
         # PushError, never escape a whole-fleet fan-out.
         if spec.name == SUITE_XWING:
             sealed = _xwing_sealer()(raw, plaintext)
+        elif spec.name == SUITE_MLKEM1024:
+            sealed = _mlkem1024_sealer()(raw, plaintext)
         else:
             # The PyNaCl gate sits inside the X25519 arm so a missing
             # PyNaCl can never masquerade as the diagnosis for an X-Wing
@@ -917,17 +1086,59 @@ def fit_payload(payload: dict[str, Any], limit: int | None = None) -> bytes:
 
 
 def _keyed_id(ident: dict[str, Any], salt: str, domain: bytes) -> str:
-    """32 hex characters of SHA-256 over ``domain``, the salt, NUL, ``ident``.
+    """32 hex characters of a hash of ``ident``, keyed with the salt.
 
-    JSON escapes control characters, so ``ident`` adds no NUL byte.  Under
-    one salt, two domains holding different numbers of NUL bytes never
-    produce the same input: the empty domain of :func:`collapse_id` and
-    the NUL-terminated one of :func:`flap_id` stay apart whatever the
-    salt holds.
+    Under the default cryptographic profile the hash is SHA-256 over
+    ``domain``, the salt, NUL, ``ident``.  JSON escapes control
+    characters, so ``ident`` adds no NUL byte.  Under one salt, two
+    domains holding different numbers of NUL bytes never produce the same
+    input: the empty domain of :func:`collapse_id` and the NUL-terminated
+    one of :func:`flap_id` stay apart whatever the salt holds.
+
+    Under a restricted profile the hash is HMAC-SHA-384 with the salt as
+    the key, over ``domain`` followed by ``ident``.  ``ident`` is a JSON
+    object and starts with ``{``, so the two domains stay apart there too.
+
+    Either way the relay receives 32 hex characters, which is the grammar
+    it accepts.  Nodes that share a registry need the same profile to
+    derive the same ids.
     """
     blob = json.dumps(ident, sort_keys=True, separators=(",", ":"))
+    if cryptoprofile.restricted():
+        mac = hmac.new(
+            salt.encode("utf-8"), domain + blob.encode("utf-8"), hashlib.sha384
+        )
+        return mac.hexdigest()[:32]
     keyed = domain + salt.encode("utf-8") + b"\x00" + blob.encode("utf-8")
     return hashlib.sha256(keyed).hexdigest()[:32]
+
+
+#: Hex characters of a coalescing salt: 128 bits under the default
+#: cryptographic profile, 256 bits under a restricted one.
+_SALT_CHARS = 32
+_SALT_CHARS_RESTRICTED = 64
+
+
+def _new_salt() -> str:
+    """A fresh coalescing salt of the active profile's size."""
+    chars = (
+        _SALT_CHARS_RESTRICTED if cryptoprofile.restricted() else _SALT_CHARS
+    )
+    return secrets.token_hex(chars // 2)
+
+
+def _salt_fits(salt: Any) -> TypeGuard[str]:
+    """Whether a stored ``salt`` serves the active profile.
+
+    The default profile keeps any salt a store holds.  A restricted
+    profile keys HMAC-SHA-384 with it and takes one of 256 bits or more,
+    so a store that holds a shorter salt gets a fresh one.
+    """
+    if not isinstance(salt, str) or not salt:
+        return False
+    return (
+        not cryptoprofile.restricted() or len(salt) >= _SALT_CHARS_RESTRICTED
+    )
 
 
 def collapse_id(payload: dict[str, Any], salt: str) -> str:
@@ -1035,7 +1246,9 @@ def flap_id(
     return _keyed_id(ident, salt, b"flap\x00")
 
 
-def key_fingerprint(public_key_b64: str | None) -> str | None:
+def key_fingerprint(
+    public_key_b64: str | None, suite: str | None = None
+) -> str | None:
     """A short, human-comparable fingerprint of a device public key.
 
     Pairing happens over whatever transport the operator exposed the
@@ -1044,8 +1257,13 @@ def key_fingerprint(public_key_b64: str | None) -> str | None:
     in the device listing and pairing response so the operator can
     compare it against the one the companion app displays, closing the
     key-substitution hole an on-path attacker (plaintext HTTP, hostile
-    LAN) would otherwise have.  SHA-256 over the raw decoded key bytes,
-    first 12 hex chars grouped for reading aloud.
+    LAN) would otherwise have.
+
+    The hash and the length belong to the key's ``suite``, so the daemon
+    and the app agree on them whatever profile either runs under.  For
+    ``mlkem1024`` it is SHA-384 over the raw decoded key bytes, first 24
+    hex chars.  For the other suites it is SHA-256, first 12 hex chars.
+    Both are grouped in fours for reading aloud.
     """
     if not public_key_b64:
         return None
@@ -1053,8 +1271,11 @@ def key_fingerprint(public_key_b64: str | None) -> str | None:
         raw = base64.b64decode(public_key_b64, validate=True)
     except (binascii.Error, ValueError):
         return None
-    digest = hashlib.sha256(raw).hexdigest()[:12]
-    return "-".join(digest[i : i + 4] for i in range(0, 12, 4))
+    if suite in PROFILE_SUITES:
+        digest = hashlib.sha384(raw).hexdigest()[:24]
+    else:
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+    return "-".join(digest[i : i + 4] for i in range(0, len(digest), 4))
 
 
 def public_device(device: dict[str, Any]) -> dict[str, Any]:
@@ -1086,7 +1307,7 @@ def public_device(device: dict[str, Any]) -> dict[str, Any]:
         "publicKey": device.get("publicKey"),
         "suite": suite,
         "sealableHere": suite in sealable_suites(),
-        "fingerprint": key_fingerprint(device.get("publicKey")),
+        "fingerprint": key_fingerprint(device.get("publicKey"), suite),
         "pushToken": "…" + token[-6:] if token else "",
         "createdAt": device.get("createdAt"),
         "createdBy": device.get("createdBy"),
@@ -1377,15 +1598,18 @@ class FileDeviceStore:
 
         Persisted as ``collapseSalt`` beside the devices so every
         process using this file derives the same coalescing ids (see
-        :func:`collapse_id`); preserved verbatim by every rewrite.
+        :func:`collapse_id`); preserved verbatim by every rewrite.  A
+        restricted cryptographic profile replaces a salt shorter than
+        256 bits once (see :func:`_salt_fits`).
         """
 
         def _do() -> str:
             devices = self._read()
-            if not self._salt:
-                self._salt = secrets.token_hex(16)
+            salt = self._salt
+            if salt is None or not _salt_fits(salt):
+                salt = self._salt = _new_salt()
                 self._write(devices)
-            return self._salt
+            return salt
 
         async with self._lock:
             salt: str = await self._run(_do, "initializing")
@@ -1498,18 +1722,20 @@ class StateDeviceStore:
         One reserved document in :data:`PUSH_META_NAMESPACE`;
         ``mutate_document``'s fleet-wide lock makes create-if-absent
         atomic, so every node sharing the store converges on the same
-        salt (the property cross-node coalescing depends on).
+        salt (the property cross-node coalescing depends on).  A
+        restricted cryptographic profile replaces a salt shorter than
+        256 bits under the same lock (see :func:`_salt_fits`).
         """
         # Lazy import, matching config's treatment of this module: only
         # state-backed installs pay for cronstable.state here.
         from cronstable.state import DOC_KEEP
 
         backend = self._backend()
-        candidate = secrets.token_hex(16)
+        candidate = _new_salt()
 
         def _ensure(current: dict[str, Any] | None) -> tuple[Any, str]:
             existing = (current or {}).get("salt")
-            if isinstance(existing, str) and existing:
+            if _salt_fits(existing):
                 return DOC_KEEP, existing
             return {"salt": candidate}, candidate
 
@@ -1561,7 +1787,7 @@ class PushService:
         # the cost of cross-node/restart coalescing -- the safe side of
         # that trade.
         self._collapse_salt: str | None = None
-        self._local_salt = secrets.token_hex(16)
+        self._local_salt = _new_salt()
         # Set once the relay has answered 400 to a ciphertext over
         # CIPHERTEXT_B64_FLOOR, so the "relay is behind" warning is one
         # line per process rather than one per large alert.
@@ -1573,7 +1799,7 @@ class PushService:
 
     async def start(self) -> None:
         """Warm the device mirror; never fatal (the store may be down)."""
-        # The cold X-Wing probe (an ML-KEM keygen plus a seal) runs off
+        # The cold HPKE probes (an ML-KEM keygen plus a seal each) run off
         # the loop here, once, so the capability line, the mirror's
         # stranded-set check and the first GET /whoami all read the cache.
         await sealable_suites_async()
@@ -1597,18 +1823,32 @@ class PushService:
     def _log_sealing_capability() -> None:
         """Report the suites this daemon can seal, once, at start-up.
 
-        PyNaCl is a start-refusing gate, so its absence is impossible by
-        the time this runs.  cryptography cannot be one: the ``push``
-        extra carries it only where a wheel exists, so a platform without
-        one installs PyNaCl alone, and the daemon then seals ``x25519``
-        and refuses ``xwing`` pairings.  That costs no page, so it is not
-        a ConfigError, but an operator expecting post-quantum sealing and
+        Under the ``default`` profile PyNaCl is a start-refusing gate, so
+        its absence is impossible by the time this runs.  cryptography
+        cannot be one: the ``push`` extra carries it only where a wheel
+        exists, so a platform without one installs PyNaCl alone, and the
+        daemon then seals ``x25519`` and refuses ``xwing`` and
+        ``mlkem1024`` pairings.  That costs no page, so it is not a
+        ConfigError, but an operator expecting post-quantum sealing and
         not getting it must hear it from the daemon rather than from a
         pairing 400 weeks later.
+
+        Under a restricted profile the gate is ``mlkem1024``, the one
+        suite the profile permits, and the line names the profile.
         """
         suites = sealable_suites()
+        profile = cryptoprofile.active()
+        if cryptoprofile.restricted(profile):
+            logger.info(
+                "push: sealing suites: %s (the %s cryptographic profile "
+                "permits no other)",
+                ", ".join(suites) or "none",
+                profile,
+            )
+            return
         logger.info("push: sealing suites: %s", ", ".join(suites))
-        if SUITE_XWING not in suites:
+        off = [n for n in (SUITE_XWING, SUITE_MLKEM1024) if n not in suites]
+        if off:
             if HAVE_XWING:
                 reason = (
                     "cryptography is installed but cannot seal it, for "
@@ -1619,8 +1859,8 @@ class PushService:
                 # cryptography, which the log must not call absent.
                 reason = (
                     "the installed cryptography is too old to seal it "
-                    "(X-Wing needs cryptography 50.0.2 or newer: "
-                    'pip install "cryptography>=50.0.2,<51")'
+                    "(post-quantum sealing needs cryptography 50.0.2 or "
+                    'newer: pip install "cryptography>=50.0.2,<51")'
                 )
             else:
                 reason = (
@@ -1630,8 +1870,9 @@ class PushService:
                     "elsewhere"
                 )
             logger.info(
-                "push: post-quantum xwing sealing is off (%s); x25519 "
+                "push: post-quantum %s sealing is off (%s); x25519 "
                 "alerts are unaffected",
+                " and ".join(off),
                 reason,
             )
 
@@ -1714,6 +1955,10 @@ class PushService:
         marks the row ``sealableHere`` false, but only for a reader who
         goes looking.
 
+        A restricted cryptographic profile strands a device the same way:
+        one paired under a suite the profile excludes gets no alert until
+        it pairs again, and the warning says so.
+
         Warns on the set, not per alert, and only when the set changes,
         so a permanent mismatch costs one line per change rather than one
         per report.
@@ -1732,26 +1977,43 @@ class PushService:
                 "push: every paired device uses a suite this node can seal"
             )
             return
+        names = ", ".join(
+            sorted(
+                "{} ({}, {})".format(
+                    record.get("name") or "unnamed",
+                    device_id,
+                    record.get("suite") or DEFAULT_SUITE,
+                )
+                for device_id, record in stranded.items()
+            )
+        )
+        excluded = [
+            device_id
+            for device_id, record in stranded.items()
+            if (record.get("suite") or DEFAULT_SUITE) not in permitted_suites()
+        ]
+        if excluded:
+            logger.warning(
+                "push: %d paired device(s) cannot receive alerts from this "
+                "node: %s. The %s cryptographic profile permits suite %s "
+                "only; pair those devices again under it.",
+                len(stranded),
+                names,
+                cryptoprofile.active(),
+                ", ".join(sorted(PROFILE_SUITES)),
+            )
+            return
         logger.warning(
             "push: %d paired device(s) use a suite this node cannot seal, "
             "so alerts raised HERE will not reach them: %s. Install the "
-            "matching library on this node (post-quantum xwing needs "
+            "matching library on this node (post-quantum sealing needs "
             "cryptography 50.0.2 or newer: "
             'pip install "cryptography>=50.0.2,<51"), '
             "or re-pair those devices under a suite every node shares. "
             "Nodes sharing a device registry must carry the same sealing "
             "libraries.",
             len(stranded),
-            ", ".join(
-                sorted(
-                    "{} ({}, {})".format(
-                        record.get("name") or "unnamed",
-                        device_id,
-                        record.get("suite") or DEFAULT_SUITE,
-                    )
-                    for device_id, record in stranded.items()
-                )
-            ),
+            names,
         )
 
     def devices_payload(self) -> list[dict[str, Any]]:
@@ -2080,10 +2342,29 @@ class PushService:
         import aiohttp
 
         outcome["error"] = None
+        # Under a restricted cryptographic profile the POST negotiates the
+        # profile's TLS parameters, and a relay without them fails the
+        # handshake. A redirect stays unfollowed there (see
+        # tlsutil.follows_redirects). The default profile passes nothing,
+        # which leaves aiohttp on its own context.
+        tls_context = tlsutil.default_client_ssl_context()
+        follow = tlsutil.follows_redirects()
+        tls: dict[str, Any] = (
+            {} if tls_context is None else {"ssl": tls_context}
+        )
+        if not follow:
+            tls["allow_redirects"] = False
         try:
-            async with session.post(self.relay_url, json=body) as resp:
+            async with session.post(self.relay_url, json=body, **tls) as resp:
                 outcome["status"] = resp.status
-                if resp.status >= 400:
+                if not follow and 300 <= resp.status < 400:
+                    outcome["error"] = (
+                        "relay HTTP {}: a redirect, which a restricted "
+                        "cryptographic profile leaves unfollowed".format(
+                            resp.status
+                        )
+                    )
+                elif resp.status >= 400:
                     # Body text only; the URL stays out of logs (webhook
                     # reporter convention).
                     outcome["error"] = "relay HTTP {}: {}".format(

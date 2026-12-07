@@ -9,6 +9,12 @@
 #            mutual-TLS hostname check pins against when a peer connects to
 #            e.g. https://<node>:8443/peer.
 #   CA_CN    subject CN for the throwaway CA   (default cronstable-cluster-ca)
+#   CERT_ALG the key algorithm of the CA and of every node (default p384):
+#              p384     ECDSA on P-384, signed with SHA-384. The
+#                       cnsa2-transition cryptographic profile accepts it.
+#              mldsa87  ML-DSA-87, which the cnsa2 profile requires. Needs
+#                       OpenSSL 3.5 or later in this container, for example
+#                       image alpine:3.22.
 #   PROJECT  the demo's directory, used only in the "to regenerate" hint
 #            (e.g. example/cluster)
 #
@@ -20,6 +26,23 @@ set -eu
 
 CERTS=/certs
 CA_CN="${CA_CN:-cronstable-cluster-ca}"
+CERT_ALG="${CERT_ALG:-p384}"
+
+# NEWKEY and DIGEST are option lists for openssl, split on spaces where used.
+case "$CERT_ALG" in
+  p384)
+    NEWKEY="-newkey ec -pkeyopt ec_paramgen_curve:P-384"
+    # Named on every signing command: `openssl x509 -req` signs with SHA-256
+    # unless told otherwise, whatever the curve.
+    DIGEST="-sha384" ;;
+  mldsa87)
+    NEWKEY="-newkey mldsa87"
+    # ML-DSA hashes the message itself and takes no digest option.
+    DIGEST="" ;;
+  *)
+    echo "CERT_ALG must be p384 or mldsa87, not: $CERT_ALG" >&2
+    exit 1 ;;
+esac
 
 if [ -z "${NODES:-}" ]; then
   echo "NODES is required (comma/space list of node names)" >&2
@@ -49,10 +72,17 @@ if ! command -v openssl >/dev/null 2>&1; then
   apk add --no-cache openssl >/dev/null
 fi
 
-echo "generating cluster CA ($CA_CN)..."
+if [ "$CERT_ALG" = mldsa87 ] &&
+  ! openssl list -signature-algorithms 2>/dev/null | grep -qi 'ml-dsa-87'; then
+  echo "CERT_ALG=mldsa87 needs OpenSSL 3.5 or later; this is: $(openssl version)" >&2
+  exit 1
+fi
+
+echo "generating cluster CA ($CA_CN, $CERT_ALG)..."
 # basicConstraints + keyUsage are required: OpenSSL 3.x strict verification
 # rejects a CA cert that lacks the keyCertSign key-usage extension.
-openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+# shellcheck disable=SC2086  # NEWKEY and DIGEST are option lists
+openssl req -x509 $NEWKEY $DIGEST -nodes -days 3650 \
   -keyout "$CERTS/ca.key" -out "$CERTS/ca.pem" \
   -subj "/CN=$CA_CN" \
   -addext "basicConstraints=critical,CA:TRUE" \
@@ -60,7 +90,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
 
 for n in $NODES; do
   echo "generating certificate for $n..."
-  openssl req -newkey rsa:2048 -nodes \
+  # shellcheck disable=SC2086
+  openssl req $NEWKEY $DIGEST -nodes \
     -keyout "$CERTS/$n.key" -out "/tmp/$n.csr" \
     -subj "/CN=$n"
   # SAN = the service name (peer hostname verification pins against it); the
@@ -71,7 +102,8 @@ subjectAltName=DNS:$n
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth,clientAuth
 EOF
-  openssl x509 -req -in "/tmp/$n.csr" \
+  # shellcheck disable=SC2086
+  openssl x509 -req $DIGEST -in "/tmp/$n.csr" \
     -CA "$CERTS/ca.pem" -CAkey "$CERTS/ca.key" -CAcreateserial \
     -out "$CERTS/$n.pem" -days 3650 -extfile "/tmp/$n.ext"
 done

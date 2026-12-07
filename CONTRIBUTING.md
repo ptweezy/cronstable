@@ -120,9 +120,6 @@ describes:
 - Describe what cronstable does, as if it had always worked that way. Don't
   write documentation as a change log, such as "now supports" or "no longer
   requires".
-- Leave `HISTORY.md` to the maintainer, who writes the release notes there.
-  If your change affects users, describe the effect in the pull request
-  description.
 
 ### Editing the wiki
 

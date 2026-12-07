@@ -2029,10 +2029,24 @@ class DagScheduler:
             )
         except TimeoutError:
             return None  # transient: retry next pass
+        except jobstate.ArtifactIntegrityError as ex:
+            # The blob fails the record's integrity digest. The comparison
+            # fails whatever its operator, so a damaged value never passes
+            # notEquals or notIn the way an absent one does.
+            logger.warning(
+                "dag %s: xcom %r from %r is damaged (%s); the task that "
+                "compares it is skipped",
+                dag_name,
+                key,
+                taskkey,
+                ex,
+            )
+            return dag.XCOM_DAMAGED
         except jobstate.JobStateError as ex:
             if getattr(ex, "status", None) == 413:
                 return dag.XCOM_TOO_LARGE  # refused before the blob loads
-            # the record survives but its blob is gone (410)
+            # the record survives but its blob is gone (410): no usable
+            # value
             return dag.XCOM_GONE
         except Exception as ex:  # noqa: BLE001 - the store, not the xcom
             logger.warning(
@@ -2122,17 +2136,19 @@ class DagScheduler:
                     ex,
                 )
                 return []
-            # the record survives but its blob is gone (410): definitively
+            # the record survives but its blob is gone (410), or the blob
+            # fails the record's integrity digest (500): definitively
             # unrecoverable, so map to empty rather than retry forever.  The
             # orphan-blob sweep never deletes a blob a surviving record
             # references, so this arises only from external interference
-            # (a partial restore, manual deletion).
+            # (a partial restore, manual deletion, a damaged store).
             logger.warning(
-                "dag %s: xcom %r from %r has a missing blob; mapping to an "
-                "empty fan-out",
+                "dag %s: xcom %r from %r has no usable blob (%s); mapping "
+                "to an empty fan-out",
                 dag_name,
                 key,
                 taskkey,
+                ex,
             )
             return []
         except Exception as ex:  # noqa: BLE001 - the store, not the xcom
@@ -3612,7 +3628,8 @@ class DagScheduler:
                 "manual-"
                 + hashlib.sha256(
                     # surrogatepass: a JSON string can hold a lone surrogate
-                    request_id.encode("utf-8", "surrogatepass")
+                    request_id.encode("utf-8", "surrogatepass"),
+                    usedforsecurity=False,
                 ).hexdigest()[:32]
             )
         created, existing = await self._create_run_doc(
@@ -4210,6 +4227,8 @@ class DagScheduler:
                 "size": size,
                 "at": rec.get("at"),
             }
+            if rec.get(jobstate.ARTIFACT_INTEGRITY_FIELD):
+                entry["sha384"] = rec[jobstate.ARTIFACT_INTEGRITY_FIELD]
             if isinstance(size, int) and 0 <= size <= max_value_bytes:
                 # fetch the payload by the digest this record already
                 # carries: an artifact_get here would re-list and re-parse
@@ -4225,6 +4244,10 @@ class DagScheduler:
                             backend.get_blob(str(digest)),
                             timeout=STATE_OP_TIMEOUT,
                         )
+                        if data is not None:
+                            # a payload that fails its record's integrity
+                            # digest is unreadable too
+                            await jobstate.verify_artifact(rec, data)
                     except Exception:  # noqa: BLE001 - unreadable; skip it
                         data = None
                 if data is not None:

@@ -354,6 +354,120 @@ def test_the_openssl_1_1_1_lane_cannot_pass_hollow(tmp_path, monkeypatch):
             check(*hollow)
 
 
+def _fips_lane_step():
+    """The ``run`` script of the FIPS-mode lane."""
+    job = _load_workflow("release.yml")["jobs"]["fips-mode"]
+    assert job["runs-on"].startswith("ubuntu-")
+    # a rebuilt image under the same tag could carry another OpenSSL
+    image = job["env"]["UBI9_PYTHON_IMAGE"]
+    assert re.search(r"@sha256:[0-9a-f]{64}$", image), image
+    return next(
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") == "Run the tests on the FIPS provider"
+    )
+
+
+#: The test files the FIPS-mode lane runs. Dropping one is a deliberate
+#: edit here too.
+_FIPS_LANE_FILES = {
+    "tests/test_fips_mode.py",
+    "tests/test_crypto_profile_hashes.py",
+}
+
+
+def _fips_readers():
+    """Every test file that names the CRONSTABLE_FIPS_REQUIRED switch."""
+    tests = os.path.join(ROOT, "tests")
+    myself = os.path.basename(__file__)  # this file names the switch
+    readers = []
+    for name in sorted(os.listdir(tests)):
+        if not name.endswith(".py") or name == myself:
+            continue
+        with open(os.path.join(tests, name), encoding="utf-8") as fobj:
+            source = fobj.read()
+        if re.search(r"[\"']CRONSTABLE_FIPS_REQUIRED[\"']", source):
+            readers.append("tests/" + name)
+    assert readers, "the FIPS-switch detector went stale"
+    return readers
+
+
+def test_the_fips_lane_cannot_pass_hollow(tmp_path, monkeypatch):
+    run = _fips_lane_step()
+    command = " ".join(run.split("\\\n"))
+    lines = [line.strip() for line in run.splitlines()]
+    # outside FIPS mode the lane repeats what the other jobs test, so an
+    # uncommented line must exit on the mode
+    assert re.search(
+        r"^\s*/tmp/venv/bin/python -c \"[^\"#]*"
+        r"sys\.exit\(_hashlib\.get_fips_mode\(\) != 1\)\"$",
+        run,
+        re.M,
+    )
+    # both switches are set before that line and before the tests
+    switches = lines.index(
+        "export OPENSSL_FORCE_FIPS_MODE=1 CRONSTABLE_FIPS_REQUIRED=1"
+    )
+    mode_check = next(
+        index
+        for index, line in enumerate(lines)
+        if "get_fips_mode() != 1" in line
+    )
+    tests = next(
+        index for index, line in enumerate(lines) if " -m pytest " in line
+    )
+    assert switches < mode_check < tests
+    # the interpreter is the image's own, which links the system OpenSSL
+    assert "uv venv /tmp/venv --python python3.12" in lines
+    files = set(re.findall(r"\btests/test_\w+\.py\b", command))
+    assert files == _FIPS_LANE_FILES
+    for path in files:
+        assert os.path.exists(os.path.join(ROOT, path)), path
+    # every test file that reads the switch runs in the lane
+    for path in _fips_readers():
+        assert path in files, path
+    # a selection flag would run a subset of those files
+    pytest_args = command.split(" -m pytest ", 1)[1]
+    assert not re.search(r"\s(-k|-m|--deselect)\s", pytest_args)
+    checker = compile(
+        run.split("<<'EOF'\n", 1)[1].split("\nEOF", 1)[0], "check", "exec"
+    )
+    junit = str(tmp_path / "fips-mode.xml")
+    monkeypatch.setattr(sys, "argv", ["check", junit])
+    passed = ("test_hashes", "passed", None)
+
+    def check(*cases):
+        _junit(junit, cases)
+        exec(checker, {})
+
+    check(passed)
+    for hollow in (
+        (),
+        (passed, ("test_mode", "skipped", "OpenSSL is not in FIPS mode")),
+        (passed, ("test_tls", "skipped", "cryptography unavailable")),
+        (passed, ("test_md5", "failures", "unsupported")),
+        (passed, ("test_md5", "errors", "no fixture")),
+    ):
+        with pytest.raises(AssertionError):
+            check(*hollow)
+
+
+def test_the_fips_switch_fails_an_interpreter_outside_fips_mode(monkeypatch):
+    import _hashlib
+
+    from tests import test_fips_mode
+
+    monkeypatch.setattr(_hashlib, "get_fips_mode", lambda: 0)
+    monkeypatch.setattr(test_fips_mode, "FIPS", False)
+    monkeypatch.setattr(test_fips_mode, "REQUIRED", False)
+    with pytest.raises(pytest.skip.Exception):
+        test_fips_mode.test_openssl_is_in_fips_mode()
+    # the lane sets the switch, and the same interpreter fails there
+    monkeypatch.setattr(test_fips_mode, "REQUIRED", True)
+    with pytest.raises(AssertionError):
+        test_fips_mode.test_openssl_is_in_fips_mode()
+
+
 def _expand(pattern):
     """Expand a tox generative name such as ``py3{14,15}t{,-posix}``."""
     parts = re.split(r"\{([^}]*)\}", pattern)

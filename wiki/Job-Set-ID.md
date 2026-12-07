@@ -18,6 +18,10 @@ An id is a `v1:` scheme prefix plus 64 hex characters:
 v1:b834d7565aee0da50cd017f666651a5ba3b2e6b161daf0cb6e430f23f51ce90b
 ```
 
+Under a restricted [cryptographic profile](Cryptographic-Profiles), an id is a
+`v2:` prefix plus 96 hex characters (see
+[scheme versioning](#scheme-versioning-and-platform-caveats)).
+
 **On this page:**
 [What the id covers](#what-the-id-covers) ·
 [No secret material](#no-secret-material) ·
@@ -129,6 +133,20 @@ cluster peer reporting a different scheme is marked `drifted` immediately, with
 no debounce, because such ids are not comparable (see
 [per-peer status](Clustering-and-Leader-Election#per-peer-status)).
 
+The scheme follows the [cryptographic profile](Cryptographic-Profiles):
+
+| Scheme | Profile | Hash | Id |
+| --- | --- | --- | --- |
+| `v1` | `default` | SHA-256 | `v1:` plus 64 hex characters |
+| `v2` | `cnsa2`, `cnsa2-transition` | SHA-384 | `v2:` plus 96 hex characters |
+
+Both schemes hash the same canonical form, so the same configuration changes
+move both. Replicas compare ids, so run every replica under one profile: a
+peer under another profile reports the other scheme and reads as `drifted`.
+Turning a profile on changes the id once, which has the same effect as any
+other change to the job set. On a lease cluster, for example, a Leader
+`@reboot` job runs again under the new id.
+
 Because the fingerprint is over *effective* config, it also reflects
 platform-dependent defaults: the default `shell` is `/bin/sh` on POSIX and
 `cmd.exe` on Windows. Unless `shell` is set explicitly, the same YAML
@@ -174,17 +192,20 @@ same platform, which is what replicas are.
 ## The per-job digest
 
 The set id is built from **per-job digests**. Each job's canonical identity is
-serialized to a canonical JSON form and SHA-256 hashed. The per-job digests are
-then sorted, which neutralizes order. The sorted list is hashed together with
-the scheme version to yield the final `v1:<64 hex>` id. An empty job set yields
-a stable, well-defined id.
+serialized to a canonical JSON form and hashed with the scheme's hash. The
+per-job digests are then sorted, which neutralizes order. The sorted list is
+hashed together with the scheme version to yield the final id, `v1:<64 hex>`
+or `v2:<96 hex>`. An empty job set yields a stable, well-defined id.
 
 The per-job digest is also used on its own: [durable state](Durable-State)
 records that must not outlive a job's definition (pending retries, `@reboot`
 markers, and in-flight run records) are stamped with the owning job's digest
 and invalidated when *that job's* fingerprinted settings change. This limits
 invalidation to the affected job; using the whole-set ID would drop every
-pending record whenever any job's fingerprint changed.
+pending record whenever any job's fingerprint changed. The digest in those
+stamps is SHA-256 under every cryptographic profile, so turning a profile on
+leaves the records valid. It tells the daemon whether a job's definition
+changed and has no security role.
 
 ## See also
 
