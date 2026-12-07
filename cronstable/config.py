@@ -6350,12 +6350,10 @@ _DIGEST_CONFLICT = "conflict"
 def _source_digest(data: bytes) -> str:
     """The digest that change detection takes of a source's bytes.
 
-    The call names no digest size and keeps the first 32 hex digits of the
-    full BLAKE2b digest. A Python that serves ``hashlib`` from OpenSSL
-    alone, such as RHEL's in FIPS mode, has BLAKE2b at its full length
-    only.
+    The first 32 hex digits of the SHA-256 digest. The digest stays in this
+    process: nothing stores it or sends it to a peer.
     """
-    return hashlib.blake2b(data, usedforsecurity=False).hexdigest()[:32]
+    return hashlib.sha256(data, usedforsecurity=False).hexdigest()[:32]
 
 
 #: The digest _read_source reports for a read that returned no bytes.

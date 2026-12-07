@@ -6,10 +6,10 @@ serves from the FIPS provider. The job sets ``CRONSTABLE_FIPS_REQUIRED=1``,
 which makes an interpreter outside FIPS mode a failure.
 
 In FIPS mode OpenSSL gives a security caller the FIPS provider's algorithms
-alone. Python reaches the other providers for a call that passes
-``usedforsecurity=False``. The tests here make each hash call the package
-makes, in the form the package makes it, and complete a handshake between
-the package's own TLS contexts.
+alone. Every hash the package takes is SHA-256, which that provider has.
+The tests here make each hash call the package makes, in the form the
+package makes it, and complete a handshake between the package's own TLS
+contexts.
 
 Outside FIPS mode the same calls run as ordinary tests, and the one test
 that is about the provider skips.
@@ -79,22 +79,16 @@ def test_every_hash_the_package_takes_is_available_as_it_is_called():
             assert (file, function) in _SECURITY_HASHES
             constructor(b"cronstable").hexdigest()
         forms.add((algorithm, marked))
-    # MD5 and BLAKE2 are the two a FIPS provider has no approved form of.
-    assert forms == {
-        ("blake2b", True),
-        ("md5", True),
-        ("sha256", True),
-        ("sha256", False),
-    }
+    # SHA-256 is the package's one hash, and a FIPS provider has it.
+    assert forms == {("sha256", True), ("sha256", False)}
 
 
 def test_the_non_security_hash_paths_run():
-    # the TUI's color seed is the package's one MD5
+    # the seed that places a job's dot on the TUI's zen screensaver
     row, column = tui._zen_seed("fips-mode-probe")
     assert 0 <= row <= 255 and 0 <= column <= 255
-    # change detection for configuration sources is BLAKE2b, which OpenSSL
-    # serves at its full length only, so the digest is the head of that
-    assert config._NO_BYTES_DIGEST == "786a02f742015903c6c6fd852552d272"
+    # change detection for configuration sources keeps the head of a digest
+    assert config._NO_BYTES_DIGEST == "e3b0c44298fc1c149afbf4c8996fb924"
     assert len(config._source_digest(b"jobs: []")) == 32
     assert cronexpr._hash_value("nightly", "minute") >= 0
     assert cluster._hrw_owner("nightly", ["a", "b"]) in {"a", "b"}

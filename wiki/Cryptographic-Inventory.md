@@ -26,11 +26,10 @@ of these libraries:
 
 | Library | Used for | Where the code comes from |
 | --- | --- | --- |
-| OpenSSL, through Python's `ssl`, `hashlib`, and `hmac` | TLS, SHA-256, and MD5 | The OpenSSL that the Python interpreter links: the system's OpenSSL on a distribution Python and in the container images, or the copy inside a standalone binary |
+| OpenSSL, through Python's `ssl`, `hashlib`, and `hmac` | TLS and SHA-256 | The OpenSSL that the Python interpreter links: the system's OpenSSL on a distribution Python and in the container images, or the copy inside a standalone binary |
 | The operating system's random generator, through `os.urandom` and `secrets` | Tokens, salts, and run IDs | The kernel |
 | `cryptography` (optional) | The `xwing` push suite | The wheel from PyPI, which bundles its own OpenSSL, or a source build |
 | PyNaCl (optional) | The `x25519` push suite | The wheel from PyPI, which bundles libsodium |
-| BLAKE2b, through Python's `hashlib` | Change detection for configuration files | The Python interpreter's own BLAKE2, or OpenSSL's on a Python that serves `hashlib` from OpenSSL alone, such as RHEL's in FIPS mode |
 
 A deployment that needs a FIPS 140-3 validated module chooses a Python that
 links one. The `fips-mode` job of the [release pipeline](Release-Pipeline)
@@ -121,10 +120,10 @@ cronstable stores no passwords and derives no keys from passwords.
 ## Hashes outside a security role
 
 These hashes place work, name things, and detect changes. None of them
-protects a secret or authenticates a peer. Each call passes its data and
-`usedforsecurity=False`, and no other argument. RHEL's Python in FIPS mode
-runs a call of that form, and it refuses a BLAKE2 call that names a digest
-size.
+protects a secret or authenticates a peer. Every one is SHA-256, so
+cronstable's only hash algorithm is one that a FIPS provider has. Each call
+passes its data and `usedforsecurity=False`, and no other argument, which is
+the form that a Python serving `hashlib` from OpenSSL alone accepts.
 
 | Use | Hash |
 | --- | --- |
@@ -136,8 +135,8 @@ size.
 | The per-job digest, which detects a changed job definition | SHA-256 |
 | Keys for pool queue entries and for a DAG run that a request ID names | SHA-256 |
 | The digest of a recovery plan | SHA-256 |
-| Change detection for configuration files | BLAKE2b, the first 128 bits of the digest |
-| The color seed of a job in the terminal dashboard | MD5 |
+| Change detection for configuration files | SHA-256, the first 128 bits of the digest |
+| The position of a job's dot on the terminal dashboard's zen screensaver | SHA-256 |
 
 ## Release artifacts
 
