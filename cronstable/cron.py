@@ -1651,7 +1651,9 @@ def _index_document() -> tuple[bytes, str]:
     per-request or per-viewer content.
     """
     raw = _load_index_bytes()
-    return raw, '"' + hashlib.sha256(raw).hexdigest()[:32] + '"'
+    return raw, '"' + hashlib.sha256(raw, usedforsecurity=False).hexdigest()[
+        :32
+    ] + '"'
 
 
 @lru_cache(maxsize=1)
@@ -1883,7 +1885,9 @@ def _jobs_response_product(
         raw = json.dumps(payload, separators=(",", ":"), default=str).encode(
             "utf-8"
         )
-    etag = '"' + hashlib.sha256(raw).hexdigest()[:32] + '"'
+    etag = (
+        '"' + hashlib.sha256(raw, usedforsecurity=False).hexdigest()[:32] + '"'
+    )
     if len(body) >= _GZIP_MIN_BYTES:
         return etag, body, _gzip_body(body)
     return etag, body, None
@@ -1950,7 +1954,11 @@ def _cachable_json_response(
     """
     body = _json_body(payload)
     etag = (
-        '"' + hashlib.sha256(body).hexdigest()[:32] + '"' if use_etag else None
+        '"'
+        + hashlib.sha256(body, usedforsecurity=False).hexdigest()[:32]
+        + '"'
+        if use_etag
+        else None
     )
     # decided up front: a 304 carries no body, so compressing one is pure
     # waste on the event loop, and /cluster (use_etag=False) never tagged
@@ -1983,7 +1991,11 @@ def _cachable_json_product(
     representation. Built once per memo window, however many pollers land.
     """
     body = _json_body(payload)
-    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    etag = (
+        '"'
+        + hashlib.sha256(body, usedforsecurity=False).hexdigest()[:32]
+        + '"'
+    )
     gz = _gzip_body(body) if len(body) >= _GZIP_MIN_BYTES else None
     return etag, body, gz
 
@@ -5220,7 +5232,11 @@ class Cron:
             "etag",
             "cache-control",
         )
-        etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+        etag = (
+            '"'
+            + hashlib.sha256(body, usedforsecurity=False).hexdigest()[:32]
+            + '"'
+        )
         headers["ETag"] = etag
         headers["Cache-Control"] = "no-cache"
         if _etag_matches(request.headers.get("If-None-Match"), etag):

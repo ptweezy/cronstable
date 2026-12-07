@@ -570,7 +570,8 @@ def job_digest(job: JobConfig, memo: SharedNodeMemo | None = None) -> str:
     the other jobs of the same set; it never changes the digest.
     """
     return hashlib.sha256(
-        _canonical_bytes(canonical_job(job, memo), memo)
+        _canonical_bytes(canonical_job(job, memo), memo),
+        usedforsecurity=False,
     ).hexdigest()
 
 

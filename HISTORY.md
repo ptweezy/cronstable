@@ -1,5 +1,23 @@
 # History
 
+## 1.2.78
+
+- Each release carries `SHA512SUMS` beside `SHA256SUMS`, and
+  `SHA512SUMS.sig`, a detached ML-DSA-87 signature of `SHA512SUMS`. The
+  public key is
+  `packaging/release-signing/cronstable-release-mldsa87.pub.pem`, and
+  `packaging/release-signing/README.md` gives the `openssl` commands that
+  check a download. Checking the signature needs OpenSSL 3.5 or later.
+- cronstable's hash calls and TLS handshakes run on a Python whose OpenSSL
+  is in FIPS mode, such as RHEL 9's. Each hash outside a security role
+  passes `usedforsecurity=False` and no other argument, and change
+  detection for configuration files takes the first 128 bits of a full
+  BLAKE2b digest.
+- The wiki's cryptographic inventory lists every algorithm that cronstable
+  uses and where: TLS, push encryption, identifiers, tokens, hashes, and
+  release artifacts. cronstable holds no FIPS 140-3 validation or NSA
+  approval of its own.
+
 ## 1.2.77
 
 - Every key of a `failsWhen` block and of an `onFailure.retry` block is

@@ -57,5 +57,6 @@
   - [Architecture and Internals](Architecture-and-Internals)
   - [MCP Server Design](MCP-Server-Design)
   - [Release Pipeline](Release-Pipeline)
+  - [Cryptographic Inventory](Cryptographic-Inventory)
   - [Performance Benchmarks](Performance-Benchmarks)
   - [Troubleshooting and FAQ](Troubleshooting)
