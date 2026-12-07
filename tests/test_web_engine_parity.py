@@ -116,6 +116,21 @@ _PROTOTYPE_NAMES = [
     "0 0 * * __proto__#2",
 ]
 
+#: ``?`` as one item of a day-field list. ``?`` spells a whole unrestricted
+#: day field, so the daemon rejects each of these and describes it as a
+#: custom schedule. The client must not affirm one and must describe it
+#: the same way. The first three pair the ``?`` with an L range that names
+#: no day, so the field gives the describer no day phrase. Like
+#: ``_STEP_REJECTS``, these stay out of the golden corpus.
+_QUESTION_MARK_ITEMS = [
+    "0 0 * * ?,L6-3",
+    "0 0 * * L6-3,?",
+    "5 * * * * ?,L6-3 *",
+    "0 0 * * ?,L5",
+    "0 0 ?,L * *",
+    "0 0 15W,? * *",
+]
+
 #: Daemon-valid spellings for the describers: seconds columns that parse
 #: to second 0 alone, a star beside L ranges that name no day, and star
 #: steps with zero padding or a step of 1. The golden corpus holds the
@@ -140,12 +155,16 @@ def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
             set(json.load(f)["exprs"])
             | set(_STEP_REJECTS)
             | set(_PROTOTYPE_NAMES)
+            | set(_QUESTION_MARK_ITEMS)
             | set(_DESCRIBE_CASES)
         )
     expected = _python_side(exprs)
     # each describer case reaches the byte-for-byte comparison below
     for expr in _DESCRIBE_CASES:
         assert expected[expr]["valid"], expr
+    # and each '?' item reaches the rejected branch
+    for expr in _QUESTION_MARK_ITEMS:
+        assert not expected[expr]["valid"], expr
 
     with playwright_api.sync_playwright() as p:
         try:
@@ -211,7 +230,7 @@ def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
                 "client affirmed a daemon-rejected expression: "
                 "{!r}".format(expr)
             )
-            if expr in _PROTOTYPE_NAMES:
+            if expr in _PROTOTYPE_NAMES or expr in _QUESTION_MARK_ITEMS:
                 assert py["describe"] == js["describe"], expr
             continue
         if not js["valid"]:

@@ -5773,6 +5773,8 @@ var qrcode = function() {
   // day-of-month: plain values plus L / L-n / nW / LW, mirroring the
   // daemon's cronexpr._parse_dom. `has`/`values` stay plain-only; the
   // special forms carry month-shaped matching in domSideMatches below.
+  // '?' spells a whole unrestricted day field. As one item of a list it is
+  // a parse error here and in parseDayOfWeek, as in the daemon's engine.
   function parseDayOfMonth(spec) {
     spec = String(spec).trim().toLowerCase();
     const lastOffsets = new Set(), nearest = [];
@@ -5781,6 +5783,7 @@ var qrcode = function() {
     if (spec !== "*" && spec !== "?") {
       for (const item of spec.split(",")) {
         let m;
+        if (item === "?") throw new Error("bad ? item: " + spec);
         if (item === "l") lastOffsets.add(0);
         else if (item === "lw") lastWeekday = true;
         else if ((m = item.match(/^l-(\d+)$/))) {
@@ -5816,6 +5819,7 @@ var qrcode = function() {
     if (spec !== "*" && spec !== "?") {
       for (const item of spec.split(",")) {
         let m;
+        if (item === "?") throw new Error("bad ? item: " + spec);
         if ((m = item.match(/^l(\d+)(?:-(\d+))?$/))) {
           const lo = parseInt(m[1], 10);
           const hi = m[2] != null ? parseInt(m[2], 10) : lo;
