@@ -42,9 +42,8 @@
   `packaging/release-signing/README.md` gives the `openssl` commands that
   check a download. Checking the signature needs OpenSSL 3.5 or later.
 - cronstable's hash calls and TLS handshakes run on a Python whose OpenSSL
-  is in FIPS mode, such as RHEL 9's. SHA-256 is the only hash algorithm in
-  the package. Each hash outside a security role passes
-  `usedforsecurity=False` and no other argument.
+  is in FIPS mode, such as RHEL 9's. Every hash call in the package is
+  SHA-256, and in FIPS mode the FIPS provider computes it.
 - The wiki's cryptographic inventory lists every algorithm that cronstable
   uses and where: TLS, push encryption, identifiers, tokens, hashes, and
   release artifacts. cronstable holds no FIPS 140-3 validation or NSA

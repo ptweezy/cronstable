@@ -6865,9 +6865,7 @@ def _zen_seed(name: str) -> tuple[int, int]:
     """``(row byte, column byte)`` of ``name``'s SHA-256, memoised."""
     seed = _ZEN_SEEDS.get(name)
     if seed is None:
-        digest = hashlib.sha256(
-            name.encode("utf-8"), usedforsecurity=False
-        ).digest()
+        digest = hashlib.sha256(name.encode("utf-8")).digest()
         seed = (digest[0], digest[1])
         if len(_ZEN_SEEDS) >= _ZEN_SEEDS_MAX:
             _ZEN_SEEDS.clear()

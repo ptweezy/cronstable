@@ -1,10 +1,9 @@
 """The inventory of the package's hash calls.
 
-``wiki/Cryptographic-Inventory.md`` lists the hashes that do a security
-job. The tests here read the package's source and hold it to that list:
-every other ``hashlib`` call passes ``usedforsecurity=False``, every hash
-is reached as ``hashlib.<name>``, and every call passes its data and
-``usedforsecurity`` alone. The ``fips-mode`` job in
+``wiki/Cryptographic-Inventory.md`` lists every hash the package takes. The
+tests here read the package's source and hold it to that page: SHA-256 is
+the only algorithm, every hash is reached as ``hashlib.<name>``, and every
+call passes its data alone. The ``fips-mode`` job in
 ``.github/workflows/release.yml`` runs this file on a FIPS provider.
 """
 
@@ -15,11 +14,12 @@ import pytest
 
 from cronstable import cluster
 
+# The algorithms the package hashes with.
+_ALGORITHMS = {"sha256"}
+
 # Every place that takes a hash for a security job, as (file, function),
 # with the algorithms it names. Each one is listed in
-# wiki/Cryptographic-Inventory.md. A hashlib call outside this table must
-# pass usedforsecurity=False, which is also what lets it run on a FIPS
-# provider.
+# wiki/Cryptographic-Inventory.md.
 _SECURITY_HASHES = {
     ("push.py", "_keyed_id"): {"sha256"},
     ("push.py", "key_fingerprint"): {"sha256"},
@@ -31,11 +31,10 @@ _PACKAGE = pathlib.Path(cluster.__file__).parent
 
 
 def _hash_references():
-    """``(file, function, algorithm, marked)`` per hashlib use in the package.
+    """``(file, function, algorithm, line)`` per hashlib use in the package.
 
     A use is any ``hashlib.<name>`` expression: a call, or a constructor
-    handed on to be called later. ``marked`` says whether it is a call that
-    passes ``usedforsecurity=False``.
+    handed on to be called later.
     """
     for path in sorted(_PACKAGE.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -50,17 +49,6 @@ def _hash_references():
                 and node.value.id == "hashlib"
             ):
                 continue
-            call = owner.get(node)
-            marked = (
-                isinstance(call, ast.Call)
-                and call.func is node
-                and any(
-                    keyword.arg == "usedforsecurity"
-                    and isinstance(keyword.value, ast.Constant)
-                    and keyword.value.value is False
-                    for keyword in call.keywords
-                )
-            )
             scope = node
             while scope in owner and not isinstance(
                 scope, (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -68,41 +56,40 @@ def _hash_references():
                 scope = owner[scope]
             name = getattr(scope, "name", "<module>")
             file = path.relative_to(_PACKAGE).as_posix()
-            yield file, name, node.attr, marked, node.lineno
+            yield file, name, node.attr, node.lineno
 
 
-def test_every_hash_outside_the_inventory_is_marked_non_security():
-    unmarked = []
-    seen = set()
-    for file, function, _algorithm, marked, line in _hash_references():
-        if (file, function) in _SECURITY_HASHES:
-            seen.add((file, function))
-        elif not marked:
-            unmarked.append("{}:{} in {}".format(file, line, function))
-    assert unmarked == [], (
-        "a hashlib use outside the security inventory must pass "
-        "usedforsecurity=False, or join _SECURITY_HASHES and the inventory "
-        "page: {}".format(unmarked)
+def test_sha256_is_the_only_hash_in_the_package():
+    others = [
+        "{}:{} in {} names {}".format(file, line, function, algorithm)
+        for file, function, algorithm, line in _hash_references()
+        if algorithm not in _ALGORITHMS
+    ]
+    assert others == [], (
+        "a new algorithm joins _ALGORITHMS and the inventory page, and has "
+        "to be one that a FIPS provider has: {}".format(others)
     )
-    # an entry whose use is gone would let the list rot
-    assert seen == set(_SECURITY_HASHES)
 
 
-def test_each_security_hash_names_the_algorithms_the_inventory_lists():
+def test_each_security_hash_is_where_the_inventory_lists_it():
     found = {}
-    for file, function, algorithm, marked, _line in _hash_references():
-        if (file, function) in _SECURITY_HASHES and not marked:
+    for file, function, algorithm, _line in _hash_references():
+        if (file, function) in _SECURITY_HASHES:
             found.setdefault((file, function), set()).add(algorithm)
+    # an entry whose use is gone would let the list rot
     assert found == _SECURITY_HASHES
 
 
 def _extra_hash_arguments(source):
-    """What the ``hashlib.<name>(...)`` calls in ``source`` pass beyond the
-    data and ``usedforsecurity``, as ``(line, argument)`` pairs.
+    """What the ``hashlib.<name>(...)`` calls in ``source`` pass beyond their
+    data, as ``(line, argument)`` pairs.
 
-    A Python that serves ``hashlib`` from OpenSSL alone, such as RHEL's in
-    FIPS mode, takes those two arguments and refuses any other, the
-    ``digest_size`` of BLAKE2 included.
+    A call that passes its data alone is a security caller's call, which
+    OpenSSL in FIPS mode serves from its FIPS provider.
+    ``usedforsecurity=False`` lets OpenSSL answer from another provider. A
+    Python that serves ``hashlib`` from OpenSSL alone, such as RHEL's in
+    FIPS mode, refuses every other argument, the ``digest_size`` of BLAKE2
+    included.
     """
     for node in ast.walk(ast.parse(source)):
         if not (
@@ -115,11 +102,10 @@ def _extra_hash_arguments(source):
         if len(node.args) > 1:
             yield node.lineno, "a second positional argument"
         for keyword in node.keywords:
-            if keyword.arg != "usedforsecurity":
-                yield node.lineno, keyword.arg or "**"
+            yield node.lineno, keyword.arg or "**"
 
 
-def test_every_hash_call_passes_the_data_and_the_security_flag_alone():
+def test_every_hash_call_passes_its_data_alone():
     problems = []
     for path in sorted(_PACKAGE.rglob("*.py")):
         file = path.relative_to(_PACKAGE).as_posix()
@@ -133,17 +119,15 @@ def test_every_hash_call_passes_the_data_and_the_security_flag_alone():
 @pytest.mark.parametrize(
     "source, found",
     [
-        ("hashlib.blake2b(b'', digest_size=16)", ["digest_size"]),
-        ("hashlib.blake2b(b'', usedforsecurity=False)", []),
         ("hashlib.sha256(b'')", []),
         ("hashlib.sha256()", []),
+        ("hashlib.sha256(b'', usedforsecurity=False)", ["usedforsecurity"]),
+        ("hashlib.blake2b(b'', digest_size=16)", ["digest_size"]),
         ("hashlib.new('sha256', b'')", ["a second positional argument"]),
-        ("hashlib.blake2b(b'', **options)", ["**"]),
+        ("hashlib.sha256(b'', **options)", ["**"]),
     ],
 )
-def test_the_argument_check_sees_what_an_openssl_constructor_refuses(
-    source, found
-):
+def test_the_argument_check_sees_each_argument_beyond_the_data(source, found):
     assert [what for _line, what in _extra_hash_arguments(source)] == found
 
 

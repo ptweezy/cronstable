@@ -122,8 +122,9 @@ cronstable stores no passwords and derives no keys from passwords.
 These hashes place work, name things, and detect changes. None of them
 protects a secret or authenticates a peer. Every one is SHA-256, so
 cronstable's only hash algorithm is one that a FIPS provider has. Each call
-passes its data and `usedforsecurity=False`, and no other argument, which is
-the form that a Python serving `hashlib` from OpenSSL alone accepts.
+passes its data and no other argument, the same form as the hashes in a
+security role. On a Python whose OpenSSL is in FIPS mode, the FIPS provider
+computes each of cronstable's hash calls.
 
 | Use | Hash |
 | --- | --- |
@@ -160,11 +161,10 @@ against `SHA512SUMS`. See
 ## How the inventory is checked
 
 - `tests/test_hash_inventory.py` reads the package's source. It fails when a
-  hash call outside its table of security hashes, which mirrors this page,
-  lacks `usedforsecurity=False`. It also fails when a security hash names an
-  algorithm other than the ones the table lists for it, when the package
-  reaches a hash by any route other than `hashlib.<name>`, and when a hash
-  call passes an argument other than its data and `usedforsecurity`.
+  hash names an algorithm other than SHA-256, when the package reaches a
+  hash by any route other than `hashlib.<name>`, and when a hash call passes
+  an argument other than its data. It also fails when a place in its table
+  of security hashes, which mirrors this page, takes no hash.
 - The `fips-mode` job runs the hash and TLS call paths on an OpenSSL FIPS
   provider.
 - `tests/test_release_manifest.py` signs and verifies a release manifest with

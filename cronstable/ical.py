@@ -218,9 +218,7 @@ def render_calendar(
             description += "\nTypical runtime: {}".format(
                 _runtime_phrase(entry.avg_duration)
             )
-        uid_ns = hashlib.sha256(
-            entry.name.encode("utf-8"), usedforsecurity=False
-        ).hexdigest()[:12]
+        uid_ns = hashlib.sha256(entry.name.encode("utf-8")).hexdigest()[:12]
         summary = _escape(entry.name)
         # The event block with the fire's stamp cut out: the UID (44
         # ASCII octets) and DTSTART (24) never fold, so the stamp is

@@ -3612,8 +3612,7 @@ class DagScheduler:
                 "manual-"
                 + hashlib.sha256(
                     # surrogatepass: a JSON string can hold a lone surrogate
-                    request_id.encode("utf-8", "surrogatepass"),
-                    usedforsecurity=False,
+                    request_id.encode("utf-8", "surrogatepass")
                 ).hexdigest()[:32]
             )
         created, existing = await self._create_run_doc(

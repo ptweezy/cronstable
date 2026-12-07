@@ -6,10 +6,10 @@ serves from the FIPS provider. The job sets ``CRONSTABLE_FIPS_REQUIRED=1``,
 which makes an interpreter outside FIPS mode a failure.
 
 In FIPS mode OpenSSL gives a security caller the FIPS provider's algorithms
-alone. Every hash the package takes is SHA-256, which that provider has.
-The tests here make each hash call the package makes, in the form the
-package makes it, and complete a handshake between the package's own TLS
-contexts.
+alone. Every hash call in the package is a security caller's call for
+SHA-256, which that provider has. The tests here make each hash call the
+package makes, in the form the package makes it, and complete a handshake
+between the package's own TLS contexts.
 
 Outside FIPS mode the same calls run as ordinary tests, and the one test
 that is about the provider skips.
@@ -37,7 +37,7 @@ from cronstable import (
 from cronstable.config import parse_config_string
 from tests._helpers import _write_tls
 from tests.test_fingerprint import GOLDEN_CONFIG
-from tests.test_hash_inventory import _SECURITY_HASHES, _hash_references
+from tests.test_hash_inventory import _hash_references
 
 #: Set by the ``fips-mode`` CI job: FIPS mode is a requirement there.
 REQUIRED = os.environ.get("CRONSTABLE_FIPS_REQUIRED") == "1"
@@ -65,22 +65,19 @@ def test_openssl_is_in_fips_mode():
 
     assert _hashlib.get_fips_mode() == 1
     # The provider does the refusing: it has no MD5 for a security caller.
+    # A call that passes its data alone, the form of every hash call in the
+    # package, is a security caller's.
     with pytest.raises(ValueError):
-        _hashlib.new("md5", b"", usedforsecurity=True)
+        _hashlib.new("md5", b"")
 
 
 def test_every_hash_the_package_takes_is_available_as_it_is_called():
-    forms = set()
-    for file, function, algorithm, marked, _line in _hash_references():
-        constructor = getattr(hashlib, algorithm)
-        if marked:
-            constructor(b"cronstable", usedforsecurity=False).hexdigest()
-        else:
-            assert (file, function) in _SECURITY_HASHES
-            constructor(b"cronstable").hexdigest()
-        forms.add((algorithm, marked))
+    algorithms = set()
+    for _file, _function, algorithm, _line in _hash_references():
+        getattr(hashlib, algorithm)(b"cronstable").hexdigest()
+        algorithms.add(algorithm)
     # SHA-256 is the package's one hash, and a FIPS provider has it.
-    assert forms == {("sha256", True), ("sha256", False)}
+    assert algorithms == {"sha256"}
 
 
 def test_the_non_security_hash_paths_run():

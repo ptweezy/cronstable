@@ -6353,7 +6353,7 @@ def _source_digest(data: bytes) -> str:
     The first 32 hex digits of the SHA-256 digest. The digest stays in this
     process: nothing stores it or sends it to a peer.
     """
-    return hashlib.sha256(data, usedforsecurity=False).hexdigest()[:32]
+    return hashlib.sha256(data).hexdigest()[:32]
 
 
 #: The digest _read_source reports for a read that returned no bytes.
