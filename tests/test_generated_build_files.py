@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -456,6 +457,23 @@ def local_build_commands():
     return [line[4:] for line in lines if line.startswith("RUN ")]
 
 
+def uvloop_cap():
+    """The clauses that the speedups extra adds to the uvloop floor."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    (requirement,) = (
+        Requirement(line)
+        for line in project["optional-dependencies"]["speedups"]
+        if line.startswith("uvloop")
+    )
+    return "".join(
+        sorted(
+            "," + str(clause)
+            for clause in requirement.specifier
+            if clause.operator != ">="
+        )
+    )
+
+
 @pytest.mark.parametrize(
     "install_status,probe_status,note",
     [
@@ -471,6 +489,11 @@ def test_local_binary_build_verifies_uvloop_before_it_freezes(
         pytest.skip("POSIX build installer")
     commands = local_build_commands()
     (command,) = (c for c in commands if "uvloop" in c)
+    # The local build passes the cap of the speedups extra, as the CI
+    # lanes do, so it bundles no release that the extra excludes.
+    cap = uvloop_cap()
+    install = 'uvloop "@{}" wheel "using asyncio"'.format(cap)
+    assert command.endswith("sh pyinstaller/install_extra.sh " + install)
     # The project comes first, because the probe imports cronstable. The
     # freeze comes last, because the spec bundles uvloop only when the
     # build environment still holds it.
@@ -486,7 +509,7 @@ def test_local_binary_build_verifies_uvloop_before_it_freezes(
     shutil.copyfile(
         ROOT / "pyinstaller/install_extra.sh", build / "install_extra.sh"
     )
-    (build / "requirements/uvloop.txt").write_text("uvloop>=42.0\n")
+    (build / "requirements/uvloop.txt").write_text("uvloop>=0.1\n")
     tools = tmp_path / "bin"
     tools.mkdir()
     for name in ("uv", "python"):
@@ -513,9 +536,11 @@ def test_local_binary_build_verifies_uvloop_before_it_freezes(
     )
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    # A wheel at the generated floor, then the probe, and no source build.
+    # A wheel between the generated floor and the cap, then the probe, and
+    # no source build.
+    wheel = ["--only-binary", "uvloop", "uvloop>=0.1" + cap]
     assert calls[:2] == [
-        ["uv", "pip", "install", "--only-binary", "uvloop", "uvloop>=42.0"],
+        ["uv", "pip", "install", *wheel],
         ["python", "pyinstaller/verify_extra.py", "uvloop"],
     ]
     uninstall = [["uv", "pip", "uninstall", "uvloop"]] if probe_status else []
