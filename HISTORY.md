@@ -34,6 +34,21 @@
   case, so `" @reboot "` and `"@reboot"` share an ID, and `"@REBOOT"` has
   its own. In a classic crontab, the letter case of a nickname leaves the
   ID unchanged.
+- `cronstable explain EXPR` explains a cron expression with no daemon
+  running and no configuration file. It prints what the expression means,
+  the schedule linter's findings with their level, code, and message, and
+  the next run times. The command takes everything that a job's `schedule`
+  string takes: five, six, and seven fields, nicknames, `@reboot`, `H`, and
+  the business-day forms.
+- `--tz ZONE` sets the IANA time zone of the run times and of the daylight
+  saving time checks, and the default is UTC, as it is for a job. `-n N`
+  sets how many runs to list, from `1` to `60`, and the default is `12`.
+  `--seed NAME` gives the job name that an `H` expression hashes, so the
+  output shows the slot that the job gets. `--json` prints the payload that
+  `GET /schedule/preview` returns.
+- `cronstable explain` exits `1` for an expression that cronstable rejects
+  and for an unknown time zone, with the reason on stderr. Lint findings
+  leave the exit status at `0`.
 
 ## 1.2.77
 

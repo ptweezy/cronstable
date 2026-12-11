@@ -834,7 +834,8 @@ A six-field expression reads its sixth field as a year. If that field can't be
 a year, as in a Quartz expression that ends in `?`, cronstable reports an error
 that explains how to convert it. A Quartz expression that ends in `*`, such as
 `0 15 10 * * *`, is valid but means something else here, so check converted
-expressions with `GET /schedule/preview`. For the full syntax, see
+expressions with `cronstable explain`, which needs no running daemon, or with
+`GET /schedule/preview`. For the full syntax, see
 [schedules and time zones](https://github.com/ptweezy/cronstable/wiki/Schedules-and-Timezones).
 
 The `schedule` option can also be an object. This job runs every 5 minutes on
@@ -1107,9 +1108,15 @@ For more, see
 
 ## Schedule introspection
 
-cronstable answers questions about its own schedule. Each of these features has
-its own wiki page:
+cronstable answers questions about its own schedule. The wiki documents each of
+these features:
 
+* Explain an expression: `cronstable explain '0 9 * * 1-5' --tz America/New_York`
+  prints what the expression means, what the schedule linter finds in it, and
+  its next run times. The command uses the scheduler's own engine and needs no
+  running daemon or configuration file. `GET /schedule/preview` returns the
+  same answer from a running daemon
+  ([command-line reference](https://github.com/ptweezy/cronstable/wiki/CLI-Reference#the-explain-subcommand)).
 * Why didn't it run: `GET /schedule/why?job=<name>&at=<timestamp>` shows, field
   by field, how the scheduler's match test evaluates one job at one moment. For
   a job scheduled `0 9 * * mon,fri`, asking about a Tuesday at 09:00 returns
@@ -1121,8 +1128,8 @@ its own wiki page:
   expression with no future occurrence, a schedule that sets both day of month
   and day of week, `*/n` steps that don't divide evenly, and wall-clock times
   that daylight saving time skips or repeats. Findings appear on `/jobs` and
-  `/status`, and `GET /schedule/preview` checks any expression before it
-  becomes a job
+  `/status`, and `cronstable explain` and `GET /schedule/preview` check any
+  expression before it becomes a job
   ([Schedule Linting](https://github.com/ptweezy/cronstable/wiki/Schedule-Linting)).
 * Schedule pressure: `GET /schedule/pressure` groups the next 24 hours of
   scheduled runs into a collision heatmap, which both dashboards display

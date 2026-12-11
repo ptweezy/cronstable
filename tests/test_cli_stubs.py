@@ -23,6 +23,8 @@ def test_building_cli_does_not_import_tui(monkeypatch):
     enough to keep off the parser-build path every thin client walks, jobcli
     drags urllib.request/ssl/email in for ~27ms more, and winservice pulls the
     ctypes Win32 surface (and, in its run branch, the whole scheduler graph).
+    explaincli brings the cron engine, which only `cronstable explain` and
+    the daemon read.
     """
     # Evict any copy imported by an earlier test; if building the parser
     # re-imports one it reappears in sys.modules and the check fails.
@@ -34,6 +36,9 @@ def test_building_cli_does_not_import_tui(monkeypatch):
         "cronstable.taskxml",
         "cronstable.paircli",
         "cronstable.webclient",
+        "cronstable.explaincli",
+        "cronstable.croninfo",
+        "cronstable.cronexpr",
     )
     for name in heavy:
         monkeypatch.delitem(sys.modules, name, raising=False)
@@ -89,14 +94,17 @@ def test_entry_point_module_does_not_import_asyncio():
 def test_entry_point_module_does_not_import_heavy_surfaces():
     """Importing cronstable.__main__ registers every subcommand (through the
     cronstable._cliargs leaf), and that alone must not pull in tui / mcpcli /
-    jobcli / winservice; only dispatching one of their commands may.
+    jobcli / winservice / explaincli or the cron engine; only dispatching
+    one of their commands may.
     """
     probe = (
         "import sys, cronstable.__main__; "
         "print(sorted(m for m in sys.modules if m in ("
         "'cronstable.tui', 'cronstable.mcpcli', 'cronstable.jobcli', "
         "'cronstable.winservice', 'cronstable.taskxml', "
-        "'cronstable.paircli', 'cronstable.webclient')))"
+        "'cronstable.paircli', 'cronstable.webclient', "
+        "'cronstable.explaincli', 'cronstable.croninfo', "
+        "'cronstable.cronexpr')))"
     )
     assert _probe(probe) == "[]"
 
@@ -114,6 +122,65 @@ def test_pair_command_stays_off_the_daemon_graph():
         "'cronstable.config', 'cronstable.tui', 'cronstable.mcpcli')))"
     )
     assert _probe(probe) == "[]"
+
+
+def _run_explain(argv: list[str], report: str) -> list[str]:
+    """Run ``cronstable explain`` with ``argv`` in a fresh interpreter, then
+    print the expression ``report``. Returns the lines on stdout.
+    """
+    probe = (
+        "import sys\n"
+        "sys.argv = ['cronstable', 'explain'] + {!r}\n"
+        "import cronstable.__main__ as main\n"
+        "try:\n"
+        "    main.main_loop()\n"
+        "except SystemExit as stop:\n"
+        "    print('EXIT', stop.code)\n"
+        "print({})"
+    ).format(argv, report)
+    return _probe(probe).splitlines()
+
+
+def test_explain_command_loads_the_cron_engine_and_no_daemon_module():
+    """`cronstable explain` answers with the scheduler's engine and no
+    daemon. The whole path, from the entry module through the parser build
+    and the dispatch branch to the printed answer, loads the engine, the
+    describer and linter, and the stream wrapper that the terminal commands
+    print through. The scheduler, the configuration parser, aiohttp, and
+    asyncio stay out.
+    """
+    lines = _run_explain(
+        ["H 3 * * 1-5", "--seed", "backup", "--tz", "Europe/Berlin"],
+        "sorted(m for m in sys.modules if m.startswith('cronstable.') "
+        "or m in ('asyncio', 'aiohttp', 'strictyaml'))",
+    )
+    assert lines[0] == "Expression:  H 3 * * 1-5"
+    assert lines[-2] == "EXIT 0"
+    assert lines[-1] == str(
+        [
+            "cronstable.__main__",
+            "cronstable._cliargs",
+            "cronstable.cronexpr",
+            "cronstable.croninfo",
+            "cronstable.explaincli",
+            "cronstable.platform",
+            "cronstable.version",
+            "cronstable.webclient",
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "zone, loaded", [([], "False"), (["--tz", "Europe/Berlin"], "True")]
+)
+def test_explain_loads_zoneinfo_only_for_a_named_zone(zone, loaded):
+    """UTC, the default, is a constant of datetime, so the command imports
+    zoneinfo only when --tz names a zone. cronstable.croninfo imports it at
+    the point of use because the terminal dashboard loads that module at
+    startup.
+    """
+    lines = _run_explain(["0 3 * * *", *zone], "'zoneinfo' in sys.modules")
+    assert lines[-2:] == ["EXIT 0", loaded]
 
 
 def test_webclient_imports_the_standard_library_and_cliargs():

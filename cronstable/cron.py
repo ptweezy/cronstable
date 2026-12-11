@@ -106,14 +106,16 @@ from cronstable.cronexpr import CronTab
 from cronstable.croninfo import (
     PRESSURE_DEFAULT_HOURS,
     PRESSURE_MAX_HOURS,
+    PREVIEW_COUNT_DEFAULT,
+    PREVIEW_COUNT_MAX,
     ScheduleEntry,
     describe_cron,
     duplicate_schedules,
-    lint_schedule,
-    next_fires,
     schedule_pressure,
+    schedule_preview,
     suggest_slot,
     why_no_run,
+    zone_from_name,
 )
 from cronstable.dagrun import (
     DAG_CATCHUP_STREAM_PREFIX,
@@ -376,8 +378,6 @@ PAUSE_BY_MAX = 100
 # length (a SHA-256 hex digest).
 RECOVERY_TASKS_MAX = 2000
 PLAN_TOKEN_LENGTH = 64
-# Most upcoming runs a schedule preview lists per request.
-PREVIEW_COUNT_MAX = 60
 # Durable pause stream, newest wins; expiry is reader-enforced (see
 # _pause_active) and every node sharing the store honors a pause.
 PAUSE_STREAM_PREFIX = "paused/"
@@ -4484,17 +4484,10 @@ class Cron:
         """A ``?tz=`` query value as a tzinfo (UTC when absent).
 
         Raises ValueError for an unknown name; the handlers turn that
-        into a 400.
+        into a 400. The rule is :func:`cronstable.croninfo.zone_from_name`,
+        which ``cronstable explain`` reads too.
         """
-        if not tz_name:
-            return datetime.UTC
-        try:
-            return ZoneInfo(tz_name)
-        except (ZoneInfoNotFoundError, ValueError, KeyError, OSError):
-            # ZoneInfo maps its key onto a filesystem path, so an over-long
-            # (ENAMETOOLONG) or otherwise unopenable key surfaces as OSError
-            # rather than ZoneInfoNotFoundError: still just an unknown name.
-            raise ValueError("unknown timezone: {}".format(tz_name)) from None
+        return zone_from_name(tz_name)
 
     @staticmethod
     def _timezone_error(tz_name: str | None) -> str | None:
@@ -4565,66 +4558,18 @@ class Cron:
         self,
         expr: str,
         tz_name: str | None = None,
-        count: int = 12,
+        count: int = PREVIEW_COUNT_DEFAULT,
         seed: str | None = None,
     ) -> dict[str, Any]:
         """Parse, describe, preview and lint one schedule expression.
 
-        Behind ``GET /schedule/preview``, computed by the same engine,
-        describer and linter the scheduler runs, so a preview cannot
-        disagree with the daemon. Raises ValueError for an unknown
-        timezone. ``seed`` is the hash key for the ``H`` form; without it
-        an ``H`` expression comes back invalid.
+        Behind ``GET /schedule/preview`` and the MCP schedule tools. The
+        payload is :func:`cronstable.croninfo.schedule_preview`, which
+        reads nothing from the daemon, so ``cronstable explain`` returns
+        the same one with no daemon running. Raises ValueError for an
+        unknown timezone.
         """
-        zone = self._zone_from_name(tz_name)
-        text = (expr or "").strip()
-        payload: dict[str, Any] = {
-            "expression": text,
-            "timezone": str(zone),
-        }
-        if seed is not None:
-            payload["seed"] = seed
-        if text.lower() == "@reboot":
-            payload.update(
-                {
-                    "valid": True,
-                    "reboot": True,
-                    "description": describe_cron(text),
-                    "fires": [],
-                    "never_fires": False,
-                    "lint": [],
-                }
-            )
-            return payload
-        try:
-            tab = CronTab(text, hash_key=seed)
-        except (ValueError, KeyError) as err:
-            payload.update({"valid": False, "error": str(err)})
-            return payload
-        # the preview walk and the describer share `tab`, the parse of
-        # this text under `seed` above
-        fires = next_fires(text, count, tz=zone, hash_key=seed, tab=tab)
-        payload.update(
-            {
-                "valid": True,
-                "reboot": False,
-                "normalized": str(tab),
-                "description": describe_cron(text, hash_key=seed, tab=tab),
-                "fires": [when.isoformat() for when in fires],
-                "never_fires": not fires,
-                "lint": [
-                    # the linter reparses deliberately: its tab branch
-                    # lints the canonical spelling instead of the raw text
-                    finding._asdict()
-                    for finding in lint_schedule(
-                        text, timezone=zone, hash_key=seed
-                    )
-                ],
-            }
-        )
-        if tab.resolved_differs:
-            payload["resolved"] = tab.resolved_source
-        return payload
+        return schedule_preview(expr, tz_name, count, seed)
 
     async def _web_schedule_preview(
         self, request: web.Request
@@ -4650,7 +4595,7 @@ class Cron:
         count = self._web_int_query(
             request,
             "limit",
-            default=12,
+            default=PREVIEW_COUNT_DEFAULT,
             lo=1,
             hi=PREVIEW_COUNT_MAX,
             alias="count",
