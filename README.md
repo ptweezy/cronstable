@@ -388,8 +388,9 @@ its run history, or inspect its schedule. You can also:
 
 Press `Ctrl-K` or `⌘K` for the command palette, `?` for shortcuts, or `Enter`
 to open the selected job. The dashboard has ten themes, adjustable fonts and UI
-scale, color-vision-safe palettes, and reduced-motion support. It shows status
-with text and symbols as well as color.
+scale, color-vision-safe palettes, and reduced-motion support. Until you pick a
+theme, it follows your system's light or dark setting. It shows status with
+text and symbols as well as color.
 
 Run history and captured output stay in memory unless you enable the
 [durable state store](https://github.com/ptweezy/cronstable/wiki/Durable-State),

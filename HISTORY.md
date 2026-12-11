@@ -2,6 +2,22 @@
 
 ## 1.2.78
 
+- The web dashboard follows the system's light or dark setting until you
+  pick a theme. With no saved theme, it uses `standard-light` when the
+  browser reports a light color scheme and `standard` otherwise, and it
+  follows a change of that setting while the page is open. A theme that
+  you pick in the settings panel, with `t` or `T`, or from the command
+  palette is saved and takes precedence over the system setting. To follow
+  the system again, choose **match system** in the settings panel's theme
+  list.
+- A wallboard follows the same rule. A wall display whose browser reports
+  a light color scheme opens in `standard-light` until you pick a theme on
+  it, for example with the command palette's **Toggle light / dark**
+  command, which works while the wallboard is up.
+- The dashboard applies the theme before its first paint, so the boot
+  self-test, the access token prompt, the wallboard, the zen screensaver,
+  and the Pair a device panel all open in that theme. The page's
+  `color-scheme` metadata names the variant in use, light or dark.
 - A job's `schedule` reads the `@reboot` nickname in any letter case and
   with whitespace around it, as `GET /schedule/preview` and the schedule
   preview in the web and terminal dashboards do. For example,
