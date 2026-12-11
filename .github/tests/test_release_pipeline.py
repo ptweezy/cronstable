@@ -1405,6 +1405,66 @@ def test_native_binary_acceptance_is_in_the_release_gate(name, layouts):
         )
 
 
+def build_scripts(job):
+    """Yield each script of a job: its `run` steps and its action inputs."""
+    for step in job.get("steps") or []:
+        yield from (
+            text
+            for text in [step.get("run"), *(step.get("with") or {}).values()]
+            if isinstance(text, str)
+        )
+
+
+def test_every_binary_lane_verifies_uvloop_before_it_freezes():
+    # The daemon runs on uvloop whenever it imports, so a bundled uvloop
+    # that cannot launch a subprocess fails every job. install_extra.sh
+    # runs verify_extra.py, which launches one, and its soft policy
+    # uninstalls a build that fails, so the binary runs on asyncio. A lane
+    # takes the generated floor, alone or with a cap of its own.
+    install = re.compile(
+        r'sh pyinstaller/install_extra\.sh uvloop "@(,[^"]+)?" soft '
+        r'"using asyncio"'
+    )
+    package = re.compile(r"\bpy3\d*-uvloop\b")
+    verified = set()
+    for name, job in workflow()["jobs"].items():
+        scripts = [
+            [line.strip() for line in script.splitlines()]
+            for script in build_scripts(job)
+        ]
+        mentions = [
+            line
+            for lines in scripts
+            for line in lines
+            if "uvloop" in line and not line.startswith("#")
+        ]
+        installs = [line for line in mentions if install.fullmatch(line)]
+        # No lane takes uvloop by another route: each mention is the
+        # verified install or an operating system package that it checks.
+        assert all(
+            line in installs or package.search(line) for line in mentions
+        ), (name, mentions)
+        if not mentions:
+            continue
+        assert len(installs) == 1, (name, mentions)
+        (lines,) = (lines for lines in scripts if installs[0] in lines)
+        # The project comes first, because the probe imports cronstable.
+        # The freeze comes last, because the spec bundles uvloop only when
+        # the build environment still holds it.
+        order = [
+            next(i for i, line in enumerate(lines) if re.search(step, line))
+            for step in (
+                r"(pip|\$PIP) install \.(\s|$)",
+                re.escape(installs[0]),
+                r"pyinstaller pyinstaller/cronstable\.spec$",
+            )
+        ]
+        assert order == sorted(order), (name, order)
+        verified.add(name)
+    # The fence must find the lanes it guards.
+    assert {"binaries", "binaries-container", "binaries-macos"} <= verified
+
+
 def test_each_docker_platform_has_one_build_and_only_its_required_wheel():
     matrix = load("docker_matrix")
     source = json.loads((ROOT / ".github/docker-matrix.json").read_text())
