@@ -545,8 +545,7 @@ def _hrw_score(job_name: str, node_name: str) -> int:
     of scores matters.
     """
     digest = hashlib.sha256(
-        job_name.encode("utf-8") + b"\x00" + node_name.encode("utf-8"),
-        usedforsecurity=False,
+        job_name.encode("utf-8") + b"\x00" + node_name.encode("utf-8")
     ).digest()
     return int.from_bytes(digest[:8], "big")
 
@@ -571,9 +570,7 @@ def _hrw_owner_bytes(
     equal-length slices is big-endian unsigned order, preserving
     :func:`_hrw_score`'s ordering and the name tie-break).
     """
-    seed = hashlib.sha256(
-        job_name.encode("utf-8") + b"\x00", usedforsecurity=False
-    )
+    seed = hashlib.sha256(job_name.encode("utf-8") + b"\x00")
     copy = seed.copy
     first = copy()
     first.update(member_bytes[0])
@@ -1454,8 +1451,7 @@ class ClusterManager(LeadershipBackend):
         digest = hashlib.sha256(
             json.dumps(stable, sort_keys=True, separators=(",", ":")).encode(
                 "utf-8"
-            ),
-            usedforsecurity=False,
+            )
         ).hexdigest()
         return '"{}"'.format(digest)
 

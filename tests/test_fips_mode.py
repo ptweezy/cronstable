@@ -1,16 +1,16 @@
 """cronstable's hash and TLS calls on an OpenSSL FIPS provider.
 
-The ``fips-mode`` job in ``.github/workflows/release.yml`` runs this file
-and ``tests/test_crypto_profile_hashes.py`` with RHEL 9's Python while its
-OpenSSL serves from the FIPS provider. The job sets
-``CRONSTABLE_FIPS_REQUIRED=1``, which makes an interpreter outside FIPS mode
-a failure.
+The ``fips-mode`` job in ``.github/workflows/release.yml`` runs this file,
+``tests/test_hash_inventory.py``, and ``tests/test_crypto_profile_hashes.py``
+with RHEL 9's Python while its OpenSSL serves from the FIPS provider. The job
+sets ``CRONSTABLE_FIPS_REQUIRED=1``, which makes an interpreter outside FIPS
+mode a failure.
 
 In FIPS mode OpenSSL gives a security caller the FIPS provider's algorithms
-alone. Python reaches the other providers for a call that passes
-``usedforsecurity=False``. The tests here make each hash call the package
-makes, in the form the package makes it, and complete a handshake between
-the package's own TLS contexts.
+alone. Every hash call in the package is a security caller's call for
+SHA-256 or SHA-384, which that provider has. The tests here make each hash
+call the package makes, in the form the package makes it, and complete a
+handshake between the package's own TLS contexts.
 
 Outside FIPS mode the same calls run as ordinary tests, and the one test
 that is about the provider skips.
@@ -35,11 +35,8 @@ from cronstable import (
     tui,
 )
 from tests._tls_profiles import activate_profile, handshake, write_profile_tls
-from tests.test_crypto_profile_hashes import (
-    _SECURITY_HASHES,
-    _hash_references,
-    _jobs,
-)
+from tests.test_crypto_profile_hashes import _jobs
+from tests.test_hash_inventory import _hash_references
 
 #: Set by the ``fips-mode`` CI job: FIPS mode is a requirement there.
 REQUIRED = os.environ.get("CRONSTABLE_FIPS_REQUIRED") == "1"
@@ -63,37 +60,27 @@ def test_openssl_is_in_fips_mode():
 
     assert _hashlib.get_fips_mode() == 1
     # The provider does the refusing: it has no MD5 for a security caller.
+    # A call that passes its data alone, the form of every hash call in the
+    # package, is a security caller's.
     with pytest.raises(ValueError):
-        _hashlib.new("md5", b"", usedforsecurity=True)
+        _hashlib.new("md5", b"")
 
 
 def test_every_hash_the_package_takes_is_available_as_it_is_called():
-    forms = set()
-    for file, function, algorithm, marked, _line in _hash_references():
-        constructor = getattr(hashlib, algorithm)
-        if marked:
-            constructor(b"cronstable", usedforsecurity=False).hexdigest()
-        else:
-            assert (file, function) in _SECURITY_HASHES
-            constructor(b"cronstable").hexdigest()
-        forms.add((algorithm, marked))
-    # MD5 and BLAKE2 are the two a FIPS provider has no approved form of.
-    assert forms == {
-        ("blake2b", True),
-        ("md5", True),
-        ("sha256", True),
-        ("sha256", False),
-        ("sha384", False),
-    }
+    algorithms = set()
+    for _file, _function, algorithm, _line in _hash_references():
+        getattr(hashlib, algorithm)(b"cronstable").hexdigest()
+        algorithms.add(algorithm)
+    # A FIPS provider has both of the package's hashes.
+    assert algorithms == {"sha256", "sha384"}
 
 
 def test_the_non_security_hash_paths_run():
-    # the TUI's color seed is the package's one MD5
+    # the seed that places a job's dot on the TUI's zen screensaver
     row, column = tui._zen_seed("fips-mode-probe")
     assert 0 <= row <= 255 and 0 <= column <= 255
-    # change detection for configuration sources is BLAKE2b, which OpenSSL
-    # serves at its full length only, so the digest is the head of that
-    assert config._NO_BYTES_DIGEST == "786a02f742015903c6c6fd852552d272"
+    # change detection for configuration sources keeps the head of a digest
+    assert config._NO_BYTES_DIGEST == "e3b0c44298fc1c149afbf4c8996fb924"
     assert len(config._source_digest(b"jobs: []")) == 32
     assert cronexpr._hash_value("nightly", "minute") >= 0
     assert cluster._hrw_owner("nightly", ["a", "b"]) in {"a", "b"}
@@ -135,3 +122,5 @@ def test_the_tls_contexts_complete_a_mutual_handshake(tmp_path, monkeypatch):
             "TLS_AES_256_GCM_SHA384",
             "TLS_AES_128_GCM_SHA256",
         }
+    # the listener verified the caller's certificate
+    assert server.getpeercert()

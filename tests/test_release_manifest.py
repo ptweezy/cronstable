@@ -393,7 +393,7 @@ def test_the_release_verifies_before_it_publishes_and_attaches_both():
 
 
 def test_the_scripts_agree_on_the_public_key_path():
-    assert str(verifier.PUBLIC_KEY) == PUBLIC_KEY
+    assert verifier.PUBLIC_KEY.as_posix() == PUBLIC_KEY
     assert PUBLIC_KEY in SIGN.read_text(encoding="utf-8")
     readme = ROOT / "packaging/release-signing/README.md"
     assert PUBLIC_KEY in readme.read_text(encoding="utf-8")

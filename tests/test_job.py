@@ -1843,6 +1843,20 @@ async def test_template_vars_schedule_renders_object_form():
     assert job.template_vars["schedule"] == "*/5 * * * *"
 
 
+async def test_template_vars_schedule_keeps_the_configured_spelling():
+    # a string schedule reaches the report payloads the way the config
+    # spells it, and a reboot nickname in another letter case is no
+    # exception: the lowercase form is the scheduler's own, not the report's
+    job = _running_job(
+        "jobs:\n"
+        "  - name: boot\n"
+        "    command: echo hi\n"
+        '    schedule: "@REBOOT"\n'
+    )
+    assert job.config.schedule == "@reboot"
+    assert job.template_vars["schedule"] == "@REBOOT"
+
+
 async def test_execution_timeout():
     job = _running_job(
         "jobs:\n  - name: test\n"
@@ -5752,6 +5766,36 @@ async def test_shell_report_runs_for_object_form_schedule(tmp_path):
 
     # the reporter really ran, and saw the rendered 5-field line
     assert marker.read_text() == "*/5 * * * *"
+
+
+async def test_shell_report_sees_a_reboot_nickname_as_configured(tmp_path):
+    # CRONSTABLE_JOB_SCHEDULE is the schedule string as the config spells
+    # it, so a reboot job written in another letter case reports that
+    # spelling
+    marker = tmp_path / "reporter-ran"
+    conf = cronstable.config.parse_config_string(
+        "jobs:\n"
+        "  - name: boot\n"
+        "    command: echo hi\n"
+        '    schedule: "@REBOOT"\n'
+        "    onFailure:\n"
+        "      report:\n"
+        "        shell:\n"
+        '          command: "true"\n',
+        "",
+    )
+    assert conf.jobs[0].schedule == "@reboot"
+    report = conf.jobs[0].onFailure["report"]
+    report["shell"]["shell"] = PYTHON
+    report["shell"]["command"] = (
+        "import os, pathlib; pathlib.Path({}).write_text("
+        "os.environ['CRONSTABLE_JOB_SCHEDULE'])".format(repr(str(marker)))
+    )
+    job = _shell_job_mock(conf.jobs[0])
+
+    await cronstable.job.ShellReporter().report(False, job, report)
+
+    assert marker.read_text() == "@REBOOT"
 
 
 # ---------------------------------------------------------------------------

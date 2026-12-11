@@ -67,22 +67,29 @@
   `when:` operator, `notEquals` and `notIn` included, so the task ends
   `skipped`. A mapped task that reads such a value fans out over an empty
   list, and the daemon logs a warning.
-- Each release carries `SHA512SUMS` beside `SHA256SUMS`, and
-  `SHA512SUMS.sig`, a detached ML-DSA-87 signature of `SHA512SUMS`. The
-  public key is
-  `packaging/release-signing/cronstable-release-mldsa87.pub.pem`, and
-  `packaging/release-signing/README.md` gives the `openssl` commands that
-  check a download.
-- cronstable's hash calls and TLS handshakes run on a Python whose OpenSSL
-  is in FIPS mode, such as RHEL 9's. Each hash outside a security role
-  passes `usedforsecurity=False` and no other argument.
 - `example/_shared/gen-certs.sh` makes ECDSA P-384 certificates, or
   ML-DSA-87 certificates with `CERT_ALG=mldsa87`.
 - The wiki's cryptographic profiles page covers the setting, and its
-  cryptographic inventory lists every algorithm that cronstable uses and
-  where. A profile selects algorithms. A listener or connection that you
-  configure as plaintext stays plaintext, and cronstable holds no FIPS
-  140-3 validation or NSA approval of its own.
+  cryptographic inventory lists the algorithms under each profile. A
+  profile selects algorithms. A listener or connection that you configure
+  as plaintext stays plaintext, and cronstable holds no FIPS 140-3
+  validation or NSA approval of its own.
+- A job's `schedule` reads the `@reboot` nickname in any letter case and
+  with whitespace around it, as `GET /schedule/preview` and the schedule
+  preview in the web and terminal dashboards do. For example,
+  `schedule: "@REBOOT"` and `schedule: " @Reboot "` each make a job that
+  runs once, when cronstable starts.
+- A classic crontab reads every schedule nickname in any letter case, as a
+  YAML `schedule` does. The job reports the nickname in lowercase:
+  `@reboot` for an `@REBOOT` entry, and `@weekly` for an `@Weekly` entry.
+- `GET /jobs`, `CRONSTABLE_JOB_SCHEDULE`, and the `schedule` label of
+  `cronstable_job_info` give a YAML job's nickname as the configuration
+  spells it, such as `@REBOOT`. `GET /status` and `GET /schedule/why` name
+  the reboot schedule in lowercase, as `@reboot`.
+- The job-set ID ignores whitespace around a nickname and keeps its letter
+  case, so `" @reboot "` and `"@reboot"` share an ID, and `"@REBOOT"` has
+  its own. In a classic crontab, the letter case of a nickname leaves the
+  ID unchanged.
 
 ## 1.2.77
 
@@ -119,6 +126,19 @@
   midnight", and duplicate schedule detection groups it with `@daily` jobs.
   A job has the same job-set ID whether its schedule is `@midnight` or
   `@daily`, in YAML and in a classic crontab.
+- Each release carries `SHA512SUMS` beside `SHA256SUMS`, and
+  `SHA512SUMS.sig`, a detached ML-DSA-87 signature of `SHA512SUMS`. The
+  public key is
+  `packaging/release-signing/cronstable-release-mldsa87.pub.pem`, and
+  `packaging/release-signing/README.md` gives the `openssl` commands that
+  check a download. Checking the signature needs OpenSSL 3.5 or later.
+- cronstable's hash calls and TLS handshakes run on a Python whose OpenSSL
+  is in FIPS mode, such as RHEL 9's. Every hash call in the package is
+  SHA-256, and in FIPS mode the FIPS provider computes it.
+- The wiki's cryptographic inventory lists every algorithm that cronstable
+  uses and where: TLS, push encryption, identifiers, tokens, hashes, and
+  release artifacts. cronstable holds no FIPS 140-3 validation or NSA
+  approval of its own.
 
 ## 1.2.76
 

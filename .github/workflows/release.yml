@@ -924,6 +924,7 @@ jobs:
               /tmp/venv/bin/python -m pytest --no-cov -p no:cacheprovider \
                 -v -rs --junitxml=/out/fips-mode.xml \
                 tests/test_fips_mode.py \
+                tests/test_hash_inventory.py \
                 tests/test_crypto_profile_hashes.py
             '
           python3 - "$out/fips-mode.xml" <<'EOF'

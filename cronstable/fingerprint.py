@@ -600,8 +600,7 @@ def job_digest(job: JobConfig, memo: SharedNodeMemo | None = None) -> str:
     replicas compare is :func:`job_set_id`, which follows the profile.
     """
     return hashlib.sha256(
-        _canonical_bytes(canonical_job(job, memo), memo),
-        usedforsecurity=False,
+        _canonical_bytes(canonical_job(job, memo), memo)
     ).hexdigest()
 
 

@@ -230,10 +230,11 @@ See [making badges public](Status-Badges#make-badges-public).
 startup and it did not.
 
 **Cause.** At startup (`startup=True`), `job_should_run` returns `True` *only* for
-jobs whose schedule is the literal string `@reboot`; all CronTab-scheduled jobs return
-`False` and wait for their next matching minute. The daemon tests the job's schedule
-against the current slot, truncated to the job's resolution (the minute, or the second
-for a seven-field schedule), and runs the job on a match.
+jobs whose schedule is the `@reboot` nickname, in any letter case; all
+CronTab-scheduled jobs return `False` and wait for their next matching minute. The
+daemon tests the job's schedule against the current slot, truncated to the job's
+resolution (the minute, or the second for a seven-field schedule), and runs the job
+on a match.
 
 **Fix.** Use `schedule: "@reboot"` for run-on-start behavior; use a normal crontab
 expression or schedule object otherwise. See

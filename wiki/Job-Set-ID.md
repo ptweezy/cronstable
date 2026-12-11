@@ -46,6 +46,13 @@ these properties:
   whitespace in a string schedule are collapsed, so a reformatted crontab line
   fingerprints the same. The `@midnight` nickname fingerprints as its synonym
   `@daily` (see [schedules and time zones](Schedules-and-Timezones)).
+* **A string schedule keeps its letter case.** A job written `@REBOOT` and a
+  job written `@reboot` run the same way and have different ids. The same
+  holds for `@DAILY` and `@daily`, and for a weekday written `MON` or `mon`.
+  Whitespace around a nickname is collapsed like any other, so `" @reboot "`
+  matches `@reboot`. A [classic crontab](Classic-Crontabs) entry takes its
+  nickname in lowercase, so the letter case of a crontab nickname leaves the
+  id unchanged.
 * **`user` / `group` are fingerprinted as configured** (for example,
   `www-data`), not as the resolved numeric uid/gid, which can differ host to
   host.

@@ -404,8 +404,7 @@ class PoolScheduler:
     @staticmethod
     def _key(parts):
         return hashlib.sha256(
-            json.dumps(parts, sort_keys=True).encode(),
-            usedforsecurity=False,
+            json.dumps(parts, sort_keys=True).encode()
         ).hexdigest()
 
     def catchup_key(self, job, watermark, index):
@@ -892,10 +891,7 @@ class PoolScheduler:
         raw = repr(
             (ref, run_id, intent.taskkey, intent.attempt, intent.poke_number)
         )
-        key = (
-            "dag-"
-            + hashlib.sha256(raw.encode(), usedforsecurity=False).hexdigest()
-        )
+        key = "dag-" + hashlib.sha256(raw.encode()).hexdigest()
         entry = await self.enqueue(
             job,
             key=key,

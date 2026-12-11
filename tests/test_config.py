@@ -1,4 +1,5 @@
 import ipaddress
+import json
 import logging
 import os
 import sys
@@ -17,6 +18,7 @@ from cronstable.config import (
     parse_config_string,
 )
 from cronstable.platform import IS_WINDOWS
+from tests._configs import REBOOT_NEAR_MISSES, REBOOT_SPELLINGS
 from tests.test_netutil import (
     _lenient_getaddrinfo,
     _socket_layer,
@@ -2776,6 +2778,44 @@ def test_unknown_schedule_nickname_is_a_config_error(nickname):
         _one_job('    schedule: "{}"\n'.format(nickname))
     assert nickname in str(exc.value)
     assert "@-nickname" in str(exc.value)
+
+
+def _schedule_yaml(text: str) -> str:
+    # JSON string escapes are YAML double-quoted escapes, so the tab and
+    # the newline in a spelling reach the loader as written
+    return "    schedule: {}\n".format(json.dumps(text))
+
+
+@pytest.mark.parametrize("spelling", REBOOT_SPELLINGS)
+def test_reboot_nickname_loads_in_any_letter_case_and_spacing(spelling):
+    # the reboot nickname reads like the engine's own nicknames: in any
+    # letter case, with the whitespace around it ignored
+    job = _one_job(_schedule_yaml(spelling))
+    # the scheduler tells a reboot job by this exact string, so the parsed
+    # schedule is the lowercase nickname whatever the config wrote
+    assert type(job.schedule) is str
+    assert job.schedule == "@reboot"
+    # the job keeps its own spelling, as a job written @DAILY does
+    assert job.schedule_unparsed == spelling
+    assert job.schedule_display == spelling
+    assert job.has_seconds is False
+    assert job.schedule_findings == []
+    assert job.schedule_findings_json == []
+    assert job.schedule_resolved_or_none is None
+
+
+def test_reboot_nickname_in_a_block_scalar_loads():
+    # a block scalar hands the loader the nickname with a trailing newline
+    job = _one_job("    schedule: |\n      @Reboot\n")
+    assert job.schedule_unparsed == "@Reboot\n"
+    assert job.schedule == "@reboot"
+
+
+@pytest.mark.parametrize("text", REBOOT_NEAR_MISSES)
+def test_text_that_resembles_the_reboot_nickname_is_a_config_error(text):
+    with pytest.raises(ConfigError, match="invalid schedule") as exc:
+        _one_job(_schedule_yaml(text))
+    assert repr(text) in str(exc.value)
 
 
 @pytest.mark.parametrize("blank", ['""', '" "'])

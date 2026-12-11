@@ -90,10 +90,13 @@ Specifically:
   always five fields (no year or seconds column).
 - **Nicknames:** `@reboot`, `@yearly`, `@annually`, `@monthly`, `@weekly`,
   `@daily`, `@midnight`, `@hourly`, the same nicknames a YAML `schedule`
-  accepts. The loader rewrites `@midnight` to its synonym `@daily`, so the
-  job reports its schedule as `@daily`. `@reboot` behaves exactly like a
-  YAML `@reboot` schedule: it runs once at startup, and it understands
-  leadership under [clustering](Clustering-and-Leader-Election).
+  accepts. As in YAML, nicknames are case-insensitive. The job reports the
+  lowercase nickname as its schedule, so an `@Weekly` entry reports
+  `@weekly` and an `@REBOOT` entry reports `@reboot`. The loader rewrites
+  `@midnight` to its synonym `@daily`, so the job reports its schedule as
+  `@daily`. `@reboot` behaves exactly like a YAML `@reboot` schedule: it
+  runs once at startup, and it understands leadership under
+  [clustering](Clustering-and-Leader-Election).
 - **Environment assignments:** `NAME = value` lines apply to the entries
   *below* them, exactly as in cron. A later reassignment affects later
   entries only. Values may be single- or double-quoted to preserve leading
@@ -180,6 +183,10 @@ Check these differences when migrating:
   the crontab's assignments, the same rule as YAML jobs. A crontab that
   relied on cron's minimal `PATH` behaves the same after it sets `PATH=`
   itself, as most already do.
+- **Nicknames are case-insensitive.** cronie matches a nickname in
+  lowercase only and rejects an `@REBOOT` entry as a `bad time specifier`.
+  cronstable reads that entry as `@reboot`. A crontab that cron accepts
+  reads the same way in cronstable.
 
 ## Migrating to YAML
 

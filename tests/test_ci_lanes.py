@@ -372,6 +372,7 @@ def _fips_lane_step():
 #: edit here too.
 _FIPS_LANE_FILES = {
     "tests/test_fips_mode.py",
+    "tests/test_hash_inventory.py",
     "tests/test_crypto_profile_hashes.py",
 }
 

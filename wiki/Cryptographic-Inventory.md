@@ -29,11 +29,10 @@ of these libraries:
 
 | Library | Used for | Where the code comes from |
 | --- | --- | --- |
-| OpenSSL, through Python's `ssl`, `hashlib`, and `hmac` | TLS, SHA-256, SHA-384, HMAC, and MD5 | The OpenSSL that the Python interpreter links: the system's OpenSSL on a distribution Python and in the container images, or the copy inside a standalone binary |
+| OpenSSL, through Python's `ssl`, `hashlib`, and `hmac` | TLS, SHA-256, SHA-384, and HMAC | The OpenSSL that the Python interpreter links: the system's OpenSSL on a distribution Python and in the container images, or the copy inside a standalone binary |
 | The operating system's random generator, through `os.urandom` and `secrets` | Tokens, salts, and run IDs | The kernel |
 | `cryptography` (optional) | The `xwing` and `mlkem1024` push suites | The wheel from PyPI, which bundles its own OpenSSL, or a source build |
 | PyNaCl (optional) | The `x25519` push suite | The wheel from PyPI, which bundles libsodium |
-| BLAKE2b, through Python's `hashlib` | Change detection for configuration files | The Python interpreter's own BLAKE2, or OpenSSL's on a Python that serves `hashlib` from OpenSSL alone, such as RHEL's in FIPS mode |
 
 A deployment that needs a FIPS 140-3 validated module chooses a Python that
 links one. The `fips-mode` job of the [release pipeline](Release-Pipeline)
@@ -60,13 +59,17 @@ relay connection, and the command-line clients.
 | --- | --- | --- | --- |
 | Protocol | The library's default, TLS 1.2 or later | TLS 1.3 | TLS 1.3 |
 | Cipher suite | The library's default list | `TLS_AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384` |
-| Key establishment | The library's default groups | ML-KEM-1024 | ML-KEM-1024 or SecP384r1MLKEM1024 |
+| Key establishment | The library's default groups. With OpenSSL 3.5 or later on both sides, a handshake negotiates the hybrid group X25519MLKEM768, which combines X25519 with ML-KEM-768. | ML-KEM-1024 | ML-KEM-1024 or SecP384r1MLKEM1024 |
 | Handshake signature | The library's default list | ML-DSA-87 | ML-DSA-87, ECDSA P-384 with SHA-384, or RSA-PSS with SHA-384 or SHA-512 |
 | Certificate keys | Any that the library verifies | ML-DSA-87 | ML-DSA-87, ECDSA P-384, or RSA of 3072 bits or more |
 | Certificate signatures | Any that the library verifies | ML-DSA-87 | ML-DSA-87, ECDSA with SHA-384, or RSA (PKCS #1 or PSS) with SHA-384 or SHA-512 |
 
 The two certificate rows apply to every certificate in a peer's chain, the
-trust anchor included.
+trust anchor included. You choose the keys and signatures when you issue
+the certificates.
+
+Under the `default` profile, two cronstable processes on OpenSSL 3.5
+negotiate TLS 1.3 with `TLS_AES_256_GCM_SHA384` and X25519MLKEM768.
 
 Under every profile, the cluster peer channel requires a certificate from
 both sides. See [listener TLS](Listener-TLS) for how each listener and client
@@ -91,7 +94,7 @@ defines each construction.
 | Suite | Algorithms | Library | Profiles |
 | --- | --- | --- | --- |
 | `x25519` | libsodium sealed box: X25519 and XSalsa20-Poly1305 | PyNaCl | `default` |
-| `xwing` | X-Wing: ML-KEM-768 and X25519 | `cryptography` | `default` |
+| `xwing` | X-Wing: ML-KEM-768 and X25519, sealed with HPKE | `cryptography` | `default` |
 | `mlkem1024` | HPKE (RFC 9180) with ML-KEM-1024, HKDF-SHA384, and AES-256-GCM | `cryptography` | Every profile, and the only suite under a restricted one |
 
 The relay sees up to two identifiers for each alert, `collapseId` and
@@ -144,10 +147,12 @@ cronstable stores no passwords and derives no keys from passwords.
 
 These hashes place work, name things, and detect changes. None of them
 protects a secret or authenticates a peer, so they stay the same under every
-profile, and stored state stays readable when a profile changes. Each call
-passes its data and `usedforsecurity=False`, and no other argument. RHEL's
-Python in FIPS mode runs a call of that form, and it refuses a BLAKE2 call
-that names a digest size.
+profile, and stored state stays readable when a profile changes. Every one
+is SHA-256, so SHA-256 and SHA-384 are cronstable's only hash algorithms,
+and a FIPS provider has both. Each call passes its data and no other
+argument, the same form as the hashes in a security role. On a Python whose
+OpenSSL is in FIPS mode, the FIPS provider computes each of cronstable's
+hash calls.
 
 | Use | Hash |
 | --- | --- |
@@ -159,8 +164,8 @@ that names a digest size.
 | The per-job digest, which detects a changed job definition | SHA-256 |
 | Keys for pool queue entries and for a DAG run that a request ID names | SHA-256 |
 | The digest of a recovery plan | SHA-256 |
-| Change detection for configuration files | BLAKE2b, the first 128 bits of the digest |
-| The color seed of a job in the terminal dashboard | MD5 |
+| Change detection for configuration files | SHA-256, the first 128 bits of the digest |
+| The position of a job's dot on the terminal dashboard's zen screensaver | SHA-256 |
 
 ## Release artifacts
 
@@ -175,19 +180,21 @@ that names a digest size.
 | Container images | SHA-256 digests | The OCI image format fixes the hash. |
 | Homebrew, Scoop, and winget manifests | SHA-256 | Each manifest format fixes the hash. |
 
-The last five rows use algorithms outside CNSA 2.0 that the project can't
-change. To verify a download with CNSA 2.0 algorithms alone, check the
-ML-DSA-87 signature of `SHA512SUMS`, and then check the file against
-`SHA512SUMS`. See [verify a release](Release-Pipeline#verify-a-release).
+The last five rows use algorithms that the project can't change. SHA-512 and
+ML-DSA-87 are both CNSA 2.0 algorithms. To verify a download with those two
+alone, check the ML-DSA-87 signature of `SHA512SUMS`, and then check the file
+against `SHA512SUMS`. See
+[verify a release](Release-Pipeline#verify-a-release).
 
 ## How the inventory is checked
 
-- `tests/test_crypto_profile_hashes.py` reads the package's source. It fails
-  when a hash call outside its table of security hashes, which mirrors this
-  page, lacks `usedforsecurity=False`. It also fails when a security hash
-  names an algorithm other than the ones the table lists for it, when the
-  package reaches a hash by any route other than `hashlib.<name>`, and when
-  a hash call passes an argument other than its data and `usedforsecurity`.
+- `tests/test_hash_inventory.py` reads the package's source. It fails when a
+  hash outside its table of security hashes, which mirrors this page, names
+  an algorithm other than SHA-256. It also fails when a place in that table
+  takes no hash or names algorithms other than the ones the table lists for
+  it, when the package reaches a hash by any route other than
+  `hashlib.<name>`, and when a hash call passes an argument other than its
+  data.
 - `tests/test_crypto_profile.py` completes real handshakes under each profile
   and checks the negotiated version, cipher suite, group, and signature
   algorithm.

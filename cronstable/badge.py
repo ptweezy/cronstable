@@ -359,8 +359,7 @@ def render_badge(
     label = "".join(_xml_char(char) for char in label)
     message = "".join(_xml_char(char) for char in message)
     uid = hashlib.sha256(
-        "\0".join((label, message, color, style)).encode("utf-8"),
-        usedforsecurity=False,
+        "\0".join((label, message, color, style)).encode("utf-8")
     ).hexdigest()[:12]
     # Text sits at font size 110 under scale(.1), so every later coordinate
     # is in tenths of a pixel: the shields.io idiom for sub-pixel centering

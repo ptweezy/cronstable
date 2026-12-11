@@ -2276,14 +2276,20 @@ class JobConfig:
     ) -> CronTab | str:
         """Resolve the ``schedule:`` value to a CronTab (or ``@reboot``).
 
+        The reboot nickname reads in any letter case, with surrounding
+        whitespace ignored, as the schedule preview reads it.  The value
+        returned is always the lowercase ``"@reboot"``, because the
+        scheduler compares ``schedule`` with that exact string;
+        ``schedule_unparsed`` keeps the text as written.
+
         ``prebuilt`` is the CronTab the classic-crontab front end already
         parsed from this very ``(expression, job name)`` pair; see
         :data:`cronstable.crontabs.PARSED_SCHEDULE_KEY`.  Nothing else can
         supply one: the YAML schema's key space is closed.
         """
         if isinstance(schedule_unparsed, str):
-            if schedule_unparsed == "@reboot":
-                return schedule_unparsed
+            if schedule_unparsed.strip().lower() == "@reboot":
+                return "@reboot"
             if isinstance(prebuilt, CronTab):
                 return prebuilt
             return self._crontab(schedule_unparsed)
@@ -6465,12 +6471,10 @@ _DIGEST_CONFLICT = "conflict"
 def _source_digest(data: bytes) -> str:
     """The digest that change detection takes of a source's bytes.
 
-    The call names no digest size and keeps the first 32 hex digits of the
-    full BLAKE2b digest. A Python that serves ``hashlib`` from OpenSSL
-    alone, such as RHEL's in FIPS mode, has BLAKE2b at its full length
-    only.
+    The first 32 hex digits of the SHA-256 digest. The digest stays in this
+    process: nothing stores it or sends it to a peer.
     """
-    return hashlib.blake2b(data, usedforsecurity=False).hexdigest()[:32]
+    return hashlib.sha256(data).hexdigest()[:32]
 
 
 #: The digest _read_source reports for a read that returned no bytes.

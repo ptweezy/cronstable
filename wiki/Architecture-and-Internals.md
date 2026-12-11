@@ -280,8 +280,9 @@ scheduled-job retry). See
 `job_should_run`:
 
 - returns `False` for any disabled job (`job.enabled` is `False`);
-- when `startup` is `True`, returns `True` only for jobs whose schedule is the
-  string `"@reboot"`, and `False` for all others;
+- when `startup` is `True`, returns `True` only for jobs whose parsed schedule
+  is the string `"@reboot"`, which is what `_parse_schedule` stores for the
+  nickname in any letter case, and `False` for all others;
 - when `startup` is `False`, evaluates `CronTab` schedules with
   `crontab.test(schedule_slot(job))` (the current second for a second-level
   job, otherwise the current minute) and returns `True` when that slot
