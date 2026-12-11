@@ -42,6 +42,7 @@ The API and dashboards display the original `H` expression alongside its resolve
 
 - The [schedule linter](Schedule-Linting) attaches a `hashed-slot` note to every `H` job. The note names the exact expression the schedule resolved to.
 - For `H` jobs, `GET /jobs` adds `schedule_resolved` next to `schedule`. `GET /schedule/preview` takes a `seed` parameter (a job name, real or prospective) so sandboxes can resolve `H` expressions. See the [HTTP API](HTTP-API).
+- `cronstable explain 'H H * * *' --seed <job name>` prints the expression that a job name resolves to and its next run times, with no daemon running. A DAG's schedule hashes `dag:<name>`, so that is the seed for a DAG. See the [`explain` subcommand](CLI-Reference#the-explain-subcommand).
 - The [web dashboard](Web-Dashboard)'s job drawer shows "`H * * * *` (H resolves to `9 * * * *`)". Its previews and collision analysis compute from the resolved form.
 - The job-set [fingerprint](Job-Set-ID) hashes the schedule as written, so an `H` schedule fingerprints as `H`. Identical configs still agree across replicas because the resolution is deterministic.
 

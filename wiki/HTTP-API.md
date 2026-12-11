@@ -288,7 +288,9 @@ findings. For a rejected expression it carries `valid: false` and the
 parser's `error` (including the Quartz dialect hints). `@reboot` returns
 `valid: true, reboot: true` with no fires. The `cron_validate_schedule`
 and `cron_explain_schedule` [MCP tools](MCP) serve this same payload to
-agents.
+agents, and
+[`cronstable explain --json`](CLI-Reference#the-explain-subcommand) prints it
+with no daemon running.
 
 ```shell
 $ http get "http://127.0.0.1:8080/schedule/preview?expr=*/7 * * * *&limit=2"

@@ -3,7 +3,7 @@
 Every cronstable invocation builds the full parser, including ``--version``
 and commands launched by jobs, such as ``state get``. Keeping parser
 registration here avoids importing the terminal dashboard, MCP bridge,
-pair command, and job client until their commands run.
+pair command, explain command, and job client until their commands run.
 ``cronstable.__main__.main_loop`` imports each implementation in its
 dispatch branch. ``tests/test_cli_stubs.py`` verifies this behavior.
 
@@ -477,6 +477,74 @@ def add_pair_command(sub: Any) -> None:
         choices=["qr", "link", "json"],
         help="print the QR code, the pairing link as text, or the pairing "
         "JSON that the app accepts as pasted text (default: %(default)s)",
+    )
+
+
+# Hardcoded, NOT imported from cronstable.croninfo, whose
+# PREVIEW_COUNT_DEFAULT and PREVIEW_COUNT_MAX these repeat: that module
+# brings the cron engine with it, and this one imports nothing of
+# cronstable. tests/test_explaincli.py holds each pair equal.
+EXPLAIN_COUNT_DEFAULT = 12
+EXPLAIN_COUNT_MAX = 60
+
+
+def add_explain_command(sub: Any) -> None:
+    """Register the ``cronstable explain`` subcommand on the subparsers."""
+    parser = sub.add_parser(
+        "explain",
+        help="describe a cron expression, lint it, and list its next runs",
+        description=(
+            "Explain a cron expression with the scheduler's own engine: "
+            "what it means, what the schedule linter says about it, and "
+            "when it runs next. The command reads no configuration and "
+            "needs no running server. It exits 1 for an expression that "
+            "cronstable rejects and for an unknown time zone. Lint "
+            "findings leave the exit status at 0."
+        ),
+    )
+    parser.add_argument(
+        "expression",
+        metavar="EXPR",
+        help="the expression, as a job's schedule string holds it; quote "
+        "it so that the shell passes it as one argument and leaves * alone",
+    )
+    # An unquoted expression arrives as several arguments, or as a list of
+    # file names where a shell expanded a *. This positional takes them, out
+    # of the usage line, so that the command can say what went wrong where
+    # argparse would only list them as unrecognized. The default is there
+    # for Python 3.11, whose argparse marks a "*" positional that has none
+    # as required and names it when the expression is missing.
+    parser.add_argument(
+        "unquoted", nargs="*", default=[], help=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--tz",
+        default=None,
+        metavar="ZONE",
+        help="IANA time zone for the run times and the daylight saving "
+        "time checks, such as America/New_York (default: UTC)",
+    )
+    parser.add_argument(
+        "-n",
+        "--count",
+        type=int,
+        default=EXPLAIN_COUNT_DEFAULT,
+        metavar="N",
+        help="upcoming runs to list, from 1 to {} "
+        "(default: %(default)s)".format(EXPLAIN_COUNT_MAX),
+    )
+    parser.add_argument(
+        "--seed",
+        default=None,
+        metavar="NAME",
+        help="name of the job that will use the expression, or dag:NAME "
+        "for a DAG's schedule, which resolves H to that job's slot; an "
+        "expression that uses H needs it",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print the JSON payload that GET /schedule/preview returns",
     )
 
 

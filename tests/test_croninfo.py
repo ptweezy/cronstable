@@ -1163,3 +1163,160 @@ def test_fire_cells_fixed_frame_matches_the_aware_walk(monkeypatch):
         assert fast == aware
         # occurrences are strictly after start: 143 twenty-minute slots
         assert sum(map(sum, fast[0])) == 2 + 143 + 2
+
+
+# ---------------------------------------------------------------------------
+# the schedule preview: one payload for the API, the MCP tools, and the
+# explain command
+# ---------------------------------------------------------------------------
+from cronstable.croninfo import (  # noqa: E402
+    PREVIEW_COUNT_DEFAULT,
+    schedule_preview,
+    zone_from_name,
+)
+
+
+def test_zone_from_name_reads_an_absent_name_as_utc():
+    assert zone_from_name(None) is _UTC
+    assert zone_from_name("") is _UTC
+    assert zone_from_name("America/New_York").key == "America/New_York"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Not/AZone",
+        " UTC",
+        # these fail inside zoneinfo as a ValueError or an OSError
+        "../../etc/passwd",
+        "/etc/localtime",
+        "America/New_York\x00",
+        "x" * 5000,
+    ],
+)
+def test_zone_from_name_error_holds_the_requested_name_alone(name):
+    with pytest.raises(ValueError) as failure:
+        zone_from_name(name)
+    assert str(failure.value) == "unknown timezone: " + name
+    # the lookup's exception, whose text can hold a path, stays out of it
+    assert failure.value.__cause__ is None
+    assert failure.value.__suppress_context__ is True
+
+
+def test_schedule_preview_describes_previews_and_lints():
+    payload = schedule_preview("0 12 1 7 * 2098", "Asia/Kolkata", 3)
+    assert payload == {
+        "expression": "0 12 1 7 * 2098",
+        "timezone": "Asia/Kolkata",
+        "valid": True,
+        "reboot": False,
+        "normalized": "0 12 1 7 * 2098",
+        "description": "At 12:00, on the 1st of the month, in July, in 2098",
+        # the year holds one run, so three were asked for and one came back
+        "fires": ["2098-07-01T12:00:00+05:30"],
+        "never_fires": False,
+        "lint": [],
+    }
+    # clients print the payload as it is, so the order of the keys is fixed
+    assert list(payload) == [
+        "expression",
+        "timezone",
+        "valid",
+        "reboot",
+        "normalized",
+        "description",
+        "fires",
+        "never_fires",
+        "lint",
+    ]
+
+
+def test_schedule_preview_lists_the_default_count_of_runs_in_utc():
+    payload = schedule_preview("* * * * *")
+    assert payload["timezone"] == "UTC"
+    assert len(payload["fires"]) == PREVIEW_COUNT_DEFAULT == 12
+    assert len(schedule_preview("* * * * *", count=5)["fires"]) == 5
+
+
+def test_schedule_preview_resolves_the_hash_form_under_the_seed():
+    payload = schedule_preview("  h h 1 7 * 2098 ", None, 2, "backup")
+    assert payload == {
+        # the text without the space around it
+        "expression": "h h 1 7 * 2098",
+        "timezone": "UTC",
+        "seed": "backup",
+        "valid": True,
+        "reboot": False,
+        "normalized": "h h 1 7 * 2098",
+        "description": (
+            "At 06:19, on the 1st of the month, in July, in 2098 "
+            "(H slots hashed from the job name)"
+        ),
+        "fires": ["2098-07-01T06:19:00+00:00"],
+        "never_fires": False,
+        "lint": [
+            {
+                "code": "hashed-slot",
+                "level": "note",
+                "message": (
+                    "'H' resolves to '19 6 1 7 * 2098' based on this "
+                    "job's name. The schedule stays the same after "
+                    "restarts and reloads; renaming the job may change "
+                    "its run times"
+                ),
+            }
+        ],
+        "resolved": "19 6 1 7 * 2098",
+    }
+    assert list(payload)[2] == "seed" and list(payload)[-1] == "resolved"
+    # a seed that the expression never reads is echoed and changes nothing
+    plain = schedule_preview("0 12 1 7 * 2098", seed="backup")
+    assert plain["seed"] == "backup" and "resolved" not in plain
+
+
+def test_schedule_preview_of_a_rejected_expression_holds_the_reason():
+    assert schedule_preview("61 * * * *", "Asia/Tokyo") == {
+        "expression": "61 * * * *",
+        "timezone": "Asia/Tokyo",
+        "valid": False,
+        "error": "minute value 61 out of range [0, 59]",
+    }
+    # the hash form has no slot without a job name
+    unseeded = schedule_preview("H H * * *")
+    assert unseeded["valid"] is False and "seed" not in unseeded
+    assert "needs a hash key (the job name)" in unseeded["error"]
+    assert schedule_preview(None)["error"].endswith(", got 0")
+
+
+def test_schedule_preview_of_reboot_has_no_runs_and_no_findings():
+    assert schedule_preview("@reboot", "Asia/Tokyo", 5, "boot") == {
+        "expression": "@reboot",
+        "timezone": "Asia/Tokyo",
+        "seed": "boot",
+        "valid": True,
+        "reboot": True,
+        "description": "Once, when cronstable starts (@reboot)",
+        "fires": [],
+        "never_fires": False,
+        "lint": [],
+    }
+
+
+def test_schedule_preview_flags_a_schedule_with_no_future_runs():
+    payload = schedule_preview("0 0 1 1 * 2020")
+    assert payload["valid"] is True
+    assert (payload["fires"], payload["never_fires"]) == ([], True)
+    assert payload["lint"] == [
+        {
+            "code": "never-fires",
+            "level": "warning",
+            "message": (
+                "no future runs: the last year in this schedule is 2020"
+            ),
+        }
+    ]
+
+
+def test_schedule_preview_rejects_an_unknown_zone_before_the_expression():
+    with pytest.raises(ValueError, match="^unknown timezone: Not/AZone$"):
+        schedule_preview("61 * * * *", "Not/AZone")

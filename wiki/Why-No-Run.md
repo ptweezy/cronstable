@@ -111,6 +111,9 @@ truth the scheduler does.
 
 - [HTTP Control API](HTTP-API): the `GET /schedule/why` reference, and
   `GET /schedule/preview` for arbitrary expressions.
+- [Command-Line Reference](CLI-Reference#the-explain-subcommand):
+  `cronstable explain`, which describes, lints, and previews an arbitrary
+  expression with no daemon running.
 - [MCP Server](MCP): wiring an agent to the tools.
 - [Schedule Linting](Schedule-Linting): whole-schedule advisory findings
   at config load.
