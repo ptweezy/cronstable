@@ -1249,13 +1249,13 @@ jobs:
               $PIP install -r pyinstaller/build-requirements.txt
               $PIP install .                    # bakes the pinned version into cronstable/version.py
               # Bundle uvloop (the `speedups` extra): a wheel on amd64/arm64,
-              # else a source build. Every lane passes the cap that
-              # pyproject.toml sets on the extra and explains there.
-              # verify_extra.py launches a subprocess on the loop as the job
-              # launcher does, and the soft policy uninstalls a build that
-              # fails, leaving asyncio. QEMU can miscompile a source build,
-              # and a wheel can need a newer glibc than this image has.
-              sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+              # else a source build. "@" is the requirement generated from
+              # pyproject.toml, with the cap that the extra sets and explains
+              # there. verify_extra.py launches a subprocess on the loop as
+              # the job launcher does, and the soft policy uninstalls a build
+              # that fails, leaving asyncio. QEMU can miscompile a source
+              # build, and a wheel can need a newer glibc than this image has.
+              sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
               # Bundle orjson (the `speedups` extra): a Rust build via
               # RUST_SETUP, because the cp315 orjson wheels for glibc need
               # glibc 2.39 or later. Without Rust, the binary uses the
@@ -1537,7 +1537,7 @@ jobs:
               pip install -r pyinstaller/build-requirements.txt
               pip install .                     # bakes the pinned version into cronstable/version.py
               # Bundle uvloop: see the binaries job.
-              sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+              sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
               # Bundle orjson: see binaries. RUST_SETUP is the per-libc matrix
               # rust_setup, shaped like the binaries RUST_SETUP_CMD.
               RUST_SETUP="${{ matrix.rust_setup }}" sh pyinstaller/install_orjson.sh
@@ -1729,7 +1729,7 @@ jobs:
               # Extras as in binaries-container: compiled ones soft, zeroconf
               # hard. mips64el has no rustup toolchain and no distro rustc new
               # enough for orjson, so the binary uses stdlib json.
-              sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+              sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
               sh pyinstaller/install_orjson.sh
               sh pyinstaller/install_extra.sh pynacl "@" soft "push extra not bundled"
               sh pyinstaller/install_extra.sh zeroconf "zeroconf==${{ needs.preflight.outputs.zeroconf }}" hard
@@ -1865,7 +1865,7 @@ jobs:
               # Extras as in binaries-container: compiled ones soft, zeroconf
               # hard. rustup has no toolchain for either ABI, so the binary
               # uses stdlib json in place of orjson.
-              sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+              sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
               sh pyinstaller/install_orjson.sh
               sh pyinstaller/install_extra.sh pynacl "@" soft "push extra not bundled"
               # Bundle cryptography on armv6 from the fetched wheel, soft like
@@ -2018,7 +2018,7 @@ jobs:
               pip install .                     # bakes the pinned version into cronstable/version.py
               # Extras as in binaries-container: compiled ones soft, zeroconf
               # hard. rustup has loongarch64 toolchains for both libcs.
-              sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+              sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
               RUST_SETUP="${{ matrix.rust_setup }}" sh pyinstaller/install_orjson.sh
               sh pyinstaller/install_extra.sh pynacl "@" soft "push extra not bundled"
               # Bundle cryptography, soft: no loong64 wheel, so it builds
@@ -2174,7 +2174,7 @@ jobs:
           # Bundle uvloop, orjson and isal (see binaries): wheels on both
           # arches.
           PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
-            sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+            sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
           PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
             sh pyinstaller/install_orjson.sh
           PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
@@ -2440,7 +2440,7 @@ jobs:
             venv/bin/pip install .                # bakes the pinned version into cronstable/version.py
 
             # Bundle uvloop: always a source build here (see binaries).
-            sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+            sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             # Bundle orjson on rows that set matrix.orjson. pkg rust (1.96+)
             # meets the orjson MSRV, so RUST_SETUP stays unset.
             if [ "${{ matrix.orjson }}" = "1" ]; then
@@ -2658,7 +2658,7 @@ jobs:
 
             # Bundle uvloop: the pkg_add py3-uvloop already meets the floor
             # and the cap.
-            sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+            sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             # No orjson: port rust 1.94.1 is below its MSRV and py3-orjson is
             # below the pyproject floor. stdlib json is byte-compatible.
             echo "orjson: skipped on this lane; using stdlib json"
@@ -2774,7 +2774,7 @@ jobs:
 
             # pkgsrc provides uvloop and orjson above the floors, and uvloop
             # below its cap, so neither is a source build.
-            sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+            sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             sh pyinstaller/install_orjson.sh
             # Bundle pynacl against the pkgsrc libsodium.
             SODIUM_INSTALL=system \
@@ -2873,7 +2873,7 @@ jobs:
             # the /opt/ooce libsodium (-R for run-time lookup). cryptography
             # uses core OpenSSL 3.5, which the interpreter already links, so
             # the bundle carries one OpenSSL.
-            sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
+            sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             sh pyinstaller/install_orjson.sh
             PKG_CONFIG_PATH=/opt/ooce/lib/amd64/pkgconfig \
               CFLAGS="-I/opt/ooce/include" \

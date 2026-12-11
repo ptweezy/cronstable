@@ -38,6 +38,14 @@ updates:
       - "requirements/min.txt"
       - "requirements/dev-freethreaded.txt"
       - "pyinstaller/requirements/**"
+    # The `speedups` extra caps uvloop below 0.24 for the reason its comment
+    # in pyproject.toml gives. Ignoring 0.24.0 keeps a version update from
+    # widening the cap to admit it. A later uvloop release brings the update
+    # back: accept it only when that release fixes both failures, and
+    # regenerate the build files so the binary lanes get the new cap.
+    ignore:
+      - dependency-name: "uvloop"
+        versions: ["0.24.0"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 10

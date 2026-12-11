@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -132,6 +131,18 @@ def test_dependency_bump_reaches_min_pins_binary_and_every_image(
     assert files["pyinstaller/requirements/orjson.txt"] == "orjson>=99.0\n"
     for row in matrix:
         assert 'install_orjson.sh "orjson>=99.0"' in files[row["dockerfile"]]
+
+
+def test_binary_lanes_share_the_uvloop_cap_and_no_other(generator):
+    # cryptography's cap belongs to the pip extra alone.
+    extras = {
+        "speedups": ["uvloop>=0.19.0, <0.24; sys_platform != 'win32'"],
+        "push": ["cryptography>=50.0.2,<51; sys_platform == 'linux'"],
+    }
+    assert generator.extra_floors({"optional-dependencies": extras}) == {
+        "uvloop": "uvloop>=0.19.0,<0.24",
+        "cryptography": "cryptography>=50.0.2",
+    }
 
 
 def test_check_reports_stale_files_without_writing(
@@ -457,23 +468,6 @@ def local_build_commands():
     return [line[4:] for line in lines if line.startswith("RUN ")]
 
 
-def uvloop_cap():
-    """The clauses that the speedups extra adds to the uvloop floor."""
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    (requirement,) = (
-        Requirement(line)
-        for line in project["optional-dependencies"]["speedups"]
-        if line.startswith("uvloop")
-    )
-    return "".join(
-        sorted(
-            "," + str(clause)
-            for clause in requirement.specifier
-            if clause.operator != ">="
-        )
-    )
-
-
 @pytest.mark.parametrize(
     "install_status,probe_status,note",
     [
@@ -489,10 +483,9 @@ def test_local_binary_build_verifies_uvloop_before_it_freezes(
         pytest.skip("POSIX build installer")
     commands = local_build_commands()
     (command,) = (c for c in commands if "uvloop" in c)
-    # The local build passes the cap of the speedups extra, as the CI
-    # lanes do, so it bundles no release that the extra excludes.
-    cap = uvloop_cap()
-    install = 'uvloop "@{}" wheel "using asyncio"'.format(cap)
+    # "@" is the generated requirement, as on the CI lanes, so the local
+    # build bundles no release that the speedups extra excludes.
+    install = 'uvloop "@" wheel "using asyncio"'
     assert command.endswith("sh pyinstaller/install_extra.sh " + install)
     # The project comes first, because the probe imports cronstable. The
     # freeze comes last, because the spec bundles uvloop only when the
@@ -509,7 +502,7 @@ def test_local_binary_build_verifies_uvloop_before_it_freezes(
     shutil.copyfile(
         ROOT / "pyinstaller/install_extra.sh", build / "install_extra.sh"
     )
-    (build / "requirements/uvloop.txt").write_text("uvloop>=0.1\n")
+    (build / "requirements/uvloop.txt").write_text("uvloop>=0.1,<0.2\n")
     tools = tmp_path / "bin"
     tools.mkdir()
     for name in ("uv", "python"):
@@ -536,9 +529,9 @@ def test_local_binary_build_verifies_uvloop_before_it_freezes(
     )
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    # A wheel between the generated floor and the cap, then the probe, and
-    # no source build.
-    wheel = ["--only-binary", "uvloop", "uvloop>=0.1" + cap]
+    # A wheel between the generated floor and cap, then the probe, and no
+    # source build.
+    wheel = ["--only-binary", "uvloop", "uvloop>=0.1,<0.2"]
     assert calls[:2] == [
         ["uv", "pip", "install", *wheel],
         ["python", "pyinstaller/verify_extra.py", "uvloop"],

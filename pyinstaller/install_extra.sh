@@ -12,9 +12,10 @@
 #
 # Usage: install_extra.sh NAME SPEC hard|soft|wheel [FALLBACK]
 #   NAME      verify_extra.py probe name, also the pip name to uninstall
-#   SPEC      @ uses the floor generated from pyproject.toml; @,<51 adds a
-#             lane-specific cap. A full requirement also works (e.g. the
-#             zeroconf version resolved by the release source-offer job).
+#   SPEC      @ uses the requirement generated from pyproject.toml: the
+#             floor, and for uvloop its cap. @,<51 adds a lane-specific
+#             cap. A full requirement also works (e.g. the zeroconf
+#             version resolved by the release source-offer job).
 #   hard      install and verify must both succeed, else exit nonzero. On
 #             the lanes that pick this, a wheel always exists, so absence
 #             means a broken build (a soft-fail would let a transient index

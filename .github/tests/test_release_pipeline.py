@@ -9,7 +9,6 @@ import re
 import shutil
 import subprocess
 import tarfile
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -1497,35 +1496,16 @@ def build_scripts(job):
         )
 
 
-def uvloop_lane_spec():
-    """Return the uvloop SPEC that a lane hands to install_extra.sh.
-
-    `@` stands for the generated floor. Each clause that the `speedups`
-    extra adds to that floor follows it, so a lane installs no release
-    that the extra excludes.
-    """
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    (requirement,) = (
-        Requirement(line)
-        for line in project["optional-dependencies"]["speedups"]
-        if line.startswith("uvloop")
-    )
-    caps = sorted(
-        str(clause)
-        for clause in requirement.specifier
-        if clause.operator != ">="
-    )
-    return "@" + "".join("," + cap for cap in caps)
-
-
 def test_every_binary_lane_verifies_uvloop_before_it_freezes():
     # The daemon runs on uvloop whenever it imports, so a bundled uvloop
     # that cannot launch a subprocess fails every job. install_extra.sh
     # runs verify_extra.py, which launches one, and its soft policy
-    # uninstalls a build that fails, so the binary runs on asyncio.
+    # uninstalls a build that fails, so the binary runs on asyncio. "@" is
+    # the generated requirement, which carries the cap of the `speedups`
+    # extra.
     install = (
-        'sh pyinstaller/install_extra.sh uvloop "{}" soft "using asyncio"'
-    ).format(uvloop_lane_spec())
+        'sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"'
+    )
     package = re.compile(r"\bpy3\d*-uvloop\b")
     verified = set()
     for name, job in workflow()["jobs"].items():
@@ -1539,9 +1519,9 @@ def test_every_binary_lane_verifies_uvloop_before_it_freezes():
             for line in lines
             if "uvloop" in line and not line.startswith("#")
         ]
-        # No lane takes uvloop by another route or under another cap: each
-        # mention is the verified install or an operating system package
-        # that it checks.
+        # No lane takes uvloop by another route or with its own requirement:
+        # each mention is the verified install or an operating system
+        # package that it checks.
         assert all(
             line == install or package.search(line) for line in mentions
         ), (name, mentions)

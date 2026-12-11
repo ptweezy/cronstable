@@ -122,8 +122,8 @@ kubernetes = ["kubernetes>=27.2.0"]
 # cannot start a job that sets `user`, and its manylinux wheels fail every
 # job launch on glibc older than 2.26. See
 # https://github.com/MagicStack/uvloop/issues/799 for the first failure.
-# The binary lanes in release.yml and pyinstaller/Dockerfile pass the same
-# cap to install_extra.sh.
+# scripts/generate_build_files.py carries the cap to the binary lanes. Raise
+# it when a uvloop release fixes both failures.
 speedups = [
     "uvloop>=0.19.0,<0.24; sys_platform != 'win32'",
     # orjson speeds the state-persistence and cluster-gossip JSON paths

@@ -42,7 +42,7 @@ RUN uv pip install .
 # with the same floor and cap. It uninstalls a wheel that fails verify_extra.py,
 # and the binary then runs on asyncio (cronstable/__main__._new_event_loop).
 RUN PIP="uv pip" PIPUNINST="uv pip uninstall" \
-	sh pyinstaller/install_extra.sh uvloop "@,<0.24" wheel "using asyncio"
+	sh pyinstaller/install_extra.sh uvloop "@" wheel "using asyncio"
 RUN python pyinstaller/cronstable --version
 RUN pyinstaller pyinstaller/cronstable.spec
 RUN ls -sFh dist/cronstable

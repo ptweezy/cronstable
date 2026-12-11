@@ -47,11 +47,17 @@ IMAGE_DEFAULTS.update(
 )
 
 
+#: Packages whose cap excludes a release that fails on every platform, so
+#: the binary lanes take the cap with the floor.
+SHARED_CAPS = frozenset({"uvloop"})
+
+
 def extra_floors(project):
     """Binary lanes choose their own platforms/caps; share the version floors.
 
     Preserve that existing release policy rather than applying pip-extra
     markers to source builds on platforms the wheel-only extra excludes.
+    A package in SHARED_CAPS keeps every version clause.
     """
     floors = {}
     for extra in ("speedups", "push"):
@@ -61,6 +67,9 @@ def extra_floors(project):
             if len(versions) != 1:
                 raise ValueError(f"Expected one version floor: {line}")
             requirement = name + ">=" + versions[0]
+            if name in SHARED_CAPS:
+                clauses = line.split(";", 1)[0][len(name) :]
+                requirement = name + clauses.replace(" ", "")
             if floors.setdefault(name, requirement) != requirement:
                 raise ValueError(f"Conflicting version floors for {name}")
     return floors
