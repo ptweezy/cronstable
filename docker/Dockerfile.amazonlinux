@@ -3,7 +3,7 @@
 # and docker/images.toml, then regenerate. The generator keeps the digest on
 # each FROM line, so Dependabot updates a base image in this file.
 
-FROM amazonlinux:2023.12.20261127.0@sha256:3d8551cc614021b91b8079a8924cc32b8e95c556da686740db2ac38dec438987 AS builder
+FROM amazonlinux:2023@sha256:386e13524bda53c8d004bb94298afa46ed683b5af2ffbda75f73912de14d6fb9 AS builder
 WORKDIR /src
 # Expensive dependency layers precede VERSION and the source COPY.
 # CI refreshes them on releases; ordinary commits reuse them.
@@ -59,7 +59,7 @@ RUN set -eux; \
 RUN /opt/venv/bin/pip uninstall -y pip || true
 
 # Runtime packages must match the builder interpreter and shared libraries.
-FROM amazonlinux:2023.12.20261127.0@sha256:3d8551cc614021b91b8079a8924cc32b8e95c556da686740db2ac38dec438987
+FROM amazonlinux:2023@sha256:386e13524bda53c8d004bb94298afa46ed683b5af2ffbda75f73912de14d6fb9
 LABEL org.opencontainers.image.title="cronstable" \
       org.opencontainers.image.description="A job scheduler with retries, alerts, saved run history, workflows, and dashboards for single machines and clusters (Amazon Linux 2023)." \
       org.opencontainers.image.source="https://github.com/ptweezy/cronstable" \
