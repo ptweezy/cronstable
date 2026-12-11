@@ -18,6 +18,22 @@
   self-test, the access token prompt, the wallboard, the zen screensaver,
   and the Pair a device panel all open in that theme. The page's
   `color-scheme` metadata names the variant in use, light or dark.
+- A job's `schedule` reads the `@reboot` nickname in any letter case and
+  with whitespace around it, as `GET /schedule/preview` and the schedule
+  preview in the web and terminal dashboards do. For example,
+  `schedule: "@REBOOT"` and `schedule: " @Reboot "` each make a job that
+  runs once, when cronstable starts.
+- A classic crontab reads every schedule nickname in any letter case, as a
+  YAML `schedule` does. The job reports the nickname in lowercase:
+  `@reboot` for an `@REBOOT` entry, and `@weekly` for an `@Weekly` entry.
+- `GET /jobs`, `CRONSTABLE_JOB_SCHEDULE`, and the `schedule` label of
+  `cronstable_job_info` give a YAML job's nickname as the configuration
+  spells it, such as `@REBOOT`. `GET /status` and `GET /schedule/why` name
+  the reboot schedule in lowercase, as `@reboot`.
+- The job-set ID ignores whitespace around a nickname and keeps its letter
+  case, so `" @reboot "` and `"@reboot"` share an ID, and `"@REBOOT"` has
+  its own. In a classic crontab, the letter case of a nickname leaves the
+  ID unchanged.
 
 ## 1.2.77
 

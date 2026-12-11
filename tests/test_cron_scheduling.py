@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import json
 import time
 from zoneinfo import ZoneInfo
 
@@ -7,7 +8,12 @@ import pytest
 
 import cronstable.cron
 from cronstable.job import JobOutputStream, JobRetryState
-from tests._configs import _ONE_JOB, _PAUSABLE_JOB, job_yaml
+from tests._configs import (
+    _ONE_JOB,
+    _PAUSABLE_JOB,
+    REBOOT_SPELLINGS,
+    job_yaml,
+)
 from tests._cron_helpers import (
     _EVERY_SECOND_AND_MINUTE,
     _RELOAD_AFTER,
@@ -148,6 +154,44 @@ LONDON = ZoneInfo("Europe/London")
             "",
             True,
         ),
+        # the reboot nickname in another letter case, and with spaces
+        # around it, is the same startup-only schedule
+        (
+            "@REBOOT",
+            "",
+            "",
+            DT(2020, 7, 20, 15, 1, 1, tzinfo=UTC),
+            False,
+            "",
+            False,
+        ),
+        (
+            "@REBOOT",
+            "",
+            "",
+            DT(2020, 7, 20, 15, 1, 1, tzinfo=UTC),
+            True,
+            "",
+            True,
+        ),
+        (
+            " @Reboot ",
+            "",
+            "",
+            DT(2020, 7, 20, 15, 1, 1, tzinfo=UTC),
+            True,
+            "",
+            True,
+        ),
+        (
+            "@REBOOT",
+            "",
+            "",
+            DT(2020, 7, 20, 15, 1, 1, tzinfo=UTC),
+            True,
+            "enabled: false",
+            False,
+        ),
         # enabled: false
         (
             "* * * * *",
@@ -191,6 +235,38 @@ jobs:
     cron = cronstable.cron.Cron(None, config_yaml=config_yaml)
     job = list(cron.cron_jobs.values())[0]
     assert cron.job_should_run(startup, job) == result
+
+
+@pytest.mark.parametrize("spelling", REBOOT_SPELLINGS)
+async def test_reboot_job_in_any_spelling_launches_on_the_startup_pass_only(
+    monkeypatch, spelling
+):
+    # JSON string escapes are YAML double-quoted escapes, so the tab and
+    # the newline in a spelling reach the loader as written
+    cron = cronstable.cron.Cron(
+        None,
+        config_yaml=(
+            "jobs:\n  - name: boot\n    command: echo hi\n"
+            "    schedule: {}\n".format(json.dumps(spelling))
+        ),
+    )
+    launched = []
+
+    async def fake_launch(job):
+        launched.append(job.name)
+
+    monkeypatch.setattr(cron, "launch_scheduled_job", fake_launch)
+    job = cron.cron_jobs["boot"]
+    assert cron.job_should_run(True, job) is True
+    assert cron.job_should_run(False, job) is False
+    await cron.spawn_jobs(True)
+    assert launched == ["boot"]
+    # the job has no timetable: seeding leaves it out of the next-fire
+    # index, so no later pass finds it due
+    cron._ensure_seeded(cronstable.cron.get_now(UTC))
+    assert "boot" not in cron._next_fire
+    await cron.spawn_jobs(False)
+    assert launched == ["boot"]
 
 
 # =====================================================================

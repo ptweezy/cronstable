@@ -111,3 +111,34 @@ _TLS_CLUSTER_YAML = (
     "    - host: c:8443\n"
     "  electLeader: true\n"
 )
+
+# The reboot nickname in the letter cases and with the surrounding
+# whitespace that every reader takes as the nickname: a YAML ``schedule``,
+# a crontab entry, the schedule preview, and the dashboard's own engine.
+# The trailing newline is what a YAML block scalar (``schedule: |``)
+# hands over.  The one home; every consumer imports it from here.
+REBOOT_SPELLINGS = (
+    "@reboot",
+    "@REBOOT",
+    "@Reboot",
+    "@rEbOoT",
+    " @reboot",
+    "@reboot ",
+    "  @REBOOT  ",
+    "\t@Reboot\t",
+    "@reboot\n",
+)
+
+# Text that resembles the nickname and is something else.  No reader takes
+# one as a reboot schedule, and none of them is a schedule at all.
+REBOOT_NEAR_MISSES = (
+    "reboot",
+    "@ reboot",
+    "@reboots",
+    "@reboot now",
+    "@@reboot",
+    "@re boot",
+    "@reboot@reboot",
+    "@reboot @reboot",
+    "@reboot * * * *",
+)
