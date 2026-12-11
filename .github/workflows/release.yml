@@ -2097,6 +2097,9 @@ jobs:
             pq: soft
             pq_src: '1'
     runs-on: ${{ matrix.runner }}
+    # The account runs five macOS jobs at a time, so a hung row must free
+    # its runner well before GitHub's six-hour default.
+    timeout-minutes: 90
     steps: &macos-steps
       # Shallow checkout; see the dist job.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2178,11 +2181,13 @@ jobs:
           PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
             sh pyinstaller/install_extra.sh pynacl "@" hard
           # Bundle cryptography: a wheel on Apple Silicon, a source build
-          # with Homebrew Rust and OpenSSL on the pq_src (Intel) rows.
+          # with the image's Rust and Homebrew OpenSSL on the pq_src (Intel)
+          # rows. Homebrew has no Intel bottles, so its Rust would compile
+          # LLVM from source for hours.
           if [ -n "${{ matrix.pq }}" ]; then
             pq_ready=1
             if [ -n "${{ matrix.pq_src }}" ]; then
-              if brew install openssl@3 rust && OPENSSL_DIR=$(brew --prefix openssl@3); then
+              if command -v cargo >/dev/null && brew install openssl@3 && OPENSSL_DIR=$(brew --prefix openssl@3); then
                 export OPENSSL_DIR OPENSSL_STATIC=1
               else
                 pq_ready=0
@@ -2310,6 +2315,7 @@ jobs:
             pq: soft
             pq_src: '1'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90  # see binaries-macos
     # The macOS 26 rows are coverage-only: never let them gate a release.
     continue-on-error: true
     steps: *macos-steps
