@@ -15,7 +15,8 @@ The accepted syntax follows ``man 5 crontab`` (user crontabs):
 * ``minute hour day-of-month month day-of-week command`` entries, with
   names, ranges, lists and steps in the time fields;
 * the ``@reboot`` / ``@yearly`` / ``@annually`` / ``@monthly`` /
-  ``@weekly`` / ``@daily`` / ``@midnight`` / ``@hourly`` nicknames;
+  ``@weekly`` / ``@daily`` / ``@midnight`` / ``@hourly`` nicknames, in
+  any letter case;
 * ``\%`` in the command as an escaped literal percent sign.
 
 Imported jobs use cronstable's defaults. Schedules run in UTC unless
@@ -55,12 +56,14 @@ CRONTAB_BASENAME = "crontab"
 #: closed, so only this module can ever set it.
 PARSED_SCHEDULE_KEY = "_parsed_schedule"
 
-#: The ``man 5 crontab`` schedule nicknames.  All are accepted;
-#: ``@midnight`` is rewritten to its synonym ``@daily``, so the job's
-#: schedule reads ``@daily`` wherever it is reported (the status payload,
-#: ``CRONSTABLE_JOB_SCHEDULE``, the ``cronstable_job_info`` label), and
-#: ``@reboot`` passes through untouched for the scheduler to interpret
-#: (JobConfig._parse_schedule).
+#: The ``man 5 crontab`` schedule nicknames.  All are accepted, in any
+#: letter case (``@Daily``, ``@REBOOT``), the way a YAML ``schedule``
+#: accepts them.  The job takes the lowercase spelling listed here, which
+#: is what its schedule reads wherever it is reported (the status payload,
+#: ``CRONSTABLE_JOB_SCHEDULE``, the ``cronstable_job_info`` label).
+#: ``@midnight`` is rewritten to its synonym ``@daily`` and reads
+#: ``@daily`` there, and ``@reboot`` passes through for the scheduler to
+#: interpret (JobConfig._parse_schedule).
 _NICKNAMES = frozenset(
     {
         "@reboot",
@@ -272,11 +275,13 @@ def _job_from_line(
 ) -> dict[str, Any]:
     if line.startswith("@"):
         parts = line.split(None, 1)
-        nickname = parts[0]
+        # Letter case is ignored, as in a YAML ``schedule``; the error
+        # quotes the nickname the way the file spells it.
+        nickname = parts[0].lower()
         if nickname not in _NICKNAMES:
             raise CrontabError(
                 "{}: unknown schedule nickname {!r}; supported: {}".format(
-                    where, nickname, ", ".join(sorted(_NICKNAMES))
+                    where, parts[0], ", ".join(sorted(_NICKNAMES))
                 )
             )
         schedule = "@daily" if nickname == "@midnight" else nickname
