@@ -60,8 +60,7 @@ def _complain(reason: str) -> None:
 
 
 def _needs_seed(expression: str) -> bool:
-    """Whether the engine rejects ``expression`` only for lack of a hash
-    key.
+    """Whether ``expression`` fails only for lack of a hash key.
 
     The empty key is how the engine checks the fields of an ``H``
     expression before a job name exists.
@@ -85,9 +84,9 @@ def _reason(payload: dict[str, Any], seed: str | None) -> str:
 
 
 def _render(payload: dict[str, Any], count: int) -> str:
-    """The text form of the payload of an expression that the engine
-    accepts. ``count`` is the number of runs that the payload was asked
-    for.
+    """The text form of a valid expression's payload.
+
+    ``count`` is the number of runs that the caller asked for.
     """
     lines = ["Expression:  {}".format(payload["expression"])]
     if "resolved" in payload:

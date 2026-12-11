@@ -480,10 +480,10 @@ def add_pair_command(sub: Any) -> None:
     )
 
 
-# Hardcoded, NOT imported from cronstable.croninfo, whose
-# PREVIEW_COUNT_DEFAULT and PREVIEW_COUNT_MAX these repeat: that module
-# brings the cron engine with it, and this one imports nothing of
-# cronstable. tests/test_explaincli.py holds each pair equal.
+# Hardcoded, NOT imported from cronstable.croninfo: importing that module
+# would pull the cron engine into this one, which imports nothing of
+# cronstable. They repeat its PREVIEW_COUNT_DEFAULT and PREVIEW_COUNT_MAX,
+# and tests/test_explaincli.py holds each pair equal.
 EXPLAIN_COUNT_DEFAULT = 12
 EXPLAIN_COUNT_MAX = 60
 
@@ -508,12 +508,11 @@ def add_explain_command(sub: Any) -> None:
         help="the expression, as a job's schedule string holds it; quote "
         "it so that the shell passes it as one argument and leaves * alone",
     )
-    # An unquoted expression arrives as several arguments, or as a list of
-    # file names where a shell expanded a *. This positional takes them, out
-    # of the usage line, so that the command can say what went wrong where
-    # argparse would only list them as unrecognized. The default is there
-    # for Python 3.11, whose argparse marks a "*" positional that has none
-    # as required and names it when the expression is missing.
+    # An unquoted expression arrives as several arguments, or as file names
+    # where the shell expanded a *. This hidden positional takes them so that
+    # the command can say what went wrong; argparse would only call them
+    # unrecognized. The default is for Python 3.11, whose argparse otherwise
+    # names a "*" positional as required when the expression is missing.
     parser.add_argument(
         "unquoted", nargs="*", default=[], help=argparse.SUPPRESS
     )
