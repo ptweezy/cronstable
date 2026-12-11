@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from cronstable import webclient
+from cronstable import cryptoprofile, webclient
 
 # The env vars the daemon injects (see cronstable.jobapi); the job CLI is the
 # consumer.  Hardcoded here rather than imported so the CLI never pulls aiohttp
@@ -109,12 +109,16 @@ def _endpoint() -> tuple[str, str]:
 _TLS_OPENERS: dict[str, urllib.request.OpenerDirector] = {}
 
 
-def _opener() -> urllib.request.OpenerDirector:
-    """The opener this request goes through: verifying, or the plain one.
+def _opener(url: str = "") -> urllib.request.OpenerDirector:
+    """The opener a request to ``url`` goes through: verifying, or the plain
+    one.
 
-    With ENV_CACERT unset this is _OPENER itself.  With it set,
+    With ENV_CACERT unset this is _OPENER itself under the ``default``
+    cryptographic profile, and under any profile for an ``http://`` endpoint,
+    which has no TLS to restrict.  Otherwise
     :func:`cronstable.webclient.build_opener` pairs the same no-proxy,
-    no-redirect handlers with an HTTPSHandler pinned to that CA.
+    no-redirect handlers with an HTTPSHandler pinned to that CA and held to
+    the profile.
 
     ``ssl`` is imported at module scope rather than deferred into here
     because deferring it would buy nothing: ``urllib.request`` already pulls
@@ -122,18 +126,30 @@ def _opener() -> urllib.request.OpenerDirector:
     this module's first line runs.
     """
     cacert = os.environ.get(ENV_CACERT)
-    if not cacert:
+    try:
+        # The daemon names its cryptographic profile in each run's
+        # environment, so this call negotiates what the endpoint requires.
+        profile = cryptoprofile.active()
+    except cryptoprofile.ProfileError as ex:
+        raise _CliError(str(ex)) from ex
+    plaintext = url[:7].lower() == "http://"
+    if not cacert and (plaintext or not cryptoprofile.restricted(profile)):
         return _OPENER
-    cached = _TLS_OPENERS.get(cacert)
+    cache_key = "{}\0{}".format(profile, cacert or "")
+    cached = _TLS_OPENERS.get(cache_key)
     if cached is not None:
         return cached
     # deferred: a plaintext call loads only the client modules
     from cronstable import tlsutil
 
     try:
-        ctx = tlsutil.verify_strictly(
-            ssl.create_default_context(cafile=cacert)
+        ctx = tlsutil.apply_profile(
+            tlsutil.verify_strictly(
+                ssl.create_default_context(cafile=cacert or None)
+            )
         )
+    except tlsutil.TLSProfileError as ex:
+        raise _CliError(str(ex)) from ex
     except (OSError, ssl.SSLError) as ex:
         # A missing or malformed CA file is the job environment's problem and
         # must read as one.
@@ -143,7 +159,7 @@ def _opener() -> urllib.request.OpenerDirector:
             )
         ) from ex
     opener = webclient.build_opener(ctx)
-    _TLS_OPENERS[cacert] = opener
+    _TLS_OPENERS[cache_key] = opener
     return opener
 
 
@@ -195,13 +211,16 @@ def _http(
     try:
         status, reply, payload = webclient.send(
             full,
-            _opener(),
+            _opener(url),
             timeout,
             "the cronstable state endpoint at {}".format(url),
             headers=headers,
             data=body,
             method=method,
         )
+    except webclient.ProfileRefused as ex:
+        # The detail names the profile and what it refuses.
+        raise _CliError(ex.detail) from ex
     except webclient.TLSError as ex:
         # The endpoint answered and its certificate did not verify, so the
         # message names the variable that sets the CA.  ``detail`` leaves
@@ -447,6 +466,28 @@ def _cmd_param(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verify_payload(headers: dict[str, str], body: bytes, what: str) -> None:
+    """Check a downloaded payload against the daemon's SHA-384 digest.
+
+    The daemon sends ``X-Cronstable-Sha384`` with an artifact published
+    under a restricted cryptographic profile. A reply with no such header
+    passes unchecked.
+    """
+    expected = ""
+    for key, value in headers.items():
+        if key.lower() == "x-cronstable-sha384":
+            expected = value.strip().lower()
+    if not expected:
+        return
+    import hashlib
+
+    if hashlib.sha384(body).hexdigest() != expected:
+        raise _CliError(
+            "{} failed its SHA-384 integrity check: the bytes received do "
+            "not match the digest the daemon sent".format(what)
+        )
+
+
 def _cmd_artifact(args: argparse.Namespace) -> int:
     scope = _scope_of(args)
     if args.artifact_command == "put":
@@ -467,7 +508,9 @@ def _cmd_artifact(args: argparse.Namespace) -> int:
             data=payload,
         )
         data = _ok(status, _parse_body(body))
-        sys.stdout.write(str(data.get("sha256", "")) + "\n")
+        # The daemon adds sha384 under a restricted cryptographic profile.
+        digest = data.get("sha384") or data.get("sha256", "")
+        sys.stdout.write(str(digest) + "\n")
         return 0
     if args.artifact_command == "get":
         status, _headers, body = _http(
@@ -480,6 +523,7 @@ def _cmd_artifact(args: argparse.Namespace) -> int:
             return EXIT_NOT_FOUND
         if not 200 <= status < 300:
             _ok(status, _parse_body(body))
+        _verify_payload(_headers, body, "artifact {!r}".format(args.name))
         if args.output in (None, "-"):
             sys.stdout.buffer.write(body)
         else:
@@ -552,6 +596,7 @@ def _cmd_xcom(args: argparse.Namespace) -> int:
             return EXIT_NOT_FOUND
         if not 200 <= status < 300:
             _ok(status, _parse_body(body))
+        _verify_payload(_headers, body, "xcom {!r}".format(args.key))
         _write_output(args.output, body)
         return 0
     if args.xcom_command == "list":

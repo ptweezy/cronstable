@@ -86,9 +86,26 @@ bounty: cronstable is an MIT-licensed project with no funding.
 The daemon encrypts each alert to the paired device's public key, so the
 relay forwards ciphertext that it can't read. The encryption is X-Wing, a
 post-quantum hybrid of ML-KEM-768 and X25519, where the platform supports it,
-and an X25519 sealed box elsewhere. The maintainer treats a finding as high
+and an X25519 sealed box elsewhere. Under a restricted cryptographic profile,
+the encryption is HPKE with ML-KEM-1024, HKDF-SHA384, and AES-256-GCM, and the
+daemon seals to no other suite. The maintainer treats a finding as high
 severity if it lets a relay operator or a network observer recover alert
 content or link devices.
+
+## Cryptographic profiles
+
+The `cnsa2` and `cnsa2-transition`
+[cryptographic profiles](https://github.com/ptweezy/cronstable/wiki/Cryptographic-Profiles)
+hold the daemon and its clients to CNSA 2.0 algorithms. That describes which
+algorithms cronstable selects. cronstable holds no FIPS 140-3 validation and
+no NSA approval, and the cryptographic modules come from the platform it runs
+on. The
+[cryptographic inventory](https://github.com/ptweezy/cronstable/wiki/Cryptographic-Inventory)
+lists every algorithm and where cronstable uses it.
+
+A finding is in scope if it makes a process under a restricted profile
+negotiate, accept, or produce anything outside the profile: a TLS parameter,
+a certificate, a push suite, or a hash in a security role.
 
 ## Release verification
 
@@ -96,6 +113,3 @@ Each release carries `SHA256SUMS`, `SHA512SUMS`, and `SHA512SUMS.sig`, a
 detached ML-DSA-87 signature of `SHA512SUMS`. The public key is
 `packaging/release-signing/cronstable-release-mldsa87.pub.pem`. See
 [verify a release](https://github.com/ptweezy/cronstable/wiki/Release-Pipeline#verify-a-release).
-The
-[cryptographic inventory](https://github.com/ptweezy/cronstable/wiki/Cryptographic-Inventory)
-lists every algorithm that cronstable uses and where.

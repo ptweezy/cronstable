@@ -44,6 +44,7 @@
   - [HTTP Control API](HTTP-API)
   - [LAN Discovery (Bonjour/mDNS)](LAN-Discovery)
   - [Listener TLS](Listener-TLS)
+  - [Cryptographic Profiles](Cryptographic-Profiles)
   - [Calendar Export (iCal)](Calendar-Export)
   - [Status Badges](Status-Badges)
   - [Schedule Pressure](Schedule-Pressure)

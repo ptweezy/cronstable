@@ -1,9 +1,10 @@
 """The inventory of the package's hash calls.
 
 ``wiki/Cryptographic-Inventory.md`` lists every hash the package takes. The
-tests here read the package's source and hold it to that page: SHA-256 is
-the only algorithm, every hash is reached as ``hashlib.<name>``, and every
-call passes its data alone. The ``fips-mode`` job in
+tests here read the package's source and hold it to that page: a hash
+outside a security role is SHA-256, a security hash names the algorithms
+the page lists for it, every hash is reached as ``hashlib.<name>``, and
+every call passes its data alone. The ``fips-mode`` job in
 ``.github/workflows/release.yml`` runs this file on a FIPS provider.
 """
 
@@ -14,16 +15,19 @@ import pytest
 
 from cronstable import cluster
 
-# The algorithms the package hashes with.
+# The algorithms of the hashes outside a security role.
 _ALGORITHMS = {"sha256"}
 
 # Every place that takes a hash for a security job, as (file, function),
-# with the algorithms it names. Each one is listed in
+# with the algorithms it names. Each one either follows the profile or
+# belongs to a push suite, and is listed in
 # wiki/Cryptographic-Inventory.md.
 _SECURITY_HASHES = {
-    ("push.py", "_keyed_id"): {"sha256"},
-    ("push.py", "key_fingerprint"): {"sha256"},
-    ("fingerprint.py", "job_set_id"): {"sha256"},
+    ("push.py", "_keyed_id"): {"sha256", "sha384"},
+    ("push.py", "key_fingerprint"): {"sha256", "sha384"},
+    ("fingerprint.py", "<module>"): {"sha256", "sha384"},
+    ("jobstate.py", "_sha384_hex"): {"sha384"},
+    ("jobcli.py", "_verify_payload"): {"sha384"},
     ("state.py", "_put_blob_sync"): {"sha256"},
 }
 
@@ -59,15 +63,16 @@ def _hash_references():
             yield file, name, node.attr, node.lineno
 
 
-def test_sha256_is_the_only_hash_in_the_package():
+def test_sha256_is_the_only_hash_outside_a_security_role():
     others = [
         "{}:{} in {} names {}".format(file, line, function, algorithm)
         for file, function, algorithm, line in _hash_references()
-        if algorithm not in _ALGORITHMS
+        if algorithm not in _SECURITY_HASHES.get((file, function), _ALGORITHMS)
     ]
     assert others == [], (
-        "a new algorithm joins _ALGORITHMS and the inventory page, and has "
-        "to be one that a FIPS provider has: {}".format(others)
+        "a new algorithm joins _ALGORITHMS or _SECURITY_HASHES, and the "
+        "inventory page, and has to be one that a FIPS provider has: "
+        "{}".format(others)
     )
 
 

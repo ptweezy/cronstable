@@ -73,7 +73,7 @@ route on any platform (see the [HTTP control API](HTTP-API)).
 | `--job-set-id` | flag | off | Parse the configuration, print the [job-set ID](Job-Set-ID) to stdout, and exit `0`. The id hashes selected fields in each job's effective configuration, independently of job order. Exits `1` on a configuration error. |
 | `--version` | flag | off | Print the cronstable version to stdout and exit `0`. |
 | `--third-party-licenses` | flag | off | Print the bundled third-party license notices (the LGPL notice for python-zeroconf) and exit `0`. |
-| `--sealable-suites` | flag | off | Print each supported push encryption suite, one per line, verified by a test encryption, and exit `0`. |
+| `--sealable-suites` | flag | off | Print each supported push encryption suite, one per line, verified by a test encryption, and exit `0`. With a restricted [cryptographic profile](Cryptographic-Profiles) named in `CRONSTABLE_CRYPTO_PROFILE`, the list holds `mlkem1024` alone. |
 | `-h`, `--help` | flag | — | Print usage (argparse builtin) and exit `0`. |
 
 The other command-line surfaces are the
@@ -188,7 +188,10 @@ job-set ID to stdout and exits `0`. The id
 is an order-independent hash of selected fields in each job's effective
 configuration. Matching values for those fields produce the same id regardless
 of file order or how the jobs are split across files. It describes configured
-jobs, including those that are not currently executing.
+jobs, including those that are not currently executing. The id takes the
+scheme of the configuration's
+[cryptographic profile](Cryptographic-Profiles): `v1:` under `default`, and
+`v2:` under a restricted profile.
 
 The [`GET /job-set-id`](HTTP-API) endpoint serves the same value, and cluster
 peers compare it (see

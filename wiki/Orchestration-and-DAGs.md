@@ -243,10 +243,13 @@ The empty fan-out is reserved for a *definitive* answer:
 
 - the upstream finished without publishing the key;
 - the published value is not a usable JSON list (invalid JSON, not a list, or
-  carrying a non-portable value); or
+  carrying a non-portable value);
 - the record survives but its payload blob is gone (`410`), possible only
   through external interference with the store, such as a partial restore,
-  because GC never sweeps a blob a surviving record references.
+  because GC never sweeps a blob a surviving record references; or
+- the stored bytes fail the SHA-384 digest of a
+  [cryptographic profile](Cryptographic-Profiles#hashes-and-identifiers),
+  which means the payload changed after the upstream published it.
 
 A warning names each mapping-to-empty that indicates a problem.
 
@@ -563,6 +566,11 @@ What a comparison reads:
   when the task did not publish the key, when the published value is larger
   than 4096 bytes, and when it is not UTF-8 text. A parameter has no value
   in a run that was created before the workflow declared it.
+- An XCom value whose stored bytes fail the SHA-384 digest of a
+  [cryptographic profile](Cryptographic-Profiles#hashes-and-identifiers)
+  fails every operator, `notEquals` and `notIn` included. The task ends
+  `skipped`, and its `skipReason` says that the stored value fails its
+  integrity check.
 
 The loader checks every entry. A comparison value that the parameter can
 never hold is a configuration error, so a misspelled value such as

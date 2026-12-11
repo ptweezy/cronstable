@@ -52,8 +52,12 @@ from urllib.parse import quote
 
 import aiohttp
 
-from cronstable import netutil
-from cronstable.backends import TRANSPORT_LIBRARY, select_transport
+from cronstable import cryptoprofile, netutil, tlsutil
+from cronstable.backends import (
+    TRANSPORT_HTTP,
+    TRANSPORT_LIBRARY,
+    select_transport,
+)
 from cronstable.backends._common import (
     _UNKNOWN_HOLDER,
     StoreLeaseBackend,
@@ -650,6 +654,11 @@ class KubernetesBackend(StoreLeaseBackend):
         # awaits us from; probe it in a worker thread.
         native = await asyncio.to_thread(self._native_available)
         kind = select_transport(self.client_library, native, "kubernetes")
+        if kind == TRANSPORT_LIBRARY and cryptoprofile.restricted():
+            # The official client opens its own TLS connections, which the
+            # profile cannot reach. Config load refuses clientLibrary
+            # `library` under a restricted profile, so this is `auto`.
+            kind = TRANSPORT_HTTP
         self._transport = (
             _K8sLibraryTransport(self)
             if kind == TRANSPORT_LIBRARY
@@ -973,8 +982,8 @@ def _build_tls_context(kubeconfig: str | None) -> ssl.SSLContext:
     parse covers a half-written rewrite.
     """
     if not kubeconfig:
-        return ssl.create_default_context(
-            cafile=os.path.join(_SA_DIR, "ca.crt")
+        return tlsutil.apply_profile(
+            ssl.create_default_context(cafile=os.path.join(_SA_DIR, "ca.crt"))
         )
     _ctx, cluster, user = _kubeconfig_active_context(kubeconfig)
     if cluster.get("insecure-skip-tls-verify"):
@@ -994,8 +1003,10 @@ def _build_tls_context(kubeconfig: str | None) -> ssl.SSLContext:
     cert = _kubeconfig_file(kubeconfig, user.get("client-certificate"))
     key = _kubeconfig_file(kubeconfig, user.get("client-key"))
     if cert and key:
-        context.load_cert_chain(cert, key)
-    return context
+        tlsutil.load_identity(
+            context, cert, key, "the kubeconfig client certificate"
+        )
+    return tlsutil.apply_profile(context)
 
 
 def _kubeconfig_cert_files(path: str) -> list[str | None]:
@@ -1167,7 +1178,9 @@ class _K8sHttpTransport(_K8sTransport):
             self._token_path = os.path.join(_SA_DIR, "token")
             self._auth_token = self._read_token(self._token_path)
             ca_path = os.path.join(_SA_DIR, "ca.crt")
-            self._ssl = ssl.create_default_context(cafile=ca_path)
+            self._ssl = tlsutil.apply_profile(
+                ssl.create_default_context(cafile=ca_path)
+            )
             # track the in-cluster CA so a projected-secret CA rotation
             # rebuilds the backend (token rotates per-request; see above).
             self.b._record_tls_files([ca_path])
@@ -1297,7 +1310,11 @@ class _K8sHttpTransport(_K8sTransport):
         cert = self._material(cert_file, user.get("client-certificate-data"))
         key = self._material(key_file, user.get("client-key-data"))
         if cert and key and self._ssl is not None:
-            self._ssl.load_cert_chain(cert, key)
+            tlsutil.load_identity(
+                self._ssl, cert, key, "the kubeconfig client certificate"
+            )
+        if self._ssl is not None:
+            tlsutil.apply_profile(self._ssl)
         # Track the on-disk TLS material a cert-manager/Vault rotation would
         # renew so start_stop_cluster rebuilds the backend: the kubeconfig
         # itself (an embedded -data cert rotated by rewriting it) plus any

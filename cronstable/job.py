@@ -30,7 +30,7 @@ from typing import (
 )
 from urllib.parse import urlsplit, urlunsplit
 
-from cronstable import limits, platform, push
+from cronstable import limits, platform, push, tlsutil
 from cronstable.config import (
     DEFAULT_SUCCESS_EXIT_CODES,
     ConfigError,
@@ -1062,8 +1062,8 @@ class MailReporter(Reporter):
             port=smtp_port,
             use_tls=mail["tls"],
             start_tls=bool(mail["starttls"]),
-            validate_certs=mail["validate_certs"],
             local_hostname=_smtp_local_hostname(),
+            **_smtp_tls_options(bool(mail["validate_certs"])),
         )
         # One overall bound on the whole conversation; see
         # MAIL_REPORT_TIMEOUT.
@@ -1099,6 +1099,25 @@ class MailReporter(Reporter):
             await smtp.send_message(message)
         finally:
             smtp.close()
+
+
+def _smtp_tls_options(validate_certs: bool) -> dict[str, Any]:
+    """The aiosmtplib options that decide how a mail report's TLS behaves.
+
+    Under the ``default`` cryptographic profile aiosmtplib builds its own
+    context from ``validate_certs``. Under a restricted profile it takes a
+    context held to the profile, which carries the same choice: aiosmtplib
+    reads ``validate_certs`` only when it builds the context itself.
+    """
+    if tlsutil.default_client_ssl_context() is None:
+        return {"validate_certs": validate_certs}
+    import ssl
+
+    context = ssl.create_default_context()
+    if not validate_certs:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return {"tls_context": tlsutil.apply_profile(context)}
 
 
 def _smtp_local_hostname() -> str | None:
@@ -1425,8 +1444,13 @@ def _webhook_connector() -> Any:
         # slot counts against each report's own ClientTimeout, so a
         # fleet-wide burst at :00 could time reports out on connection
         # acquisition alone.
+        # Under a restricted cryptographic profile the pool negotiates the
+        # profile's TLS parameters; None keeps aiohttp's default context.
+        tls_context = tlsutil.default_client_ssl_context()
         connector = aiohttp.TCPConnector(
-            keepalive_timeout=WEBHOOK_KEEPALIVE_SECONDS, limit=0
+            keepalive_timeout=WEBHOOK_KEEPALIVE_SECONDS,
+            limit=0,
+            ssl=True if tls_context is None else tls_context,
         )
         _WEBHOOK_CONNECTORS[loop] = connector
     return connector
@@ -1495,14 +1519,29 @@ class WebhookReporter(Reporter):
             connector=_webhook_connector(),
             connector_owner=False,
         ) as session:
+            # A restricted cryptographic profile leaves a redirect
+            # unfollowed (see tlsutil.follows_redirects).
+            follow = tlsutil.follows_redirects()
+            redirects: dict[str, Any] = (
+                {} if follow else {"allow_redirects": False}
+            )
             try:
                 async with session.request(
                     webhook["method"],
                     url,
                     data=data,
                     headers=headers,
+                    **redirects,
                 ) as resp:
-                    if resp.status >= 400:
+                    if not follow and 300 <= resp.status < 400:
+                        logger.error(
+                            "webhook reporter of job %s: server returned"
+                            " HTTP %s, a redirect, which a restricted"
+                            " cryptographic profile leaves unfollowed",
+                            job.config.name,
+                            resp.status,
+                        )
+                    elif resp.status >= 400:
                         # never log the URL: webhook URLs embed a secret
                         # token.  The body is scrubbed for it too, and
                         # BEFORE the slice, which could cut a needle in

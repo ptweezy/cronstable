@@ -679,8 +679,9 @@ election. The full body:
   // the order-independent job-set fingerprint (fingerprint.canonical_job);
   // peers with a different value are "drifted" (running a different config).
   "job_set_id": "3f2a...c9",
-  // the fingerprint scheme version (fingerprint.SCHEME_VERSION), so a peer on a
-  // newer hashing scheme is recognised rather than silently treated as drifted.
+  // the fingerprint scheme version (fingerprint.scheme_version(): "v1", or
+  // "v2" under a restricted cryptographic profile), so a peer on another
+  // hashing scheme is recognised rather than silently treated as drifted.
   "scheme_version": "v1",
   // a per-process-boot random token: lets a poller distinguish a genuine
   // restart of this node from a second node fraudulently reusing node_name,

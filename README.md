@@ -1721,6 +1721,30 @@ model and how it combines with `web.authToken`, and how rotation works, see
 [listener TLS](https://github.com/ptweezy/cronstable/wiki/Listener-TLS) in the
 wiki.
 
+### Cryptographic profiles
+
+A `crypto` section holds the whole process to one set of algorithms:
+
+```yaml
+crypto:
+  profile: cnsa2
+```
+
+Under `cnsa2`, every TLS listener and client negotiates TLS 1.3 with
+ML-KEM-1024, ML-DSA-87, and AES-256-GCM, which are the algorithms of the
+NSA's Commercial National Security Algorithm Suite 2.0. Push alerts are
+sealed with ML-KEM-1024, and the job-set ID and artifact digests are SHA-384.
+`cnsa2-transition` also accepts ECDSA P-384 and RSA 3072-bit certificates.
+With no `crypto` section, cronstable uses each library's defaults.
+
+A restricted profile needs Python 3.15 or later with OpenSSL 3.5 or later,
+and the daemon refuses to start under one on any other runtime. The profiles
+select algorithms. cronstable holds no FIPS validation or NSA approval. See
+[cryptographic profiles](https://github.com/ptweezy/cronstable/wiki/Cryptographic-Profiles)
+and the
+[cryptographic inventory](https://github.com/ptweezy/cronstable/wiki/Cryptographic-Inventory)
+in the wiki.
+
 ## Replicas
 
 ### Job-set ID

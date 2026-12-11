@@ -1,24 +1,23 @@
 """cronstable's hash and TLS calls on an OpenSSL FIPS provider.
 
-The ``fips-mode`` job in ``.github/workflows/release.yml`` runs this file
-and ``tests/test_hash_inventory.py`` with RHEL 9's Python while its OpenSSL
-serves from the FIPS provider. The job sets ``CRONSTABLE_FIPS_REQUIRED=1``,
-which makes an interpreter outside FIPS mode a failure.
+The ``fips-mode`` job in ``.github/workflows/release.yml`` runs this file,
+``tests/test_hash_inventory.py``, and ``tests/test_crypto_profile_hashes.py``
+with RHEL 9's Python while its OpenSSL serves from the FIPS provider. The job
+sets ``CRONSTABLE_FIPS_REQUIRED=1``, which makes an interpreter outside FIPS
+mode a failure.
 
 In FIPS mode OpenSSL gives a security caller the FIPS provider's algorithms
 alone. Every hash call in the package is a security caller's call for
-SHA-256, which that provider has. The tests here make each hash call the
-package makes, in the form the package makes it, and complete a handshake
-between the package's own TLS contexts.
+SHA-256 or SHA-384, which that provider has. The tests here make each hash
+call the package makes, in the form the package makes it, and complete a
+handshake between the package's own TLS contexts.
 
 Outside FIPS mode the same calls run as ordinary tests, and the one test
 that is about the provider skips.
 """
 
-import base64
 import hashlib
 import os
-import ssl
 
 import pytest
 
@@ -29,14 +28,14 @@ from cronstable import (
     config,
     cronexpr,
     fingerprint,
+    jobstate,
     recovery,
     state,
     tlsutil,
     tui,
 )
-from cronstable.config import parse_config_string
-from tests._helpers import _write_tls
-from tests.test_fingerprint import GOLDEN_CONFIG
+from tests._tls_profiles import activate_profile, handshake, write_profile_tls
+from tests.test_crypto_profile_hashes import _jobs
 from tests.test_hash_inventory import _hash_references
 
 #: Set by the ``fips-mode`` CI job: FIPS mode is a requirement there.
@@ -52,10 +51,6 @@ def _fips_mode():
 
 
 FIPS = _fips_mode()
-
-
-def _jobs():
-    return parse_config_string(GOLDEN_CONFIG, "").jobs
 
 
 def test_openssl_is_in_fips_mode():
@@ -76,8 +71,8 @@ def test_every_hash_the_package_takes_is_available_as_it_is_called():
     for _file, _function, algorithm, _line in _hash_references():
         getattr(hashlib, algorithm)(b"cronstable").hexdigest()
         algorithms.add(algorithm)
-    # SHA-256 is the package's one hash, and a FIPS provider has it.
-    assert algorithms == {"sha256"}
+    # A FIPS provider has both of the package's hashes.
+    assert algorithms == {"sha256", "sha384"}
 
 
 def test_the_non_security_hash_paths_run():
@@ -96,50 +91,31 @@ def test_the_non_security_hash_paths_run():
     assert len(fingerprint.job_digest(_jobs()[0])) == 64
 
 
-def test_the_security_hash_paths_run():
+@pytest.mark.parametrize("profile", ["default", "cnsa2"])
+def test_the_security_hash_paths_run_under_each_profile(monkeypatch, profile):
+    activate_profile(monkeypatch, profile)
     ident = fingerprint.job_set_id(_jobs())
-    assert ident.startswith("v1:") and len(ident) == 67
-    assert len(push._keyed_id({"job": "nightly"}, "salt", b"")) == 32
-    key = base64.b64encode(b"k" * 32).decode("ascii")
-    assert len(push.key_fingerprint(key)) == 14
+    assert ident.startswith(fingerprint.scheme_version() + ":")
+    # under cnsa2 the relay ids are HMAC-SHA-384 keyed with a 256-bit salt
+    salt = push._new_salt()
+    assert len(push._keyed_id({"job": "nightly"}, salt, b"")) == 32
+    key = "AAAA"
+    assert len(push.key_fingerprint(key, "mlkem1024")) == 29
+    assert len(push.key_fingerprint(key, "xwing")) == 14
+    assert len(jobstate._sha384_hex(b"payload")) == 96
 
 
-def _handshake(server_ctx, client_ctx):
-    """Complete a handshake between two contexts in memory.
-
-    Returns ``(client, server)``, the two connected ``SSLObject``s.
-    """
-    client_in, client_out = ssl.MemoryBIO(), ssl.MemoryBIO()
-    server_in, server_out = ssl.MemoryBIO(), ssl.MemoryBIO()
-    client = client_ctx.wrap_bio(
-        client_in, client_out, server_hostname="localhost"
-    )
-    server = server_ctx.wrap_bio(server_in, server_out, server_side=True)
-    pending = {"client": client, "server": server}
-    for _ in range(20):
-        for side, sslobj in list(pending.items()):
-            try:
-                sslobj.do_handshake()
-            except ssl.SSLWantReadError:
-                pass
-            else:
-                del pending[side]
-            server_in.write(client_out.read())
-            client_in.write(server_out.read())
-        if not pending:
-            return client, server
-    raise AssertionError("the handshake did not complete")
-
-
-def test_the_tls_contexts_complete_a_mutual_handshake(tmp_path):
-    tls = _write_tls(tmp_path)
+def test_the_tls_contexts_complete_a_mutual_handshake(tmp_path, monkeypatch):
+    activate_profile(monkeypatch, "default")
+    server_tls = write_profile_tls(tmp_path, "p384", role="server")
+    client_tls = write_profile_tls(tmp_path, "p384", role="client")
     listener = tlsutil.build_listener_ssl_context(
-        tls["cert"], tls["key"], client_ca=tls["ca"]
+        server_tls["cert"], server_tls["key"], client_ca=client_tls["ca"]
     )
     caller = tlsutil.build_mutual_client_ssl_context(
-        tls["ca"], tls["cert"], tls["key"]
+        server_tls["ca"], client_tls["cert"], client_tls["key"]
     )
-    client, server = _handshake(listener, caller)
+    client, server = handshake(listener, caller)
     for side in (client, server):
         assert side.version() == "TLSv1.3"
         assert side.cipher()[0] in {

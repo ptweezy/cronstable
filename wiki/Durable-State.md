@@ -1139,11 +1139,21 @@ store once) and read newest-wins:
 
 ```shell
 build-report > report.csv
-cronstable artifact put latest-report report.csv     # prints the sha256
+cronstable artifact put latest-report report.csv     # prints the digest
 # ... a later run, possibly on another node ...
 cronstable artifact get latest-report -o report.csv
 cronstable artifact list                             # one name per line
 ```
+
+`put` prints the payload's SHA-256 digest, which is also the address of its
+blob in the store. Under a restricted
+[cryptographic profile](Cryptographic-Profiles), the record also holds the
+payload's SHA-384 digest, and `put` prints that digest. The daemon checks the
+stored bytes against the SHA-384 digest on every read and refuses a payload
+that fails, and `cronstable artifact get` and `cronstable xcom pull` check the
+bytes they receive the same way. An artifact published before the profile was
+turned on has no SHA-384 digest and is served unchecked until a job publishes
+it again.
 
 `put` refuses a payload larger than `maxArtifactBytes`. Artifacts are durable
 and accumulate until their scope is [garbage

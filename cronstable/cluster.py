@@ -44,7 +44,7 @@ from aiohttp import web
 
 from cronstable import _gzip, _json, tlsutil
 from cronstable.config import ClusterConfig
-from cronstable.fingerprint import SCHEME_VERSION
+from cronstable.fingerprint import scheme_version
 from cronstable.leadership import LeadershipBackend
 
 logger = logging.getLogger("cronstable.cluster")
@@ -884,13 +884,16 @@ class ClusterView:
             peer.mismatch_streak = 0
             return
 
-        if peer_scheme is not None and peer_scheme != SCHEME_VERSION:
+        my_scheme = scheme_version()
+        if peer_scheme is not None and peer_scheme != my_scheme:
             # different fingerprint scheme: the ids are not comparable, so this
             # is a (non-debounced) disagreement rather than transient skew.
+            # A peer under another cryptographic profile lands here, because
+            # the scheme follows the profile.
             peer.status = STATUS_DRIFTED
             peer.last_error = (
                 "fingerprint scheme mismatch: {!r} != {!r}".format(
-                    peer_scheme, SCHEME_VERSION
+                    peer_scheme, my_scheme
                 )
             )
             return
@@ -1337,7 +1340,7 @@ class ClusterManager(LeadershipBackend):
         payload: dict[str, Any] = {
             "node_name": self.node_name,
             "job_set_id": my_id,
-            "scheme_version": SCHEME_VERSION,
+            "scheme_version": scheme_version(),
             "instance_id": self.instance_id,
             # our declared cluster size (len(peers)+1): a peer declaring a
             # different N treats it as a conflict and fails Leader closed

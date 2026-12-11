@@ -8,7 +8,8 @@ redirect, a request function whose failures name the server, and UTF-8
 wrappers for the standard streams.
 
 This module imports the standard library and :mod:`cronstable._cliargs`.
-:func:`resolve_tls` imports :mod:`cronstable.tlsutil` to build the context.
+:func:`resolve_tls` imports :mod:`cronstable.tlsutil` and
+:mod:`cronstable.cryptoprofile` to build the context.
 """
 
 import argparse
@@ -55,6 +56,13 @@ class ClientError(Exception):
 
 class TLSError(ClientError):
     """A TLS handshake that failed, most often on certificate verification."""
+
+
+class ProfileRefused(TLSError):
+    """A TLS connection that the cryptographic profile refuses.
+
+    No trust setting changes the outcome, so the error carries no advice.
+    """
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -167,9 +175,9 @@ def resolve_tls(args: argparse.Namespace) -> "ssl.SSLContext | None":
     ``http://`` client on the shared opener.
     """
     # Imported at the point of use, so the module-level import block stays
-    # what the header promises. tlsutil is itself a stdlib-only leaf, so this
-    # pulls in nothing further.
-    from cronstable import tlsutil
+    # what the header promises. tlsutil and cryptoprofile import only the
+    # standard library, so this pulls in nothing further.
+    from cronstable import cryptoprofile, tlsutil
 
     ca = args.cacert or os.environ.get(_cliargs.WEB_ENV_CACERT) or None
     cert = (
@@ -197,6 +205,10 @@ def resolve_tls(args: argparse.Namespace) -> "ssl.SSLContext | None":
         return tlsutil.build_verifying_client_ssl_context(
             ca=ca, cert=cert, key=key, insecure=insecure
         )
+    except (tlsutil.TLSProfileError, cryptoprofile.ProfileError) as ex:
+        # The cryptographic profile refused the runtime, a certificate or
+        # its own name. Each message already names what to change.
+        raise ClientError(str(ex)) from ex
     except (OSError, ValueError) as ex:
         # OSError is a missing/unreadable file or malformed PEM (ssl.SSLError
         # subclasses it); ValueError is --client-key with no --client-cert,
@@ -335,6 +347,15 @@ def send(
         import ssl
 
         if isinstance(ex.reason, ssl.SSLError):
+            # deferred, as in resolve_tls
+            from cronstable import tlsutil
+
+            if isinstance(ex.reason, tlsutil.TLSProfileError):
+                # The reason names the profile and what it refuses.
+                # Neither --cacert nor --insecure changes that.
+                raise ProfileRefused(
+                    "cannot use {}: {}".format(what, ex.reason)
+                ) from ex
             raise TLSError(
                 "TLS verification failed for {}: {}".format(what, ex.reason),
                 "pass --cacert with the CA that signed the listener's "

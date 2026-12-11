@@ -85,7 +85,7 @@ bursts.
 | `device` | string | The platform push token (APNs device token), exactly as the device registered it at pairing time. Opaque to the daemon. The relay uses it to address the notification. |
 | `ciphertext` | string | The sealed alert, base64, sealed to the target device's public key under `suite`. At most 3800 characters (see [Size budget](#size-budget)). |
 | `suite` | string | The sealing suite used to produce the ciphertext, so neither the relay nor the app infers the algorithm from the payload length. Optional; defaults to `x25519`. See [Suites](#suites). |
-| `collapseId` | string | An opaque coalescing key: 32 lowercase hex characters (a truncated SHA-256 over the alert's identity fields, keyed with a per-installation secret salt the relay never sees). The same alert, reported again or by any node sharing the installation's device registry, produces the same id. Without the salt the id is not invertible even for guessable job names. Test alerts are the exception: each carries a fresh random id so a coalescing relay never drops one. |
+| `collapseId` | string | An opaque coalescing key: 32 lowercase hex characters (a truncated hash of the alert's identity fields, keyed with a per-installation secret salt the relay never sees; see [Privacy guarantees](#privacy-guarantees)). The same alert, reported again or by any node sharing the installation's device registry, produces the same id. Without the salt the id is not invertible even for guessable job names. Test alerts are the exception: each carries a fresh random id so a coalescing relay never drops one. |
 | `flapId` | string | Optional. The flap-suppression key: 32 lowercase hex characters, a keyed hash of the alert's flap identity. Every run of the same alert shares `flapId`, whereas `collapseId` identifies a single run. Omitted on test alerts and `approval_waiting` events. See [Flap identity](#flap-identity). |
 | `priority` | string | `time-sensitive` or `passive`. The relay maps it to the APNs interruption level: `time-sensitive` breaks through scheduled summaries, `passive` does not. |
 | `event` | bool | `true` when the alert is a daemon event (the `notify:` fan-out: DAG failures, approval gates, leadership and quorum changes), `false` for job, SLA, and test alerts. Routing metadata only. The event's content is inside the ciphertext. |
@@ -147,13 +147,20 @@ payload, so the algorithm is always explicit.
 | --- | --- | ---: | ---: |
 | `x25519` | libsodium sealed box (X25519 + XSalsa20-Poly1305) | 32 B | 48 B |
 | `xwing` | X-Wing (ML-KEM-768 + X25519) | 1216 B | 1136 B |
+| `mlkem1024` | HPKE with ML-KEM-1024, HKDF-SHA384, and AES-256-GCM | 1568 B | 1584 B |
 
-`x25519` is the default suite, and `xwing` is the post-quantum hybrid. The
-daemon seals each alert using the suite that the target device registered at
-pairing. If the daemon's environment lacks the library for a requested suite,
-it rejects the pairing request so it never stores an unusable device record.
-`GET /whoami` lists the suites a daemon can seal to as `sealableSuites`, and
-the companion app pairs under `xwing` when that list advertises it.
+`x25519` is the default suite, and `xwing` is the post-quantum hybrid.
+`mlkem1024` uses CNSA 2.0 algorithms throughout, and it's the one suite a
+daemon seals under a restricted
+[cryptographic profile](https://github.com/ptweezy/cronstable/wiki/Cryptographic-Profiles).
+The daemon seals each alert using the suite that the target device registered
+at pairing. If the daemon's environment lacks the library for a requested
+suite, or its cryptographic profile excludes the suite, it rejects the pairing
+request so it never stores an unusable device record. `GET /whoami` lists the
+suites a daemon can seal to as `sealableSuites`. An app pairs under a suite
+from that list that it implements: the companion app pairs under `xwing` when
+the list advertises it, and a list that holds `mlkem1024` alone takes an app
+that implements `mlkem1024`.
 
 Relays MUST treat `suite` as opaque routing metadata: the ciphertext is
 sealed to the device either way, and a relay that does not recognize a
@@ -206,6 +213,52 @@ Every message carries a fresh encapsulation (HPKE base mode); the daemon
 holds no long-lived sending secret. That keeps sealing anonymous-sender
 under this suite (see [Privacy guarantees](#privacy-guarantees)).
 
+### `mlkem1024` construction
+
+This block is normative. The daemon and the app implement it
+independently, so the two must match byte for byte.
+
+The device public key on the wire is the 1568-byte ML-KEM-1024
+encapsulation key ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)),
+standard base64 in the pairing body. The daemon runs the FIPS 203
+encapsulation key check at pairing and answers 400 to a key that fails it.
+
+Sealing is HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) in
+base mode, single-shot, under this ciphersuite:
+
+| Role | Algorithm | HPKE id |
+| --- | --- | ---: |
+| KEM | ML-KEM-1024 ([draft-ietf-hpke-pq-05](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/05/)) | `0x0042` |
+| KDF | HKDF-SHA384 | `0x0002` |
+| AEAD | AES-256-GCM | `0x0002` |
+
+The KEM's shared secret is the 32-byte ML-KEM-1024 shared secret, which
+enters the HPKE key schedule unchanged.
+
+`info` is the ASCII bytes `cronstable-push-mlkem1024`, the same string on
+both sides. Neither side passes AAD.
+
+The wire ciphertext is the HPKE `enc` value, which is the 1568-byte
+ML-KEM-1024 ciphertext, followed by the single-shot ciphertext (plaintext
+length plus the 16-byte GCM tag), standard base64. Sealing overhead is
+exactly 1584 bytes for every plaintext.
+
+Every message carries a fresh encapsulation, so sealing is anonymous-sender
+under this suite too.
+
+The key fingerprint that the daemon lists and the app displays for a key of
+this suite is the first 24 hexadecimal characters of SHA-384 over the 1568
+raw key bytes, lowercase, in six groups of four joined by hyphens. Keys of
+the other two suites use the first 12 hexadecimal characters of SHA-256, in
+three groups.
+
+`tests/test_push_vectors_mlkem1024.py` in the daemon's repository holds a
+frozen seed, public key, plaintext, and ciphertext for this construction. It
+opens the ciphertext with a key schedule written out from RFC 9180, so an
+implementation that opens the same vector matches the daemon. The same key
+schedule reproduces the test vector that draft-ietf-hpke-pq-05 gives for this
+ciphersuite in appendix A.3.
+
 ## Size budget
 
 APNs rejects notifications whose final JSON exceeds **4096 bytes**. That
@@ -229,10 +282,11 @@ plaintext budgets are:
 | --- | ---: |
 | `x25519` | 2802 B |
 | `xwing` | 1714 B |
+| `mlkem1024` | 1266 B |
 
 The daemon fits each device's payload to **that device's** suite budget, so
-a device using `xwing` receives a shorter log tail without reducing the log
-lines sent to `x25519` devices.
+a device using `xwing` or `mlkem1024` receives a shorter log tail without
+reducing the log lines sent to `x25519` devices.
 
 ### Relay and daemon versions
 
@@ -493,9 +547,12 @@ transaction once per push token, so the relay clears the device.
   lines, and event details exist only inside the sealed payload, which only
   the target device's private key (generated on the phone and never leaving
   it) can open.
-- `collapseId` and `flapId` are truncated, keyed SHA-256 hashes of the alert's
+- `collapseId` and `flapId` are truncated, keyed hashes of the alert's
   identity fields, using a per-installation salt stored beside the device
-  registry and never sent to the relay. Identity fields are low entropy (a
+  registry and never sent to the relay. The hash is SHA-256 over the salt and
+  the fields under the default cryptographic profile, and HMAC-SHA-384 keyed
+  with a 256-bit salt under a restricted one. Either way the relay receives
+  32 hex characters. Identity fields are low entropy (a
   `flapId` leaves out the run, and on a stateless install a `collapseId`'s
   fields reduce to alert kind plus job name), so an unkeyed hash would let a
   relay recover job names from a precomputed wordlist. The salt prevents that
@@ -504,7 +561,8 @@ transaction once per push token, so the relay clears the device.
   is.
 - Sealing is anonymous-sender under every suite: a fresh ephemeral sender
   key per message under `x25519`, a fresh encapsulation per message under
-  `xwing`, so the daemon holds no long-lived sending secret worth stealing.
+  `xwing` and `mlkem1024`, so the daemon holds no long-lived sending secret
+  worth stealing.
 
 ## Replay protection
 

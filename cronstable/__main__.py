@@ -411,9 +411,15 @@ def _print_build_facts(args) -> None:
         # The release lanes run this against the FROZEN binary: the build
         # environment can prove it installed the sealing libraries, but
         # only the artifact can prove they survived the freeze.
-        from cronstable import push
+        from cronstable import cryptoprofile, push
 
-        for suite in push.sealable_suites():
+        try:
+            suites = push.sealable_suites()
+        except cryptoprofile.ProfileError as ex:
+            # CRONSTABLE_CRYPTO_PROFILE names no profile
+            print("cronstable error: {}".format(ex), file=sys.stderr)
+            sys.exit(1)
+        for suite in suites:
             print(suite)
         sys.exit(0)
 
@@ -626,7 +632,11 @@ def main_loop(loop=None):
     # (so the same ConfigError surfaces from the same place), and
     # Cron.job_set_id is job_set_id() over cron_jobs, which _apply_reload
     # builds from config.jobs keyed by name without filtering any of them.
-    from cronstable.config import ConfigError, parse_config_with_sources
+    from cronstable.config import (
+        ConfigError,
+        crypto_profile,
+        parse_config_with_sources,
+    )
 
     if args.job_set_id or args.validate_config:
         try:
@@ -641,9 +651,10 @@ def main_loop(loop=None):
 
             # Key by name exactly as _apply_reload does, so a config that
             # somehow carries a repeated job name fingerprints identically
-            # here and in the daemon.
+            # here and in the daemon. The daemon hashes under the profile
+            # its configuration names, so this answer names that profile.
             jobs = OrderedDict((job.name, job) for job in config.jobs)
-            print(job_set_id(jobs.values()))
+            print(job_set_id(jobs.values(), crypto_profile(config)))
         else:
             logger.info("Configuration is valid.")
         sys.exit(0)

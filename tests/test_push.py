@@ -73,11 +73,13 @@ def _sealable_now() -> list[str]:
     """What /whoami advertises on this box, keyed to the shared
     ``_xwing_findable`` probe rather than pinned as a constant: the
     post-quantum library is an optional extra.  The daemon
-    additionally backs the advertisement with a real probe seal
-    (push._xwing_probe); on the healthy installs CI runs, the two
-    probes agree, and the divergent case (findable but cannot seal)
-    has its own test below."""
-    return ["x25519", "xwing"] if _xwing_findable else ["x25519"]
+    also backs the advertisement with a real probe seal per
+    HPKE suite (push._xwing_probe, push._mlkem1024_probe); on the
+    healthy installs CI runs, the probes agree, and the divergent case
+    (findable but cannot seal) has its own test below."""
+    if _xwing_findable:
+        return ["mlkem1024", "x25519", "xwing"]
+    return ["x25519"]
 
 
 # ---------------------------------------------------------------- helpers
@@ -1101,17 +1103,25 @@ def test_sealable_suites_advertises_only_a_proven_seal(monkeypatch):
         push.SUITE_XWING,
         push._Suite(push.SUITE_XWING, 1216, 1136, True),
     )
+    monkeypatch.setitem(
+        push.SUITES,
+        push.SUITE_MLKEM1024,
+        push._Suite(push.SUITE_MLKEM1024, 1568, 1584, True),
+    )
     monkeypatch.setattr(push, "_XWING_PROBE", None)
+    monkeypatch.setattr(push, "_MLKEM1024_PROBE", None)
     calls = []
 
     def broken():
         calls.append(True)
-        raise push.PushError("cryptography cannot seal X-Wing")
+        raise push.PushError("cryptography cannot seal this suite")
 
     monkeypatch.setattr(push, "_xwing_sealer", broken)
+    monkeypatch.setattr(push, "_mlkem1024_sealer", broken)
     assert push.sealable_suites() == [push.SUITE_X25519]
     assert push.sealable_suites() == [push.SUITE_X25519]
-    assert len(calls) == 1
+    # one probe per HPKE suite, and none on the second call
+    assert len(calls) == 2
 
 
 @requires_xwing
@@ -1146,9 +1156,13 @@ def test_a_backend_without_mlkem_is_blamed_on_the_library_not_the_key(
         push.seal_to_device(public_b64, b"{}", push.SUITE_XWING)
     assert "cannot seal X-Wing" in str(excinfo.value)
     assert "unusable" not in str(excinfo.value)
-    # the probe stands down for the same reason, in the same words
+    # the probe stands down for the same reason, in the same words; the
+    # stand-in leaves ML-KEM-1024 working, so that suite stays advertised
     monkeypatch.setattr(push, "_XWING_PROBE", None)
-    assert push.sealable_suites() == [push.SUITE_X25519]
+    assert push.sealable_suites() == [
+        push.SUITE_MLKEM1024,
+        push.SUITE_X25519,
+    ]
     reasons = [
         r.getMessage()
         for r in caplog.records
@@ -1182,10 +1196,18 @@ async def test_start_warms_the_xwing_probe_off_the_loop(
 
 @requires_xwing
 def test_sealable_suites_advertises_a_proven_xwing_seal(monkeypatch):
-    # The healthy arm of the probe: a fresh (uncached) probe seal
-    # succeeds through the real library and xwing is advertised.
+    # The healthy arm of the probes: a fresh (uncached) probe seal
+    # succeeds through the real library for each HPKE suite, and both
+    # are advertised.
     monkeypatch.setattr(push, "_XWING_PROBE", None)
-    assert push.sealable_suites() == [push.SUITE_X25519, push.SUITE_XWING]
+    monkeypatch.setattr(push, "_MLKEM1024_PROBE", None)
+    assert push.sealable_suites() == [
+        push.SUITE_MLKEM1024,
+        push.SUITE_X25519,
+        push.SUITE_XWING,
+    ]
+    assert push._XWING_PROBE is True
+    assert push._MLKEM1024_PROBE is True
 
 
 @requires_xwing
@@ -1197,6 +1219,7 @@ async def test_sealable_suites_async_answers_a_cold_probe_off_the_loop(
     # start-up. The cold answer costs an ML-KEM keygen, which belongs on
     # a thread rather than on the event loop.
     monkeypatch.setattr(push, "_XWING_PROBE", None)
+    monkeypatch.setattr(push, "_MLKEM1024_PROBE", None)
     loop_threads = []
     real_to_thread = asyncio.to_thread
 
@@ -1205,18 +1228,17 @@ async def test_sealable_suites_async_answers_a_cold_probe_off_the_loop(
         return await real_to_thread(func, *args, **kwargs)
 
     monkeypatch.setattr(push.asyncio, "to_thread", watched)
-    assert await push.sealable_suites_async() == [
-        push.SUITE_X25519,
-        push.SUITE_XWING,
-    ]
+    every_suite = [push.SUITE_MLKEM1024, push.SUITE_X25519, push.SUITE_XWING]
+    assert await push.sealable_suites_async() == every_suite
     assert loop_threads == [push.sealable_suites]
     # warm, it answers inline: no thread hop per request
     loop_threads.clear()
-    assert await push.sealable_suites_async() == [
-        push.SUITE_X25519,
-        push.SUITE_XWING,
-    ]
+    assert await push.sealable_suites_async() == every_suite
     assert loop_threads == []
+    # one cold probe of the two is enough to leave the loop again
+    monkeypatch.setattr(push, "_MLKEM1024_PROBE", None)
+    assert await push.sealable_suites_async() == every_suite
+    assert loop_threads == [push.sealable_suites]
 
 
 @requires_xwing
@@ -1252,7 +1274,13 @@ def test_capability_log_separates_an_old_cryptography_from_none(
         push.SUITE_XWING,
         push._Suite(push.SUITE_XWING, 1216, 1136, False),
     )
+    monkeypatch.setitem(
+        push.SUITES,
+        push.SUITE_MLKEM1024,
+        push._Suite(push.SUITE_MLKEM1024, 1568, 1584, False),
+    )
     monkeypatch.setattr(push, "_XWING_PROBE", None)
+    monkeypatch.setattr(push, "_MLKEM1024_PROBE", None)
     caplog.set_level(logging.INFO, logger="cronstable")
 
     # Two different remedies: one platform has no wheel at all, the
@@ -1275,7 +1303,8 @@ def test_capability_log_separates_an_old_cryptography_from_none(
     # substring match passes on exactly the advertisement of a suite the
     # daemon cannot seal that the probe exists to keep out.
     assert any("push: sealing suites: x25519" == m for m in messages)
-    reason = [m for m in messages if "post-quantum xwing sealing is off" in m]
+    off = "post-quantum xwing and mlkem1024 sealing is off"
+    reason = [m for m in messages if off in m]
     assert reason and "cryptography>=50.0.2,<51" in reason[0]
     assert "too old" in reason[0]
     assert "no cryptography" not in reason[0]
@@ -1283,11 +1312,7 @@ def test_capability_log_separates_an_old_cryptography_from_none(
     caplog.clear()
     findable(None)
     push.PushService._log_sealing_capability()
-    reason = [
-        r.getMessage()
-        for r in caplog.records
-        if "post-quantum xwing sealing is off" in r.getMessage()
-    ]
+    reason = [r.getMessage() for r in caplog.records if off in r.getMessage()]
     assert reason and "no cryptography" in reason[0]
     assert "too old" not in reason[0]
 
@@ -1295,15 +1320,31 @@ def test_capability_log_separates_an_old_cryptography_from_none(
     caplog.clear()
     monkeypatch.setattr(push, "HAVE_XWING", True)
     monkeypatch.setattr(push, "_XWING_PROBE", True)
+    monkeypatch.setattr(push, "_MLKEM1024_PROBE", True)
     monkeypatch.setitem(
         push.SUITES,
         push.SUITE_XWING,
         push._Suite(push.SUITE_XWING, 1216, 1136, True),
     )
+    monkeypatch.setitem(
+        push.SUITES,
+        push.SUITE_MLKEM1024,
+        push._Suite(push.SUITE_MLKEM1024, 1568, 1584, True),
+    )
     push.PushService._log_sealing_capability()
     messages = [r.getMessage() for r in caplog.records]
-    assert any("push: sealing suites: x25519, xwing" == m for m in messages)
+    every = "push: sealing suites: mlkem1024, x25519, xwing"
+    assert any(every == m for m in messages)
     assert not any("sealing is off" in m for m in messages)
+
+    # One HPKE suite down and the other up names the one that is down.
+    caplog.clear()
+    monkeypatch.setattr(push, "_XWING_PROBE", False)
+    push.PushService._log_sealing_capability()
+    messages = [r.getMessage() for r in caplog.records]
+    without_xwing = "push: sealing suites: mlkem1024, x25519"
+    assert any(without_xwing == m for m in messages)
+    assert any("post-quantum xwing sealing is off" in m for m in messages)
 
 
 def test_xwing_sealable_flag_is_wired_to_the_real_import():
@@ -1314,6 +1355,7 @@ def test_xwing_sealable_flag_is_wired_to_the_real_import():
     # never seal (its probe seal is HAVE_XWING-gated too, so nothing
     # else on the pairing path would catch it).
     assert push.SUITES[push.SUITE_XWING].sealable == push.HAVE_XWING
+    assert push.SUITES[push.SUITE_MLKEM1024].sealable == push.HAVE_XWING
     assert push.SUITES[push.SUITE_X25519].sealable is True
 
 

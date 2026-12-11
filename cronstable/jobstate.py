@@ -27,10 +27,12 @@ raise :class:`JobStateError` with an HTTP status code. Backend failures
 propagate as backend exceptions.
 """
 
+import asyncio
+import hashlib
 import time
 from typing import Any
 
-from cronstable import _json
+from cronstable import _json, cryptoprofile
 from cronstable.state import DOC_KEEP, StateBackend
 
 # Document-namespace prefixes (under the backend's ``docs/`` tree) and the
@@ -72,6 +74,17 @@ class JobStateError(Exception):
         super().__init__(message)
         self.message = message
         self.status = status
+
+
+class ArtifactIntegrityError(JobStateError):
+    """A stored payload that does not match its record's SHA-384 digest.
+
+    The API answers 500: the store holds damaged bytes, and no input of
+    the caller's changes that.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status=500)
 
 
 def _now() -> float:
@@ -371,7 +384,9 @@ async def artifact_put(
     The payload is written to the content-addressed blob store (identical
     payloads dedupe to one blob) and an immutable record ``{name, sha256,
     size, at, meta}`` is appended to the scope's ``artifacts/`` stream, so a
-    later run or a peer node reads the newest version back by name.  Only the
+    later run or a peer node reads the newest version back by name.  Under
+    a restricted cryptographic profile the record also carries ``sha384``,
+    the payload's integrity digest (see :func:`verify_artifact`).  Only the
     newest record per name is ever read back, so the append carries
     ``prune_latest_by="name"``: it removes the record two versions behind
     its own, or a later prune pass does (the next sweep reclaims the
@@ -394,6 +409,8 @@ async def artifact_put(
         "size": len(data),
         "at": _now(),
     }
+    if cryptoprofile.restricted():
+        record[ARTIFACT_INTEGRITY_FIELD] = await _integrity_digest(data)
     if meta:
         record["meta"] = meta
     await backend.append_record(
@@ -445,6 +462,47 @@ async def artifact_get_record(
     )
 
 
+#: The record field that holds an artifact's SHA-384 integrity digest.
+ARTIFACT_INTEGRITY_FIELD = "sha384"
+
+# A payload larger than this is hashed on a worker thread, so a large
+# artifact does not hold the event loop for the length of the hash.
+_INLINE_HASH_BYTES = 1 << 20
+
+
+def _sha384_hex(data: bytes) -> str:
+    return hashlib.sha384(data).hexdigest()
+
+
+async def _integrity_digest(data: bytes) -> str:
+    """Hex SHA-384 of ``data``."""
+    if len(data) > _INLINE_HASH_BYTES:
+        return await asyncio.to_thread(_sha384_hex, data)
+    return _sha384_hex(data)
+
+
+async def verify_artifact(record: dict[str, Any], data: bytes) -> None:
+    """Check ``data`` against the SHA-384 digest in ``record``.
+
+    A record published under a restricted cryptographic profile carries
+    the digest, and every read of it is checked, whatever profile the
+    reader runs under.  The blob store's SHA-256 address finds the
+    payload; this digest is what vouches for it.  A record with no
+    ``sha384`` field was published under the default profile and is
+    served unchecked.
+
+    Raises :class:`ArtifactIntegrityError` when the payload does not match.
+    """
+    expected = record.get(ARTIFACT_INTEGRITY_FIELD)
+    if not isinstance(expected, str):
+        return
+    if await _integrity_digest(data) != expected:
+        raise ArtifactIntegrityError(
+            "artifact {!r} failed its SHA-384 integrity check: the stored "
+            "payload does not match its record".format(record.get("name"))
+        )
+
+
 async def artifact_get(
     backend: StateBackend,
     scope: str,
@@ -457,9 +515,10 @@ async def artifact_get(
 
     ``None`` if the name was never published.  A record whose blob has since
     been swept raises :class:`JobStateError` (410 gone) rather than silently
-    returning empty bytes.  ``strict`` is passed through to
-    :func:`artifact_get_record`: see there for when an unreadable record must
-    raise rather than read back as absent.
+    returning empty bytes, and a payload that fails its record's SHA-384
+    digest raises one too (500; see :func:`verify_artifact`).  ``strict`` is
+    passed through to :func:`artifact_get_record`: see there for when an
+    unreadable record must raise rather than read back as absent.
 
     ``max_bytes`` caps the payload the caller is willing to load: when the
     record's stored ``size`` exceeds it, a :class:`JobStateError` (413) is
@@ -488,6 +547,7 @@ async def artifact_get(
             "(garbage collected)".format(name),
             status=410,
         )
+    await verify_artifact(record, data)
     return record, data
 
 

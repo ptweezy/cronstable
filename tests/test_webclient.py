@@ -240,6 +240,26 @@ def test_tls_failure_advises_the_flags_and_keeps_a_detail_without_them():
     )
 
 
+def test_a_profile_refusal_carries_no_trust_advice():
+    from cronstable import tlsutil
+
+    failure = urllib.error.URLError(
+        tlsutil.TLSProfileError(
+            "the cnsa2 cryptographic profile refuses this connection: it "
+            "negotiated TLSv1.2, and the profile requires TLS 1.3"
+        )
+    )
+    with pytest.raises(webclient.ProfileRefused) as caught:
+        _send(failure)
+    message = str(caught.value)
+    assert message == caught.value.detail
+    assert message == "cannot use {}: {}".format(WHAT, failure.reason)
+    # Neither flag changes what the profile refuses.
+    assert "--cacert" not in message and "--insecure" not in message
+    # still a TLS failure to a caller that sorts failures by kind
+    assert isinstance(caught.value, webclient.TLSError)
+
+
 def test_unreachable_server_is_not_a_tls_error():
     refused = urllib.error.URLError(ConnectionRefusedError("refused"))
     with pytest.raises(webclient.ClientError) as caught:

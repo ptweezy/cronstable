@@ -312,6 +312,23 @@ def test_sealable_suites_prints_and_exits(monkeypatch, capsys):
     assert push.SUITE_X25519 in printed
 
 
+def test_sealable_suites_reports_a_misspelled_profile(monkeypatch, capsys):
+    from cronstable import cryptoprofile
+
+    monkeypatch.setattr(cryptoprofile, "_active", None)
+    monkeypatch.setenv(cryptoprofile.ENV_VAR, "cnsa-2")
+    monkeypatch.setattr(sys, "argv", ["cronstable", "--sealable-suites"])
+    with pytest.raises(SystemExit) as exc:
+        main.main_loop(_loop())
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(
+        "cronstable error: the CRONSTABLE_CRYPTO_PROFILE environment "
+        "variable names the unknown cryptographic profile 'cnsa-2'"
+    )
+
+
 def test_trailing_dashdash_without_lock_run_errors(monkeypatch, capsys):
     # `--` before anything other than a `lock run` command is rejected by the
     # hand-rolled split (argparse would already have exited otherwise).
@@ -706,6 +723,7 @@ def _fake_parsed_config(jobs=()):
     class FakeConfig:
         def __init__(self):
             self.jobs = list(jobs)
+            self.crypto_config = None
 
     return lambda config_arg: (FakeConfig(), frozenset())
 
@@ -715,7 +733,8 @@ def test_job_set_id_prints_and_exits(monkeypatch, capsys):
         "cronstable.config.parse_config_with_sources", _fake_parsed_config()
     )
     monkeypatch.setattr(
-        "cronstable.fingerprint.job_set_id", lambda jobs: "deadbeef"
+        "cronstable.fingerprint.job_set_id",
+        lambda jobs, profile=None: "deadbeef",
     )
     monkeypatch.setattr(
         sys, "argv", ["cronstable", "-c", "config.yaml", "--job-set-id"]

@@ -2,6 +2,78 @@
 
 ## 1.2.78
 
+- The `crypto.profile` setting names the set of algorithms that a
+  cronstable process uses. `default` takes each library's defaults. `cnsa2`
+  and `cnsa2-transition` hold the daemon and its command-line clients to
+  the algorithms of the NSA's Commercial National Security Algorithm Suite
+  2.0 (CNSA 2.0): ML-KEM-1024, ML-DSA-87, AES-256, and SHA-384. A process
+  with no `crypto` section takes the profile from the
+  `CRONSTABLE_CRYPTO_PROFILE` environment variable. The daemon gives each
+  run it starts its own profile through that variable, so a command such as
+  `cronstable artifact` reaches the job API under it. An unknown profile
+  name stops the process. The daemon keeps the profile it started with: a
+  reload that names another profile is a configuration error, and a restart
+  applies the change.
+- A restricted profile needs Python 3.15 or later with OpenSSL 3.5 or
+  later. On an older runtime, `--validate-config` fails and the daemon
+  refuses to start, and the message names the versions it found. The
+  container images carry such a runtime. The binaries for legacy platforms
+  that build on Python 3.11 run under `default` only.
+- Under a restricted profile, every TLS listener and client that cronstable
+  builds uses TLS 1.3 with `TLS_AES_256_GCM_SHA384` and ML-KEM-1024 key
+  establishment: the web listener, the job API, the cluster peer channel,
+  the etcd and Kubernetes lease backends, the webhook and mail reporters,
+  the push relay connection, and the command-line clients. `cnsa2` accepts
+  ML-DSA-87 certificates and handshake signatures. `cnsa2-transition` also
+  accepts the hybrid SecP384r1MLKEM1024 group, and certificates with ECDSA
+  P-384 keys or RSA keys of 3072 bits or more.
+- After each handshake under a restricted profile, cronstable reads what
+  the connection negotiated and every certificate in the peer's chain, the
+  trust anchor included. It closes a connection outside the profile before
+  any application data moves, and the error names the parameter that was
+  outside the profile. A certificate file outside the profile keeps its
+  listener or client from starting.
+- Under a restricted profile, the webhook reporter and the push relay
+  connection leave an HTTP redirect unfollowed and report the delivery as
+  failed. A configuration that combines a restricted profile with the
+  Sentry reporter, or with `cluster.kubernetes.clientLibrary: library`,
+  fails to load, because those libraries open TLS connections that take no
+  settings from cronstable.
+- Devices can pair for push notifications under the `mlkem1024` suite: HPKE
+  with ML-KEM-1024, HKDF-SHA384, and AES-256-GCM. The suite needs the
+  `cryptography` library, as `xwing` does, and an app that implements it.
+  Under the `default` profile, the daemon lists it in `sealableSuites`
+  beside `x25519` and `xwing`. Under a restricted profile it is the only
+  suite: a pairing under another suite gets a `400`, and a device paired
+  under another suite receives no alerts until it pairs again. The daemon
+  logs a warning that names each such device, and the device list shows it
+  with `sealableHere: false`. The fingerprint of an `mlkem1024` key is 24
+  hex characters of SHA-384.
+- Under a restricted profile, the job-set ID is `v2:` plus 96 hex
+  characters of SHA-384, and the identifiers that the push relay sees are
+  HMAC-SHA-384 values keyed with a 256-bit salt. Turning a profile on
+  changes the job-set ID once, with the same effect as any other change to
+  the job set. Run every node of a cluster under the same profile, and
+  change it on all of them in one maintenance window.
+- Under a restricted profile, each artifact and XCom record carries a
+  SHA-384 digest of its payload, and the daemon checks the stored bytes
+  against it on every read. `cronstable artifact put` prints the digest,
+  the job API returns it as `sha384` and in the `X-Cronstable-Sha384`
+  header, and `cronstable artifact get` and `cronstable xcom pull` check
+  the bytes they receive. A read of stored bytes that fail the digest
+  returns `500`. A record published under the `default` profile has no such
+  digest and is served as stored.
+- In a workflow, an XCom value that fails its SHA-384 digest fails every
+  `when:` operator, `notEquals` and `notIn` included, so the task ends
+  `skipped`. A mapped task that reads such a value fans out over an empty
+  list, and the daemon logs a warning.
+- `example/_shared/gen-certs.sh` makes ECDSA P-384 certificates, or
+  ML-DSA-87 certificates with `CERT_ALG=mldsa87`.
+- The wiki's cryptographic profiles page covers the setting, and its
+  cryptographic inventory lists the algorithms under each profile. A
+  profile selects algorithms. A listener or connection that you configure
+  as plaintext stays plaintext, and cronstable holds no FIPS 140-3
+  validation or NSA approval of its own.
 - A job's `schedule` reads the `@reboot` nickname in any letter case and
   with whitespace around it, as `GET /schedule/preview` and the schedule
   preview in the web and terminal dashboards do. For example,

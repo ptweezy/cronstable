@@ -3323,6 +3323,30 @@ async def test_read_xcom_list_missing_blob_is_empty(
     assert got == []
 
 
+async def test_read_xcom_list_damaged_blob_is_empty(
+    dag_cron, monkeypatch, caplog
+):
+    # A blob that fails the SHA-384 digest of its record is as unusable as a
+    # missing one: the fan-out is empty, and a warning names the output.
+    from tests._tls_profiles import activate_profile
+
+    cron = await dag_cron(_XC_YAML)
+    backend = cron.state_backend
+    activate_profile(monkeypatch, "cnsa2")
+    record = await jobstate.artifact_put(
+        backend,
+        dag.xcom_scope("xc", "run-x"),
+        dag.xcom_name("gen", "items"),
+        b'["a", "b"]',
+    )
+    with open(backend._blob_path(record["sha256"]), "wb") as blob:
+        blob.write(b'["a", "c"]')
+    with caplog.at_level("WARNING"):
+        got = await cron._dag._read_xcom_list("run-x", "xc", "gen", "items")
+    assert got == []
+    assert "xcom 'items' from 'gen' has no usable blob" in caplog.text
+
+
 async def test_read_xcom_list_store_error_is_none(
     tmp_path, monkeypatch, dag_cron
 ):
@@ -8049,6 +8073,31 @@ async def test_read_xcom_text_outcomes(tmp_path, dag_cron, monkeypatch):
 
     monkeypatch.setattr(jobstate, "artifact_get", _hang)
     assert await read("run-1", "cond", "extract", "plain") is None
+
+
+async def test_read_xcom_text_marks_a_damaged_value(
+    dag_cron, monkeypatch, caplog
+):
+    # A record published under a restricted cryptographic profile carries a
+    # SHA-384 digest. A blob that fails it is damaged, which is a different
+    # answer from absent: it fails notEquals and notIn too.
+    from tests._tls_profiles import activate_profile
+
+    cron = await dag_cron(_WHEN)
+    backend = cron.state_backend
+    scope = dag.xcom_scope("cond", "run-1")
+    activate_profile(monkeypatch, "cnsa2")
+    record = await jobstate.artifact_put(
+        backend, scope, dag.xcom_name("extract", "rows"), b"full\n"
+    )
+    with open(backend._blob_path(record["sha256"]), "wb") as blob:
+        blob.write(b"null\n")
+    with caplog.at_level("WARNING"):
+        got = await cron._dag._read_xcom_text(
+            "run-1", "cond", "extract", "rows"
+        )
+    assert got is dag.XCOM_DAMAGED
+    assert "xcom 'rows' from 'extract' is damaged" in caplog.text
 
 
 async def test_a_condition_read_that_fails_is_retried_not_guessed(

@@ -58,6 +58,7 @@ import cronstable.version
 from cronstable import (
     _gzip,
     _json,
+    cryptoprofile,
     discovery,
     limits,
     netutil,
@@ -92,6 +93,7 @@ from cronstable.config import (
     WebConfig,
     capped_jobs,
     cluster_config_warnings,
+    crypto_profile,
     entry_read_waits,
     parse_config_string,
     parse_config_with_sources,
@@ -2636,6 +2638,9 @@ class Cron:
         # (push.set_service) for the stateless reporter singletons.
         self._push_service: push.PushService | None = None
         self._applied_push_config: dict[str, Any] | None = None
+        # The cryptographic profile of the first configuration this daemon
+        # loaded, which it keeps for its lifetime (see _pin_crypto_profile).
+        self._crypto_profile: str | None = None
         # the opt-in Bonjour/mDNS advert; follows the web app's lifecycle.
         self._bonjour = discovery.BonjourAdvertiser()
         # cluster-wide concurrency slots: lease per running slot-gated job,
@@ -2673,6 +2678,7 @@ class Cron:
             # config_yaml is for unit testing
             config = parse_config_string(config_yaml, "")
             validate_pools(config)
+            self._pin_crypto_profile(config)
             self.pool_config = config.pools
             self.cron_jobs = {job.name: job for job in config.jobs}
             self.cron_dags = {d.name: d for d in config.dags}
@@ -3477,6 +3483,33 @@ class Cron:
                 sources.add(eventlog.get("source") or "cronstable")
         return sources
 
+    def _pin_crypto_profile(self, config: CronstableConfig) -> None:
+        """Run the process under ``config``'s cryptographic profile, and
+        refuse a reload that names a different one.
+
+        A profile is a statement about every connection of the process, and
+        a listener's TLS context outlives a reload. Swapping the profile
+        under running listeners would leave the daemon in two profiles at
+        once, so the daemon keeps the profile it started with and reports a
+        change as a configuration error until an operator restarts it.
+        """
+        name = crypto_profile(config)
+        if self._crypto_profile is None:
+            self._crypto_profile = name
+            if cryptoprofile.restricted(name):
+                logger.info(
+                    "crypto: running under the %s cryptographic profile", name
+                )
+        elif name != self._crypto_profile:
+            raise ConfigError(
+                "crypto.profile changed from {} to {}. A running daemon "
+                "keeps the cryptographic profile it started with; restart "
+                "cronstable to apply the change".format(
+                    self._crypto_profile, name
+                )
+            )
+        cryptoprofile.activate(self._crypto_profile)
+
     def _apply_reload(self, config: CronstableConfig) -> CronstableConfig:
         """Swap in a freshly parsed config's job set (event-loop thread only).
 
@@ -3485,6 +3518,13 @@ class Cron:
         itself so the parse can run in a worker thread (see :meth:`run`) while
         this mutation of shared scheduler state stays on the loop thread.
         """
+        try:
+            # First, so a refused profile change leaves every field below
+            # as the running configuration set it.
+            self._pin_crypto_profile(config)
+        except ConfigError:
+            self.metrics.config_parse(False)
+            raise
         self.metrics.config_parse(True)
         old_jobs = self.cron_jobs
         self.cron_jobs = {job.name: job for job in config.jobs}
@@ -3626,8 +3666,8 @@ class Cron:
         """Order-independent fingerprint of the currently-loaded job set.
 
         Same value iff two instances hold the same effective job set; see
-        cronstable.fingerprint. Memoized per reload, keeping the deepcopy/
-        JSON/SHA-256 work off the scrape/gossip/lease-renew paths.
+        cronstable.fingerprint. Memoized per reload, keeping the deepcopy,
+        JSON, and hashing work off the scrape/gossip/lease-renew paths.
         """
         cached = self._job_set_id_cache
         if cached is None:

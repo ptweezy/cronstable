@@ -35,6 +35,11 @@ Design notes that matter for that "byte-identical across hosts" guarantee:
 * **the scheme is versioned** (the ``v1:`` prefix).  IDs are only comparable
   within the same scheme version; bumping :data:`SCHEME_VERSION` lets the
   canonicalization evolve without silently making old and new IDs "disagree".
+* **the hash follows the cryptographic profile.**  Scheme ``v1`` hashes with
+  SHA-256 and is the default profile's scheme.  Scheme ``v2`` hashes the
+  same canonical form with SHA-384 and is the scheme of a restricted profile
+  (see :func:`scheme_version`).  Replicas compare IDs, so they run under one
+  profile; a peer on the other scheme reads as a scheme mismatch.
 
 Because the fingerprint is over *effective* config, it also reflects
 platform-dependent defaults (e.g. the default ``shell`` is ``/bin/sh`` on POSIX
@@ -52,6 +57,7 @@ from typing import (
     NamedTuple,
 )
 
+from cronstable import cryptoprofile
 from cronstable.config import (
     DEFAULT_EVENTLOG_REPORT,
     DEFAULT_PUSH_REPORT,
@@ -66,6 +72,24 @@ from cronstable.config import (
 # the hash input, so a future change to what/how we canonicalize can bump this
 # and old/new IDs will compare unequal instead of silently colliding.
 SCHEME_VERSION = "v1"
+
+# The scheme of a restricted cryptographic profile: the canonical form of
+# SCHEME_VERSION under SHA-384.  The two schemes share that form, so a change
+# to the form moves both.
+SCHEME_VERSION_SHA384 = "v2"
+
+_SCHEME_HASHES = {
+    SCHEME_VERSION: hashlib.sha256,
+    SCHEME_VERSION_SHA384: hashlib.sha384,
+}
+
+
+def scheme_version(profile: str | None = None) -> str:
+    """The job-set ID scheme of ``profile`` (default: the active profile)."""
+    if cryptoprofile.restricted(profile):
+        return SCHEME_VERSION_SHA384
+    return SCHEME_VERSION
+
 
 # Resolve the scalar projection once; hashing a large job set need not walk
 # validators or excluded fields for every job.
@@ -568,6 +592,12 @@ def job_digest(job: JobConfig, memo: SharedNodeMemo | None = None) -> str:
 
     ``memo``, when given, is a per-call :class:`SharedNodeMemo` shared with
     the other jobs of the same set; it never changes the digest.
+
+    The daemon uses this digest to tell whether a job's configuration
+    changed since it queued or recorded something for the job.  It stays
+    SHA-256 under every cryptographic profile, so turning a profile on
+    leaves that stored state valid.  The ID the daemon publishes and
+    replicas compare is :func:`job_set_id`, which follows the profile.
     """
     return hashlib.sha256(
         _canonical_bytes(canonical_job(job, memo), memo)
@@ -596,11 +626,14 @@ def job_digest_cached(job: JobConfig) -> str:
     return digest
 
 
-def job_set_id(jobs: Iterable[JobConfig]) -> str:
+def job_set_id(jobs: Iterable[JobConfig], profile: str | None = None) -> str:
     """Compute the order-independent fingerprint of a set of jobs.
 
-    Returns a string of the form ``"v1:<64 hex chars>"``.  Per-job digests are
-    sorted (neutralizing order) and hashed together; an empty job set yields a
+    Returns a string of the form ``"v1:<64 hex chars>"`` under the default
+    cryptographic profile and ``"v2:<96 hex chars>"`` under a restricted one
+    (see :func:`scheme_version`).  ``profile`` names the profile to answer
+    for and defaults to the active one.  Per-job digests are sorted
+    (neutralizing order) and hashed together; an empty job set yields a
     stable, well-defined ID.
     """
     # One memo for the whole set: the hook blocks are ~90% of a job's payload
@@ -609,7 +642,16 @@ def job_set_id(jobs: Iterable[JobConfig]) -> str:
     # for its own lifetime, which is what makes the id() keys sound even if a
     # caller feeds a generator that owns the only reference to each job.
     memo = _new_memo()
-    digests = sorted([job_digest(job, memo) for job in jobs])
-    combined = SCHEME_VERSION + "\n" + "\n".join(digests)
-    final = hashlib.sha256(combined.encode("ascii")).hexdigest()
-    return "{}:{}".format(SCHEME_VERSION, final)
+    scheme = scheme_version(profile)
+    hasher = _SCHEME_HASHES[scheme]
+    digests = sorted(
+        [
+            hasher(
+                _canonical_bytes(canonical_job(job, memo), memo)
+            ).hexdigest()
+            for job in jobs
+        ]
+    )
+    combined = scheme + "\n" + "\n".join(digests)
+    final = hasher(combined.encode("ascii")).hexdigest()
+    return "{}:{}".format(scheme, final)

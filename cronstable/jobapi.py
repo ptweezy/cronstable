@@ -32,9 +32,13 @@ from urllib.parse import urlparse
 
 from aiohttp import web
 
-from cronstable import _json, jobstate, netutil, tlsutil
+from cronstable import _json, cryptoprofile, jobstate, netutil, tlsutil
 from cronstable.config import ConfigError, _is_wildcard_host, _resolve_secret
-from cronstable.jobstate import GLOBAL_SCOPE, JobStateError
+from cronstable.jobstate import (
+    GLOBAL_SCOPE,
+    ArtifactIntegrityError,
+    JobStateError,
+)
 from cronstable.state import Lease, StateBackend, _DocumentUnreadable
 
 logger = logging.getLogger("cronstable.jobapi")
@@ -67,6 +71,24 @@ MAX_LOCK_PERMITS = 1024
 # [5s, MAX_LOCK_TTL]. The 30-day maximum allows long-running jobs while
 # keeping a crashed holder's lease reclaimable.
 MAX_LOCK_TTL = 30 * 86400.0
+
+
+def _artifact_entry(record: dict[str, Any]) -> dict[str, Any]:
+    """One artifact as ``/v1/artifact/list`` lists it.
+
+    ``sha384`` is present for a record that carries the integrity digest
+    (see :func:`cronstable.jobstate.verify_artifact`).
+    """
+    entry = {
+        "name": record.get("name"),
+        "sha256": record.get("sha256"),
+        "size": record.get("size"),
+        "at": record.get("at"),
+    }
+    integrity = record.get(jobstate.ARTIFACT_INTEGRITY_FIELD)
+    if integrity:
+        entry["sha384"] = integrity
+    return entry
 
 
 def _json_response(
@@ -187,7 +209,11 @@ def run_environment(
 
     ``cacert`` is added only when set, so a plaintext or publicly-trusted
     endpoint leaves the job's environment exactly as it was before TLS
-    existed.
+    existed. A restricted cryptographic profile is named the same way, so
+    the job-facing commands inside the run negotiate what the endpoint
+    requires. The profile is also named when the daemon's own environment
+    names one, which a run inherits: ``crypto.profile`` outranks that
+    variable in the daemon, and the run takes the daemon's answer.
     """
     env = {
         ENV_URL: base_url,
@@ -200,6 +226,11 @@ def run_environment(
     }
     if cacert:
         env[ENV_CACERT] = cacert
+    profile = cryptoprofile.active()
+    if cryptoprofile.restricted(profile) or os.environ.get(
+        cryptoprofile.ENV_VAR
+    ):
+        env[cryptoprofile.ENV_VAR] = profile
     return env
 
 
@@ -696,6 +727,10 @@ class JobStateAPI:
                 # any caught exception's text in a response body as
                 # py/stack-trace-exposure.  The arm below reads ex.message
                 # for the same reason.
+                if isinstance(ex, ArtifactIntegrityError):
+                    # A damaged store is the operator's to hear about; the
+                    # calling job gets the same sentence.
+                    logger.error("job API: %s", ex.message)
                 return _json_response({"error": ex.message}, status=ex.status)
             except _json.UnsupportedValue as ex:
                 # defense in depth: the value primitives pre-validate via
@@ -1013,9 +1048,11 @@ class JobStateAPI:
             data,
             max_bytes=self._max_artifact_bytes,
         )
-        return _json_response(
-            {"sha256": record["sha256"], "size": record["size"]}, trusted=True
-        )
+        reply = {"sha256": record["sha256"], "size": record["size"]}
+        integrity = record.get(jobstate.ARTIFACT_INTEGRITY_FIELD)
+        if integrity:
+            reply["sha384"] = integrity
+        return _json_response(reply, trusted=True)
 
     async def _h_artifact_get(
         self, request: web.Request
@@ -1033,13 +1070,18 @@ class JobStateAPI:
                 status=404,
             )
         record, data = got
+        headers = {
+            "X-Cronstable-Sha256": str(record.get("sha256", "")),
+            "X-Cronstable-Size": str(record.get("size", len(data))),
+        }
+        integrity = record.get(jobstate.ARTIFACT_INTEGRITY_FIELD)
+        if integrity:
+            # The digest artifact_get has just checked the payload against.
+            headers["X-Cronstable-Sha384"] = str(integrity)
         return web.Response(
             body=data,
             content_type="application/octet-stream",
-            headers={
-                "X-Cronstable-Sha256": str(record.get("sha256", "")),
-                "X-Cronstable-Size": str(record.get("size", len(data))),
-            },
+            headers=headers,
         )
 
     async def _h_artifact_list(self, request: web.Request) -> web.Response:
@@ -1049,15 +1091,7 @@ class JobStateAPI:
         return _json_response(
             {
                 "scope": scope,
-                "artifacts": [
-                    {
-                        "name": r.get("name"),
-                        "sha256": r.get("sha256"),
-                        "size": r.get("size"),
-                        "at": r.get("at"),
-                    }
-                    for r in listing
-                ],
+                "artifacts": [_artifact_entry(record) for record in listing],
             }
         )
 

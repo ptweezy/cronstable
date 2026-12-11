@@ -64,7 +64,8 @@ or IP addresses that clients use. A DNS SAN for `localhost` doesn't match
 and any network hostname that clients use:
 
 ```shell
-openssl req -x509 -newkey rsa:2048 -sha256 -days 365 -nodes \
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 \
+  -days 365 -nodes \
   -keyout /etc/cronstable/tls/web.key \
   -out    /etc/cronstable/tls/web.pem \
   -subj   "/CN=cronstable" \
@@ -245,15 +246,21 @@ adds no key usage, so a CA made with that command alone fails. This recipe
 makes a client CA and one client certificate for `clientCa` that pass:
 
 ```shell
-openssl req -x509 -newkey rsa:2048 -sha256 -days 365 -nodes \
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 \
+  -days 365 -nodes \
   -keyout client-ca.key -out client-ca.pem -subj "/CN=cronstable client CA" \
   -addext "basicConstraints=critical,CA:TRUE" \
   -addext "keyUsage=critical,keyCertSign,cRLSign"
-openssl req -newkey rsa:2048 -nodes -keyout ops.key -out ops.csr -subj "/CN=ops"
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes \
+  -keyout ops.key -out ops.csr -subj "/CN=ops"
 printf "extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid\n" > client.ext
 openssl x509 -req -in ops.csr -CA client-ca.pem -CAkey client-ca.key \
-  -CAcreateserial -out ops.pem -days 365 -sha256 -extfile client.ext
+  -CAcreateserial -out ops.pem -days 365 -sha384 -extfile client.ext
 ```
+
+Pass `-sha384` to `openssl x509 -req` as well as to `openssl req`. Each
+command picks its own digest, and `openssl x509 -req` signs with SHA-256
+unless told otherwise.
 
 To check a certificate the way cronstable does, pass `-x509_strict` to
 `openssl verify`. Without it, `openssl verify` accepts certificates that
@@ -262,6 +269,32 @@ cronstable refuses:
 ```shell
 openssl verify -x509_strict -CAfile client-ca.pem ops.pem
 ```
+
+### Certificates under a cryptographic profile
+
+The recipes on this page make ECDSA P-384 certificates signed with SHA-384.
+The `default` and `cnsa2-transition` [cryptographic profiles](Cryptographic-Profiles)
+accept them. The `cnsa2` profile accepts ML-DSA-87 certificates only, for the
+certificate that a listener or client presents and for every certificate in
+its chain. With OpenSSL 3.5 or later, replace the key options with
+`-newkey mldsa87` and leave out the digest option, because ML-DSA takes none:
+
+```shell
+openssl req -x509 -newkey mldsa87 -days 365 -nodes \
+  -keyout /etc/cronstable/tls/web.key \
+  -out    /etc/cronstable/tls/web.pem \
+  -subj   "/CN=cronstable" \
+  -addext "subjectAltName=DNS:localhost,DNS:cronstable.internal,IP:127.0.0.1,IP:::1" \
+  -addext "extendedKeyUsage=serverAuth"
+```
+
+Under a restricted profile, cronstable reads the key and signature
+algorithms of each certificate file when it loads the file. A certificate
+outside the profile keeps that listener or client from starting, and the
+message names the file, the algorithm, and what the profile permits. After
+each handshake, cronstable checks the peer's whole chain the same way, up to
+and including the trust anchor in your CA file. See
+[cryptographic profiles](Cryptographic-Profiles) for the full list.
 
 ## Mixed listeners: one daemon, two transports
 

@@ -265,10 +265,14 @@ class NoXcomValue:
     """Why an XCom source holds no value a ``when:`` comparison can read.
 
     The driver hands one of these to :func:`plan_and_claim` in place of the
-    text. ``reason`` ends the ``skipReason`` detail.
+    text. ``reason`` ends the ``skipReason`` detail. ``damaged`` marks a
+    stored value that fails its integrity digest. Such a value fails every
+    operator, because bytes that cannot be trusted say nothing about what
+    the task published.
     """
 
     reason: str
+    damaged: bool = False
 
 
 XCOM_UNPUBLISHED = NoXcomValue("the key is not published")
@@ -277,6 +281,9 @@ XCOM_TOO_LARGE = NoXcomValue(
 )
 XCOM_NOT_TEXT = NoXcomValue("the value is not UTF-8 text")
 XCOM_GONE = NoXcomValue("the published value is no longer stored")
+XCOM_DAMAGED = NoXcomValue(
+    "the stored value fails its integrity check", damaged=True
+)
 _XCOM_NOT_IN_RUN = NoXcomValue("the task is not in this run")
 
 
@@ -1347,13 +1354,15 @@ def _when_outcome(
 
     A source with no value fails ``equals`` and ``in`` and passes
     ``notEquals`` and ``notIn``. It fails each :data:`WHEN_ORDERING`
-    operator, and so does a value that is not a number.
+    operator, and so does a value that is not a number. A value that fails
+    its integrity digest fails every operator.
     """
     params = body.get("params")
     unknown = False
     for cond in task.when:
         reason: str | None = None
         value: Any = None
+        damaged = False
         if cond.source == WHEN_PARAM:
             if isinstance(params, dict) and cond.name in params:
                 value = params[cond.name]
@@ -1366,6 +1375,7 @@ def _when_outcome(
                 continue
             if isinstance(value, NoXcomValue):
                 reason = value.reason
+                damaged = value.damaged
         ordering = WHEN_ORDERING.get(cond.op)
         if ordering is not None:
             number = None if reason is not None else _number(value)
@@ -1381,7 +1391,7 @@ def _when_outcome(
             found = reason is None and any(
                 _same_value(value, wanted) for wanted in cond.values
             )
-            holds = found == (cond.op in _WHEN_POSITIVE)
+            holds = not damaged and found == (cond.op in _WHEN_POSITIVE)
         if not holds:
             if reason is None:
                 reason = "the value is {}".format(_clip(env_text(value)))

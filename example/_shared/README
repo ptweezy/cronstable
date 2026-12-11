@@ -3,7 +3,9 @@ Shared helpers for the cluster demos
 
   gen-certs.sh         Mints a throwaway cluster CA + one leaf cert per node
                        into the demo's certs volume. Parameterized by env
-                       (NODES, CA_CN, PROJECT; see the script header). Used by
+                       (NODES, CA_CN, CERT_ALG, PROJECT; see the script
+                       header). The certificates are ECDSA P-384 unless
+                       CERT_ALG=mldsa87 asks for ML-DSA-87. Used by
                        the one-shot `certgen` service in example/cluster,
                        example/cluster-large, example/pulse-cluster and
                        example/grand-tour.

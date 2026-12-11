@@ -4709,6 +4709,15 @@ def _published(spec, params=None):
          "the value is not UTF-8 text"),
         (dag.XCOM_GONE, _x("pub", "rows", "equals", "x"),
          "the published value is no longer stored"),
+        # a value that fails its integrity digest fails every operator
+        (dag.XCOM_DAMAGED, _x("pub", "rows", "equals", "x"),
+         "the stored value fails its integrity check"),
+        (dag.XCOM_DAMAGED, _x("pub", "rows", "notEquals", "x"),
+         "the stored value fails its integrity check"),
+        (dag.XCOM_DAMAGED, _x("pub", "rows", "notIn", "x", "y"),
+         "the stored value fails its integrity check"),
+        (dag.XCOM_DAMAGED, _x("pub", "rows", "greaterThan", 0),
+         "the stored value fails its integrity check"),
     ],
 )
 def test_when_over_an_xcom_value(read, cond, detail):

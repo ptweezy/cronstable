@@ -37,6 +37,7 @@ from typing import Any
 
 import aiohttp
 
+from cronstable import tlsutil
 from cronstable.backends._common import (
     _SKEW_SECONDS,
     _UNKNOWN_HOLDER,
@@ -595,8 +596,10 @@ class EtcdBackend(StoreLeaseBackend):
         ctx = ssl.create_default_context(cafile=self._tls.get("ca") or None)
         cert, key = self._tls.get("cert"), self._tls.get("key")
         if cert and key:
-            ctx.load_cert_chain(cert, key)
-        return ctx
+            tlsutil.load_identity(
+                ctx, cert, key, "the etcd client certificate"
+            )
+        return tlsutil.apply_profile(ctx)
 
     @staticmethod
     def endpoint_is_https(endpoint: str) -> bool:
