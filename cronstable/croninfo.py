@@ -7,6 +7,11 @@ expression engine, so each interface produces consistent results. The TUI
 re-exports its existing public names, including
 ``cronstable.tui.describe_cron``.
 
+:func:`schedule_preview` combines the three into one payload for one
+expression. The daemon serves it as ``GET /schedule/preview``, the MCP
+server returns it from its schedule tools, and ``cronstable explain``
+prints it with no daemon running.
+
 Descriptions fall back to "Custom schedule" for invalid expressions so the
 TUI can display them while you type. The linter requires a valid expression
 and returns :class:`Finding` objects: ``warning`` for a probable mistake,
@@ -64,8 +69,10 @@ __all__ = [
     "next_fires",
     "pad2",
     "schedule_pressure",
+    "schedule_preview",
     "suggest_slot",
     "why_no_run",
+    "zone_from_name",
 ]
 
 
@@ -1092,6 +1099,105 @@ def _classify(
     if roundtrip.replace(tzinfo=None, fold=0) == civil:
         return "fold"
     return "gap"
+
+
+# ===================================================================
+#  the schedule preview
+# ===================================================================
+#: How many upcoming runs a schedule preview lists when its caller names
+#: no count.
+PREVIEW_COUNT_DEFAULT = 12
+#: Most upcoming runs a schedule preview lists per request.
+PREVIEW_COUNT_MAX = 60
+
+
+def zone_from_name(tz_name: str | None) -> datetime.tzinfo:
+    """An IANA zone name as a tzinfo (UTC when absent).
+
+    Raises ValueError for an unknown name. The message holds the
+    requested name and nothing from the lookup's own exception, whose
+    text can carry a zoneinfo filesystem path.
+    """
+    if not tz_name:
+        return datetime.UTC
+    # Imported at the point of use: the terminal dashboard imports this
+    # module at startup and needs zoneinfo only for a job that names a
+    # zone.
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError, OSError):
+        # ZoneInfo maps its key onto a filesystem path, so an over-long
+        # (ENAMETOOLONG) or otherwise unopenable key surfaces as OSError
+        # rather than ZoneInfoNotFoundError: still just an unknown name.
+        raise ValueError("unknown timezone: {}".format(tz_name)) from None
+
+
+def schedule_preview(
+    expr: str,
+    tz_name: str | None = None,
+    count: int = PREVIEW_COUNT_DEFAULT,
+    seed: str | None = None,
+) -> dict[str, Any]:
+    """Parse, describe, preview, and lint one schedule expression.
+
+    The payload of ``GET /schedule/preview``, the MCP schedule tools, and
+    ``cronstable explain --json``, computed by the same engine, describer,
+    and linter the scheduler runs, so a preview cannot disagree with the
+    daemon. Raises ValueError for an unknown timezone. ``seed`` is the
+    hash key for the ``H`` form; without it an ``H`` expression comes back
+    invalid.
+    """
+    zone = zone_from_name(tz_name)
+    text = (expr or "").strip()
+    payload: dict[str, Any] = {
+        "expression": text,
+        "timezone": str(zone),
+    }
+    if seed is not None:
+        payload["seed"] = seed
+    if text.lower() == "@reboot":
+        payload.update(
+            {
+                "valid": True,
+                "reboot": True,
+                "description": describe_cron(text),
+                "fires": [],
+                "never_fires": False,
+                "lint": [],
+            }
+        )
+        return payload
+    try:
+        tab = CronTab(text, hash_key=seed)
+    except (ValueError, KeyError) as err:
+        payload.update({"valid": False, "error": str(err)})
+        return payload
+    # the preview walk and the describer share `tab`, the parse of
+    # this text under `seed` above
+    fires = next_fires(text, count, tz=zone, hash_key=seed, tab=tab)
+    payload.update(
+        {
+            "valid": True,
+            "reboot": False,
+            "normalized": str(tab),
+            "description": describe_cron(text, hash_key=seed, tab=tab),
+            "fires": [when.isoformat() for when in fires],
+            "never_fires": not fires,
+            "lint": [
+                # the linter reparses deliberately: its tab branch
+                # lints the canonical spelling instead of the raw text
+                finding._asdict()
+                for finding in lint_schedule(
+                    text, timezone=zone, hash_key=seed
+                )
+            ],
+        }
+    )
+    if tab.resolved_differs:
+        payload["resolved"] = tab.resolved_source
+    return payload
 
 
 # ===================================================================

@@ -180,6 +180,9 @@ def open_page(
     The page exposes ``.log`` as a ``PageLog`` and ``.faults`` as ``Faults``.
     """
     context_kwargs.setdefault("viewport", {"width": 1440, "height": 1000})
+    # With no saved theme the page follows the system color scheme, and
+    # Playwright's default is light. The tests assume the dark default.
+    context_kwargs.setdefault("color_scheme", "dark")
     context = browser.new_context(**context_kwargs)
     context.set_default_timeout(TIMEOUT_MS)
     try:

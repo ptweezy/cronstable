@@ -264,6 +264,8 @@ def _run_into_a_closed_pipe(run, stderr=subprocess.PIPE):
         # the pair command's code, which goes to stdout as UTF-8
         "from cronstable import paircli\n"
         "sys.exit(main._exit_status(lambda: paircli._emit('code\\n')))",
+        # the explain command's answer, which does too
+        "sys.argv = ['cronstable', 'explain', '0 3 * * *']; main.main()",
     ],
 )
 def test_a_closed_pipe_leaves_one_line_on_stderr(run):
@@ -483,6 +485,29 @@ def test_pair_rejects_an_unknown_format(monkeypatch, capsys):
         main.main_loop(_loop())
     assert exc.value.code == 2
     assert "--format" in capsys.readouterr().err
+
+
+def test_explain_routes_to_explaincli(monkeypatch):
+    seen = {}
+
+    def fake_dispatch(args):
+        seen.update(vars(args))
+        return 4
+
+    monkeypatch.setattr("cronstable.explaincli.dispatch", fake_dispatch)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["cronstable", "explain", "0 3 * * 1-5", "--tz", "Asia/Tokyo"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main.main_loop(_loop())
+    assert exc.value.code == 4
+    assert seen["command"] == "explain"
+    # the expression stays one argument, spaces and all
+    assert (seen["expression"], seen["unquoted"]) == ("0 3 * * 1-5", [])
+    assert (seen["tz"], seen["count"]) == ("Asia/Tokyo", 12)
+    assert seen["seed"] is None and seen["json"] is False
 
 
 def test_first_run_without_arguments_shows_setup(
