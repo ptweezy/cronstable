@@ -973,7 +973,7 @@ _error_envelope_middleware.__middleware_version__ = 1  # type: ignore[attr-defin
 
 
 # Defense-in-depth security headers for the dashboard HTML document. The
-# page is fully self-contained (one inline <script>, inline styles, no
+# page is fully self-contained (inline scripts, inline styles, no
 # external assets) and only ever talks to its own origin, so this CSP is
 # deliberately strict:
 #   - 'unsafe-inline' for script/style is unavoidable (everything is inlined),

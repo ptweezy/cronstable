@@ -86,8 +86,9 @@ _PROBE = """
           /^\\s*javascript:/i.test(a.value)) bad.push("jsurl " + where(el));
     }
   }
+  // the page's own scripts: theme boot, logo engine, QR generator, app
   const scripts = document.querySelectorAll("script").length;
-  if (scripts !== 3) bad.push("script count " + scripts);
+  if (scripts !== 4) bad.push("script count " + scripts);
   return { xss: window.__xss === undefined ? null : window.__xss, bad };
 }
 """

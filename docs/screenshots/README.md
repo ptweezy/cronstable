@@ -151,6 +151,10 @@ Notes:
   `cronstable.zen`, `cronstable.theme`, ...); the context needs `bypass_csp: true`
   (the page CSP has no `unsafe-eval`) and `reduced_motion: "no-preference"`
   (headless Chromium otherwise suppresses the boot POST screen).
+* With no saved theme, the dashboard follows the system color scheme, and
+  headless Chromium reports a light one. The web targets save the `standard`
+  theme before the page loads (`PIN_THEME` in `capture.py`), so every still
+  starts on the dark default.
 * The header mark is a live pendulum simulation, so the still-capture scripts
   park it balanced at exact upright the moment it mounts (an init-script hook
   around `CronstableLogo.mountGlyph` — see `PARK_HOOK` in `capture.py`); every

@@ -404,21 +404,29 @@ def test_dashboard_theme_hues_match_the_cli_list():
 def test_dashboard_default_theme_matches_the_cli_default():
     """The dashboard's three default-hue literals equal DEFAULT_THEME_HUE.
 
-    The default hue is spelled out three times in the page (the <html>
-    attribute the browser paints before any script runs, the prefs object,
-    and themeParts()'s self-heal fallback) and once in Python. Nothing links
-    them, so a changed DEFAULT_THEME_HUE otherwise leaves first paint, a
-    fresh profile, and a garbage stored pref on the old hue. The demo page
-    inherits all three through the mirror rebuild.
+    The default hue is spelled out three times in the page and once in
+    Python. The <html> attribute is what the document carries until the
+    theme boot script runs. The prefs object holds it until boot replaces it
+    with the saved theme or the system-following one. That script's
+    DEFAULT_HUE names the hue of the system-following theme, which a fresh
+    profile gets, and of themeParts()'s self-heal fallback, which a garbage
+    stored pref gets. Nothing links the three, so a changed
+    DEFAULT_THEME_HUE otherwise leaves each of them on the old hue. The demo
+    page inherits all three through the mirror rebuild.
     """
     web = _read(WEB)
     sites = {
         "<html data-theme>": r'<html[^>]*\sdata-theme="([^"]*)"',
         "prefs.theme": r'const prefs = \{\s*theme: "([^"]*)"',
-        "themeParts fallback": (
-            r'THEME_HUES\.includes\(hue\) \? hue : "([^"]*)"'
-        ),
+        "DEFAULT_HUE": r'const DEFAULT_HUE = "([^"]*)"',
     }
+    # the fallback and the system-following theme read the constant, so
+    # neither spells a hue of its own
+    for use in (
+        "THEME_HUES.includes(hue) ? hue : DEFAULT_HUE",
+        'DEFAULT_HUE + (scheme && scheme.matches ? "-light" : "")',
+    ):
+        assert use in web, "%r not found in %s" % (use, WEB)
     for label, pattern in sites.items():
         m = re.search(pattern, web)
         assert m, "%s default-theme literal not found in %s" % (label, WEB)

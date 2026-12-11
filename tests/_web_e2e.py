@@ -178,8 +178,15 @@ def open_page(
     ``before_goto(page)`` runs before navigation so routes can intercept the
     first request. ``wait_rows`` waits for the first job row to render.
     The page exposes ``.log`` as a ``PageLog`` and ``.faults`` as ``Faults``.
+
+    Other keyword arguments go to ``browser.new_context``. The context
+    reports a dark system color scheme unless ``color_scheme`` says
+    otherwise: with no saved theme the page follows that preference, and
+    Playwright's own default is light. A page opened here with no ``theme``
+    preference therefore starts on the dark ``standard`` theme.
     """
     context_kwargs.setdefault("viewport", {"width": 1440, "height": 1000})
+    context_kwargs.setdefault("color_scheme", "dark")
     context = browser.new_context(**context_kwargs)
     context.set_default_timeout(TIMEOUT_MS)
     try:

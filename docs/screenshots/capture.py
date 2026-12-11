@@ -133,6 +133,15 @@ PARK_HOOK = (
     "L._render();window.__pendLogo=L;return L;};CL=v;}});})();"
 )
 
+# With no theme saved the page follows the system color scheme, and headless
+# Chromium reports a light one. The stills start on the standard dark theme,
+# so the web targets save it before the page's first script runs. A theme a
+# shot saves afterwards (fresh(), the settings picker) stays in place.
+PIN_THEME = (
+    "try{if(!localStorage.getItem('cronstable.theme'))"
+    "localStorage.setItem('cronstable.theme','\"standard\"');}catch(e){}"
+)
+
 
 def close_overlays(page):
     for _ in range(3):
@@ -321,6 +330,7 @@ def run_dashboard(shots_only):
             "try{if(!localStorage.getItem('cronstable.bootWant'))"
             "localStorage.setItem('cronstable.boot','false');"
             "localStorage.setItem('cronstable.zen','false');}catch(e){}"
+            + PIN_THEME
             # park the pendulum mark at exact upright (see PARK_HOOK)
             + PARK_HOOK
         )
@@ -1535,6 +1545,7 @@ def run_showcase(scenes_only):
             "try{if(!localStorage.getItem('cronstable.bootWant'))"
             "localStorage.setItem('cronstable.boot','false');"
             "localStorage.setItem('cronstable.zen','false');}catch(e){}"
+            + PIN_THEME
             # park the pendulum mark at exact upright at mount so every frame
             # is pixel-identical across themes/fonts (see PARK_HOOK)
             + PARK_HOOK
@@ -2489,6 +2500,7 @@ def run_logs():
         ctx.add_init_script(
             "try{localStorage.setItem('cronstable.boot','false');"
             "localStorage.setItem('cronstable.zen','false');}catch(e){}"
+            + PIN_THEME
             # park the pendulum mark at exact upright (see PARK_HOOK)
             + PARK_HOOK
         )
