@@ -405,14 +405,12 @@ def test_dashboard_default_theme_matches_the_cli_default():
     """The dashboard's three default-hue literals equal DEFAULT_THEME_HUE.
 
     The default hue is spelled out three times in the page and once in
-    Python. The <html> attribute is what the document carries until the
-    theme boot script runs. The prefs object holds it until boot replaces it
-    with the saved theme or the system-following one. That script's
-    DEFAULT_HUE names the hue of the system-following theme, which a fresh
-    profile gets, and of themeParts()'s self-heal fallback, which a garbage
-    stored pref gets. Nothing links the three, so a changed
-    DEFAULT_THEME_HUE otherwise leaves each of them on the old hue. The demo
-    page inherits all three through the mirror rebuild.
+    Python: in the <html> attribute, which the document carries until the
+    theme boot script runs; in the prefs object, until boot replaces it; and
+    in that script's DEFAULT_HUE, which a fresh profile and a garbage stored
+    pref get. Nothing links the three, so a changed DEFAULT_THEME_HUE
+    otherwise leaves each on the old hue. The demo page inherits all three
+    through the mirror rebuild.
     """
     web = _read(WEB)
     sites = {
