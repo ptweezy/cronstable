@@ -1118,20 +1118,8 @@ def test_native_i686_uses_patched_docker_before_containers(name, job, field):
         assert "ref" not in steps[0].get("with", {})
 
 
-@pytest.mark.parametrize("fail_setup", [False, True])
-@pytest.mark.parametrize(
-    "name,arch",
-    [
-        ("binaries-macos", "amd64"),
-        ("binaries-windows", "arm64"),
-        ("binaries-windows", "i686"),
-    ],
-)
-def test_source_crypto_setup_failure_skips_install(
-    tmp_path, name, arch, fail_setup
-):
-    if os.name == "nt" or shutil.which("bash") is None:
-        pytest.skip("POSIX shell harness for the CI bash steps")
+def source_crypto_block(name, arch):
+    """Return a matrix row and the cryptography block of its build step."""
     job = workflow()["jobs"][name]
     row = next(
         r for r in job["strategy"]["matrix"]["include"] if r["arch"] == arch
@@ -1146,6 +1134,24 @@ def test_source_crypto_setup_failure_skips_install(
         lambda match: str(row.get(match[1], "")),
         block,
     )
+    return row, block
+
+
+@pytest.mark.parametrize("fail_setup", [False, True])
+@pytest.mark.parametrize(
+    "name,arch",
+    [
+        ("binaries-macos", "amd64"),
+        ("binaries-windows", "arm64"),
+        ("binaries-windows", "i686"),
+    ],
+)
+def test_source_crypto_setup_failure_skips_install(
+    tmp_path, name, arch, fail_setup
+):
+    if os.name == "nt" or shutil.which("bash") is None:
+        pytest.skip("POSIX shell harness for the CI bash steps")
+    row, block = source_crypto_block(name, arch)
     for command in ("bootstrap-vcpkg.bat", "vcpkg"):
         path = tmp_path / command
         path.write_text("#!/bin/sh\nexit 0\n")
@@ -1183,6 +1189,81 @@ sh() {
         )
         assert f"TARGET:{row.get('pq_rust_target', 'native')}" in result.stdout
         assert "STATIC:1" in result.stdout
+
+
+# Homebrew builds no bottles for Intel macOS. There it compiles each formula
+# that a step installs, and each dependency that the image lacks.
+MACOS_FORMULAE = {"openssl@3", "libffi", "sqlite", "xz", "pkgconf"}
+
+
+def test_homebrew_installs_no_formula_that_builds_a_compiler():
+    # Homebrew's rust depends on llvm, and an LLVM build outlasts the job.
+    # Before adding a formula, check that its dependency tree holds no
+    # compiler.
+    installed = set()
+    for text in strings(list(workflow_jobs().values())):
+        for command in re.split(r"&&|\|\||[;\n]", text):
+            words = command.split()
+            while words and words[0] in ("if", "!"):
+                del words[0]
+            if words[:2] == ["brew", "install"]:
+                installed.update(words[2:])
+    assert installed == MACOS_FORMULAE
+
+
+@pytest.mark.parametrize("has_cargo", [True, False])
+def test_macos_source_crypto_builds_with_the_image_rust(tmp_path, has_cargo):
+    if os.name == "nt" or shutil.which("bash") is None:
+        pytest.skip("POSIX shell harness for the CI bash steps")
+    _, block = source_crypto_block("binaries-macos", "amd64")
+    # PATH is an empty directory, so the function is the only cargo.
+    prelude = """set -eu
+brew() {
+    echo "BREW:$*" >&2
+    [ "$1" != --prefix ] || echo /opt/openssl
+}
+sh() { echo "INSTALL:$* with ${OPENSSL_DIR:-no OpenSSL}"; }
+"""
+    if has_cargo:
+        prelude += "cargo() { :; }\n"
+    result = subprocess.run(
+        [shutil.which("bash"), "-c", prelude + block],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [
+        line[5:]
+        for line in result.stderr.splitlines()
+        if line.startswith("BREW:")
+    ]
+    if has_cargo:
+        assert calls == ["install openssl@3", "--prefix openssl@3"]
+        assert (
+            "INSTALL:pyinstaller/install_extra.sh cryptography @ soft "
+            "post-quantum push not bundled with /opt/openssl"
+        ) in result.stdout
+    else:
+        # No Rust means no build, so the row skips the OpenSSL compile too.
+        assert calls == []
+        assert "INSTALL:" not in result.stdout
+        assert "source-build toolchain setup failed" in result.stdout
+
+
+def test_every_macos_job_gives_its_runner_back():
+    # The account runs five macOS jobs at a time. With no timeout, a job
+    # whose step hangs holds one of those runners for six hours, and the
+    # macOS jobs of every other run wait behind it.
+    macos = {
+        job: body.get("timeout-minutes", DEFAULT_JOB_MINUTES)
+        for (path, job), body in workflow_jobs().items()
+        if "macos" in str(body.get("runs-on"))
+        or "macos" in str(body.get("strategy"))
+    }
+    assert {"tox", "nix", "binaries-macos"} <= set(macos)
+    assert max(macos.values()) <= 90, macos
 
 
 @pytest.mark.parametrize(

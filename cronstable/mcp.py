@@ -58,14 +58,17 @@ from cronstable.cron import (
     PAUSE_MAX_SECONDS,
     PAUSE_NOTE_MAX,
     PLAN_TOKEN_LENGTH,
-    PREVIEW_COUNT_MAX,
     RECOVERY_TASKS_MAX,
     WEB_ANON_REQUEST_KEY,
     WEB_TOKEN_REQUEST_KEY,
     ApiActionError,
     _load_index_bytes,
 )
-from cronstable.croninfo import PRESSURE_DEFAULT_HOURS, PRESSURE_MAX_HOURS
+from cronstable.croninfo import (
+    PRESSURE_DEFAULT_HOURS,
+    PRESSURE_MAX_HOURS,
+    PREVIEW_COUNT_MAX,
+)
 from cronstable.dagrun import (
     DAG_MAX_CATCHUP,
     REQUEST_ID_MAX,

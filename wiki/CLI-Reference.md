@@ -4,10 +4,11 @@ This page documents the `cronstable` command and every argument it accepts, the
 `cronstable state` administration subcommands, the job-facing state commands a
 running job uses (`state get|set|delete|keys`, `cursor`, `lock`, `artifact`,
 `idempotent`, `secret`, `xcom`), the `mcp`, `tui`, and `pair` client
-subcommands, the runtime model (foreground execution, signal handling, exit
-codes), and common invocations. Behavior is taken from
-`cronstable/__main__.py`, `cronstable/state_admin.py`, `cronstable/jobcli.py`,
-`cronstable/mcpcli.py`, `cronstable/tui.py`, and `cronstable/paircli.py`.
+subcommands, the `explain` subcommand, the runtime model (foreground
+execution, signal handling, exit codes), and common invocations. Behavior is
+taken from `cronstable/__main__.py`, `cronstable/state_admin.py`,
+`cronstable/jobcli.py`, `cronstable/mcpcli.py`, `cronstable/tui.py`,
+`cronstable/paircli.py`, and `cronstable/explaincli.py`.
 
 ## Synopsis
 
@@ -28,6 +29,7 @@ cronstable tui [--url URL] [--token TOKEN] [--token-env VAR] [--cacert PATH]
 cronstable pair [--url URL] [--token TOKEN] [--token-env VAR] [--cacert PATH]
                 [--client-cert PATH --client-key PATH] [--insecure]
                 [--public-url URL] [--name NAME] [--format qr|link|json]
+cronstable explain EXPR [--tz ZONE] [-n N] [--seed NAME] [--json]
 cronstable service install|remove|start|stop|reload|status|run [options]
 cronstable import-taskscheduler PATH... [-o FILE] [--timezone NAME]
 ```
@@ -49,6 +51,10 @@ prints the iOS app's pairing QR code. See the
 [`mcp` subcommand](#the-mcp-subcommand), the
 [`tui` subcommand](#the-tui-subcommand), and the
 [`pair` subcommand](#the-pair-subcommand).
+
+The `explain` subcommand describes one cron expression, lints it, and lists
+its next run times. It reads no configuration and needs no running daemon. See
+the [`explain` subcommand](#the-explain-subcommand).
 
 `cronstable` runs as a single foreground process. It does not daemonize, does not
 fork, and does not write a PID file. Diagnostics go to stdout/stderr through
@@ -79,10 +85,12 @@ route on any platform (see the [HTTP control API](HTTP-API)).
 The other command-line surfaces are the
 [`state` subcommand](#the-state-subcommand) described later, which administers
 the durable state store; the
-[job-facing state commands](#job-facing-state-commands) a running job uses; and
+[job-facing state commands](#job-facing-state-commands) a running job uses;
 the client subcommands [`mcp`](#the-mcp-subcommand),
 [`tui`](#the-tui-subcommand), and [`pair`](#the-pair-subcommand), which talk to
-a running daemon's web listener.
+a running daemon's web listener; and the
+[`explain` subcommand](#the-explain-subcommand), which explains a schedule
+expression with no daemon running.
 Job schedules, commands, environment, reporting, and the web API are
 configured entirely in YAML, not on the command line; see the
 [configuration reference](Configuration-Reference).
@@ -603,6 +611,63 @@ daemon graph. The code contains the token that the command presents, and
 the command chooses the address, and the terminal dashboard's panel. See
 [listener TLS](Listener-TLS#client-configuration) for the TLS flags.
 
+## The `explain` subcommand
+
+```
+cronstable explain EXPR [--tz ZONE] [-n N] [--seed NAME] [--json]
+```
+
+`cronstable explain` describes one cron expression, reports what the
+[schedule linter](Schedule-Linting) finds in it, and lists its next run times.
+It runs the same engine and linter as the scheduler, so its answer matches
+what a daemon does with the same expression. The command reads no
+configuration file and contacts no daemon, so it runs on any machine that has
+cronstable installed.
+
+```shell
+$ cronstable explain '0 0 13 * 5' -n 3
+Expression:  0 0 13 * 5
+Description: At 00:00, on the 13th, and only on Friday
+
+Lint:
+  warning [day-fields-both-restricted] dates must match both day-of-month and day-of-week ('0 0 13 * 5' means Friday the 13th). Classic Vixie cron accepts either field, so an imported schedule may run less often in cronstable
+
+Next runs (UTC):
+  2027-08-13T00:00:00+00:00  Fri
+  2028-10-13T00:00:00+00:00  Fri
+  2029-04-13T00:00:00+00:00  Fri
+```
+
+`EXPR` takes everything that a job's `schedule` string takes: five, six, or
+seven fields, nicknames such as `@daily` and `@reboot`, the
+[`H` forms](Hashed-Schedules), and the
+[business-day forms](Business-Day-Schedules). Quote the expression so that the
+shell passes it as one argument and leaves `*` alone. Each lint line shows the
+finding's level, its code in brackets, and its message.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--tz ZONE` | `UTC` | IANA time zone for the run times and for the linter's daylight saving time checks, such as `America/New_York`. A job's schedule runs in UTC unless the job sets `timezone` or `utc: false`, so pass the zone that the job uses. |
+| `-n N`, `--count N` | `12` | Number of upcoming runs to list, from `1` to `60`. The command raises a smaller value to `1` and lowers a larger one to `60`, as `GET /schedule/preview` does with `limit`. |
+| `--seed NAME` | none | Name of the job that uses the expression. `H` picks its values from a hash of the job's name, so the command needs the name to resolve an `H` expression. A DAG's schedule hashes `dag:<name>`, so pass that for a DAG. The output then shows the resolved expression on a `Resolved:` line. |
+| `--json` | off | Print, on one line, the JSON payload that [`GET /schedule/preview`](HTTP-API#get-schedulepreview) returns for the same expression, zone, count, and seed. |
+
+The exit status is `0` for an expression that cronstable accepts. Lint
+findings leave it at `0`, and so does a schedule with no future runs. The
+status is `1` for an expression that cronstable rejects and for an unknown
+time zone. The reason goes to stderr. For an `H` expression with no `--seed`,
+the reason names the option, and for an expression in another dialect it
+includes the conversion hint:
+
+```shell
+$ cronstable explain '0 */5 * * * ?'
+cronstable explain: invalid year field '?' (this looks like a 6-field Quartz expression (seconds first); here the 6th field is a year, so append a trailing '*' to read it as second minute hour day-of-month month day-of-week year)
+```
+
+With `--json`, a rejected expression also prints its payload, which holds
+`"valid": false` and the engine's reason in `error`. A usage error exits `2`.
+An expression that the shell splits into several arguments is a usage error.
+
 ## The `import-taskscheduler` subcommand
 
 ```
@@ -726,7 +791,7 @@ See [running on Windows](Running-on-Windows).
 | Code | Condition |
 | --- | --- |
 | `0` | Setup guidance for a bare invocation with no default configuration; `--version`, `--third-party-licenses`, or `--sealable-suites` printed; `--validate-config` succeeded; `--job-set-id` printed; `--help`; a `state` action succeeded; or normal shutdown after a signal. |
-| `1` | Configuration error (parse/schema/validation failure or unreadable configuration); a missing default path when arguments request configuration loading; an `init` refusal; a `state` action failed (see [`state` exit codes](#state-exit-codes)); or the reader of a command's output closed the pipe, as `head` does, which also prints `cronstable: cannot write the output` to stderr. |
+| `1` | Configuration error (parse/schema/validation failure or unreadable configuration); a missing default path when arguments request configuration loading; an `init` refusal; an expression or time zone that `cronstable explain` rejects; a `state` action failed (see [`state` exit codes](#state-exit-codes)); or the reader of a command's output closed the pipe, as `head` does, which also prints `cronstable: cannot write the output` to stderr. |
 | `2` | Usage error (argparse builtin): unknown option or missing required option (such as `state backup` without `-o`); an invalid `--log-level` value; a `--timeout` that `cronstable mcp` or `cronstable lock` refuses; `cronstable state` invoked with no action; or a `--` separator in any invocation other than `lock run` (see [`lock`](#lock-acquirereleaserun-distributed-mutexsemaphore)). |
 
 ## Examples
@@ -772,6 +837,13 @@ Print the version:
 
 ```shell
 cronstable --version
+```
+
+Check a schedule expression in the job's time zone before it goes into a
+configuration:
+
+```shell
+cronstable explain '0 9 * * 1-5' --tz America/New_York
 ```
 
 Back up the durable state store defined by a configuration (the `-c` may

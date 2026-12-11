@@ -108,20 +108,23 @@ def _add_state_subcommands(parser: argparse.ArgumentParser) -> None:
     # lock/artifact/idempotent/secret) are their own top-level commands. Both
     # are thin clients of the daemon's loopback endpoint.
     #
-    # These (and `mcp` / `tui` / `pair`) register from cronstable._cliargs,
-    # a stdlib-only leaf, keeping cronstable.jobcli, cronstable.mcpcli,
-    # cronstable.tui, and cronstable.paircli out of the parser-build import
-    # graph. Importing tui runs its module body and pulls unicodedata's C
-    # table (~50ms), and jobcli pulls urllib.request/ssl/email (~27ms);
-    # every job-spawned client (`state get`, `lock`, `xcom pull`), the
-    # daemon, and `--version` build this parser first. The implementation
-    # modules are imported inside their dispatch branches in main_loop
+    # These (and `mcp` / `tui` / `pair` / `explain`) register from
+    # cronstable._cliargs, a stdlib-only leaf, keeping cronstable.jobcli,
+    # cronstable.mcpcli, cronstable.tui, cronstable.paircli, and
+    # cronstable.explaincli out of the parser-build import graph. Importing
+    # tui runs its module body and pulls unicodedata's C table (~50ms),
+    # jobcli pulls urllib.request/ssl/email (~27ms), and explaincli pulls
+    # the cron engine and cronstable.webclient (~23ms); every job-spawned
+    # client (`state get`, `lock`, `xcom pull`), the daemon, and `--version`
+    # build this parser first. The implementation modules are imported
+    # inside their dispatch branches in main_loop and _dispatch_surface
     # (tested by tests/test_cli_stubs.py).
     _cliargs.add_state_job_actions(actions)
     _cliargs.add_job_commands(sub)
     _cliargs.add_mcp_command(sub)
     _cliargs.add_tui_command(sub)
     _cliargs.add_pair_command(sub)
+    _cliargs.add_explain_command(sub)
     _cliargs.add_service_command(sub)
     _cliargs.add_import_taskscheduler_command(sub)
     _add_init_command(sub)
@@ -418,6 +421,46 @@ def _print_build_facts(args) -> None:
         sys.exit(0)
 
 
+def _dispatch_surface(command: str | None, args: argparse.Namespace) -> None:
+    """Run ``mcp``, ``tui``, ``pair``, or ``explain``, then exit.
+
+    Returns for any other command. None of the four reads the configuration
+    or imports the scheduler, so they run before the configuration-not-found
+    guard in :func:`main_loop`. Each implementation is imported in its own
+    branch, so a command loads its own module and none of the others.
+    """
+    if command == "mcp":
+        # the MCP stdio bridge: a thin stdlib client of the running daemon,
+        # like the job-facing subcommands, so it never imports Cron/aiohttp.
+        from cronstable import mcpcli
+
+        sys.exit(mcpcli.dispatch(args))
+
+    if command == "tui":
+        # the terminal dashboard: a client of the running daemon's web
+        # listener, dispatched before the Cron import in main_loop so its
+        # startup pays for aiohttp only (inside cronstable.tui), never the
+        # daemon graph.
+        from cronstable import tui
+
+        sys.exit(tui.dispatch(args))
+
+    if command == "pair":
+        # the pairing QR code: another stdlib client of the running daemon,
+        # so it never imports Cron/aiohttp either.
+        from cronstable import paircli
+
+        sys.exit(paircli.dispatch(args))
+
+    if command == "explain":
+        # one expression, explained by the scheduler's own engine. The
+        # command reaches no daemon and takes the engine from
+        # cronstable.croninfo, so it never imports Cron/aiohttp either.
+        from cronstable import explaincli
+
+        sys.exit(explaincli.dispatch(args))
+
+
 def main_loop(loop=None):
     """Parse argv, dispatch, and (for the daemon) run the scheduler.
 
@@ -541,28 +584,7 @@ def main_loop(loop=None):
 
         sys.exit(jobcli.dispatch(args))
 
-    if command == "mcp":
-        # the MCP stdio bridge: a thin stdlib client of the running daemon,
-        # like the job-facing subcommands, so it never imports Cron/aiohttp.
-        from cronstable import mcpcli
-
-        sys.exit(mcpcli.dispatch(args))
-
-    if command == "tui":
-        # the terminal dashboard: a client of the running daemon's web
-        # listener, dispatched before the Cron import below so its startup
-        # pays for aiohttp only (inside cronstable.tui), never the daemon
-        # graph.
-        from cronstable import tui
-
-        sys.exit(tui.dispatch(args))
-
-    if command == "pair":
-        # the pairing QR code: another stdlib client of the running daemon,
-        # so it never imports Cron/aiohttp either.
-        from cronstable import paircli
-
-        sys.exit(paircli.dispatch(args))
+    _dispatch_surface(command, args)
 
     if command == "init":
         sys.exit(_run_init(args))
