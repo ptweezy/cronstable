@@ -4516,6 +4516,19 @@ def test_render_sandbox_hashed_and_empty(tmp_path):
     assert "schedule preview" in body
 
 
+def test_render_sandbox_reads_midnight_as_daily(tmp_path):
+    # the sandbox runs the daemon's engine and describer, so the @midnight
+    # nickname gets the @daily sentence and six upcoming midnights
+    app = _bare_app(tmp_path)
+    paint = _paint(app)
+    app.inputs["sandbox"] = "@midnight"
+    body = _txt(app.render_sandbox(paint, 110, 40))
+    assert "Every day at midnight" in body
+    assert "Custom schedule" not in body
+    assert "upcoming runs (UTC):" in body
+    assert body.count(" 00:00:00") == 6
+
+
 def test_render_timeline_blast_and_empty(tmp_path):
     app = _bare_app(tmp_path)
     paint = _paint(app)

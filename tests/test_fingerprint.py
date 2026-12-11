@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from cronstable.config import parse_config_string
+from cronstable.config import parse_config_string, parse_crontab_string
 from cronstable.fingerprint import (
     _SECRET_PLACEHOLDER,
     SCHEME_VERSION,
@@ -26,6 +26,10 @@ def _jobs(yaml: str):
 
 def _id(yaml: str) -> str:
     return job_set_id(_jobs(yaml))
+
+
+def _crontab_jobs(text: str):
+    return parse_crontab_string(text, "legacy.crontab").jobs
 
 
 ALPHA = """
@@ -114,6 +118,82 @@ def test_inline_default_retry_block_matches_inherited():
     assert _id(bare) == _id(full_retry)
 
 
+# every failsWhen and retry key at the value the partial blocks in the two
+# tests below leave a job with
+_SPELLED_OUT_BLOCKS = (
+    "    failsWhen:\n"
+    "      producesStdout: false\n"
+    "      producesStderr: false\n"
+    "      nonzeroReturn: true\n"
+    "      always: true\n"
+    "    onFailure:\n"
+    "      retry:\n"
+    "        maximumRetries: 3\n"
+    "        initialDelay: 5\n"
+    "        maximumDelay: 300\n"
+    "        backoffMultiplier: 2\n"
+)
+
+
+def test_partial_blocks_match_the_same_blocks_spelled_out():
+    # a partial failsWhen or retry block takes its other keys from
+    # DEFAULT_CONFIG, where the retry delays are ints; written inline they
+    # parse to floats
+    partial = job_yaml(
+        "a",
+        extra=(
+            "    failsWhen:\n"
+            "      producesStderr: false\n"
+            "      always: true\n"
+            "    onFailure:\n"
+            "      retry:\n"
+            "        maximumRetries: 3\n"
+            "        initialDelay: 5\n"
+        ),
+    )
+    spelled_out = job_yaml("a", extra=_SPELLED_OUT_BLOCKS)
+    assert _id(partial) == _id(spelled_out)
+    (partial_job,) = _jobs(partial)
+    (spelled_out_job,) = _jobs(spelled_out)
+    assert job_digest(partial_job) == job_digest(spelled_out_job)
+    # the blocks are part of the id
+    assert _id(partial) != _id(job_yaml("a"))
+
+
+def test_partial_blocks_split_between_defaults_and_job_match_spelled_out():
+    split = """
+defaults:
+  failsWhen:
+    producesStderr: false
+  onFailure:
+    retry:
+      maximumRetries: 3
+jobs:
+  - name: a
+    command: echo a
+    schedule: "* * * * *"
+    failsWhen:
+      always: true
+    onFailure:
+      retry:
+        initialDelay: 5
+"""
+    assert _id(split) == _id(job_yaml("a", extra=_SPELLED_OUT_BLOCKS))
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "    failsWhen:\n      producesStderr: true\n",
+        "    onFailure:\n      retry:\n        maximumRetries: 0\n",
+        "    onFailure:\n      retry:\n        maximumDelay: 300\n",
+    ],
+    ids=["failsWhen", "retry-int", "retry-float"],
+)
+def test_partial_block_restating_a_default_keeps_the_id(block):
+    assert _id(job_yaml("a", extra=block)) == _id(job_yaml("a"))
+
+
 def test_fractional_float_is_preserved():
     # normalization must only collapse whole-number floats, not lose precision
     half = job_yaml("a", extra="    killTimeout: 0.5\n")
@@ -195,6 +275,115 @@ jobs:
       year: "2030"
 """
     assert _id(as_string) == _id(as_object)
+
+
+def test_midnight_nickname_shares_the_daily_identity():
+    # @midnight and @daily spell one schedule, and a crontab's @midnight
+    # entry reaches the job as @daily.  A YAML job written either way is
+    # the same job: one job-set ID for the cluster's drift check, one
+    # digest for the retry ladders and @reboot markers keyed by it.
+    midnight = _jobs(job_yaml("a", schedule="@midnight"))
+    daily = _jobs(job_yaml("a", schedule="@daily"))
+    assert midnight[0].schedule_unparsed == "@midnight"
+    assert canonical_job(midnight[0])["schedule"] == "@daily"
+    assert canonical_job(midnight[0]) == canonical_job(daily[0])
+    assert job_digest(midnight[0]) == job_digest(daily[0])
+    assert job_set_id(midnight) == job_set_id(daily)
+    # stray spacing collapses first, as for every schedule string
+    assert _id(job_yaml("a", schedule="  @midnight ")) == job_set_id(daily)
+
+
+def test_midnight_identity_covers_the_exact_nickname_only():
+    # The identity hashes a schedule string as written, and @midnight is
+    # the one synonym it folds.  Every other spelling of the daily schedule
+    # keeps its own identity, @MIDNIGHT exactly like @DAILY.
+    daily = _id(job_yaml("a", schedule="@daily"))
+    seen = {daily}
+    for spelling in ("@MIDNIGHT", "@Midnight", "@DAILY", "0 0 * * *"):
+        jobs = _jobs(job_yaml("a", schedule=spelling))
+        assert canonical_job(jobs[0])["schedule"] == spelling
+        assert job_set_id(jobs) not in seen, spelling
+        seen.add(job_set_id(jobs))
+
+
+def test_crontab_midnight_entry_shares_the_daily_identity():
+    # the same holds for a classic crontab on every platform: the @midnight
+    # entry and the entry written @daily are one job
+    midnight = _crontab_jobs("@midnight /usr/local/bin/rotate-logs\n")
+    daily = _crontab_jobs("@daily /usr/local/bin/rotate-logs\n")
+    assert canonical_job(midnight[0])["schedule"] == "@daily"
+    assert canonical_job(midnight[0]) == canonical_job(daily[0])
+    assert job_digest(midnight[0]) == job_digest(daily[0])
+    assert job_set_id(midnight) == job_set_id(daily)
+
+
+# The identity a deployed crontab's @midnight entry has.  Cluster peers
+# compare the job-set ID, and pending retries and @reboot markers are keyed
+# by the job digest, so a change to either literal repoints live state:
+# treat one as a bug, like the goldens below.  POSIX reference values (the
+# fingerprint is platform-scoped, and a crontab's SHELL=/bin/sh line is a
+# load error on Windows).
+CRONTAB_MIDNIGHT = "SHELL=/bin/sh\n@midnight /usr/local/bin/rotate-logs\n"
+CRONTAB_MIDNIGHT_JOB_SET_ID = (
+    "v1:ef819609e349ba564dd658163f27007b078b17f6ea55f7e62db35845bd647412"
+)
+CRONTAB_MIDNIGHT_DIGEST = (
+    "a899fe89adf5bcffd6129d5c2b1fef598656bf9157e552aefbe664f1ecdd33b5"
+)
+
+
+@pytest.mark.skipif(
+    IS_WINDOWS, reason="golden digest is the POSIX reference (platform-scoped)"
+)
+def test_crontab_midnight_entry_golden_value():
+    jobs = _crontab_jobs(CRONTAB_MIDNIGHT)
+    assert job_set_id(jobs) == CRONTAB_MIDNIGHT_JOB_SET_ID
+    assert job_digest(jobs[0]) == CRONTAB_MIDNIGHT_DIGEST
+
+
+def test_reboot_nickname_identity_ignores_spacing_and_keeps_letter_case():
+    # The identity hashes a schedule string as written, with its whitespace
+    # collapsed, and the reboot nickname follows that rule like every other
+    # schedule: spacing around it leaves the identity alone, and another
+    # letter case is another identity, the way @DAILY differs from @daily.
+    reboot = _jobs(job_yaml("a", schedule="@reboot"))
+    for spaced in (" @reboot", "@reboot ", "  @reboot  ", "\t@reboot\t"):
+        jobs = _jobs(job_yaml("a", schedule=spaced))
+        assert jobs[0].schedule == "@reboot", spaced
+        assert canonical_job(jobs[0])["schedule"] == "@reboot"
+        assert job_digest(jobs[0]) == job_digest(reboot[0]), spaced
+        assert job_set_id(jobs) == job_set_id(reboot), spaced
+    seen = {job_set_id(reboot)}
+    for spelling in ("@REBOOT", "@Reboot", "@rEbOoT"):
+        jobs = _jobs(job_yaml("a", schedule=spelling))
+        # one schedule for the scheduler, one identity per spelling
+        assert jobs[0].schedule == "@reboot", spelling
+        assert canonical_job(jobs[0])["schedule"] == spelling
+        assert job_digest(jobs[0]) != job_digest(reboot[0]), spelling
+        assert job_set_id(jobs) not in seen, spelling
+        seen.add(job_set_id(jobs))
+        # spacing collapses for these spellings too
+        spaced = job_yaml("a", schedule=" " + spelling + " ")
+        assert _id(spaced) == job_set_id(jobs), spelling
+
+
+def test_crontab_nickname_identity_ignores_letter_case():
+    # the crontab loader hands a nickname to the job in lowercase, so an
+    # entry written @REBOOT is the job that the @reboot entry makes
+    reboot = _crontab_jobs("@reboot /usr/local/bin/warm-cache\n")
+    for spelling in ("@REBOOT", "@Reboot"):
+        jobs = _crontab_jobs(spelling + " /usr/local/bin/warm-cache\n")
+        assert canonical_job(jobs[0])["schedule"] == "@reboot"
+        assert canonical_job(jobs[0]) == canonical_job(reboot[0])
+        assert job_digest(jobs[0]) == job_digest(reboot[0]), spelling
+        assert job_set_id(jobs) == job_set_id(reboot), spelling
+    # the same holds for the nicknames that have a timetable
+    daily = _crontab_jobs("@daily /usr/local/bin/rotate-logs\n")
+    for spelling in ("@DAILY", "@Daily", "@MIDNIGHT"):
+        jobs = _crontab_jobs(spelling + " /usr/local/bin/rotate-logs\n")
+        assert canonical_job(jobs[0])["schedule"] == "@daily"
+        assert job_digest(jobs[0]) == job_digest(daily[0]), spelling
+        assert job_set_id(jobs) == job_set_id(daily), spelling
 
 
 def test_environment_order_independent():
@@ -636,6 +825,50 @@ def test_equivalent_resource_limit_spellings_share_an_identity(body):
     assert _id(_limits_yaml(body)) == _id(
         _limits_yaml("      cpu: 1\n      memory: 512M\n")
     )
+
+
+def _exit_codes_yaml(*codes):
+    return job_yaml(
+        "a",
+        extra="    successExitCodes:\n"
+        + "".join("      - {}\n".format(code) for code in codes),
+    )
+
+
+def test_success_exit_codes_enter_identity_only_when_set():
+    # The codes decide which runs fail, so replicas that disagree on them
+    # show as drift, like failsWhen.
+    plain = job_yaml("a")
+    accepting = _exit_codes_yaml(0, 1)
+    (job,) = _jobs(accepting)
+    assert canonical_job(job)["successExitCodes"] == [0, 1]
+    (plain_job,) = _jobs(plain)
+    assert "successExitCodes" not in canonical_job(plain_job)
+    assert _id(accepting) != _id(plain)
+    # every code is identity, and so is a list that leaves 0 out
+    ids = [
+        _id(plain),
+        _id(accepting),
+        _id(_exit_codes_yaml(0, 2)),
+        _id(_exit_codes_yaml(1)),
+    ]
+    assert len(set(ids)) == 4
+
+    # But only when set. Writing the default list longhand hashes the same
+    # as saying nothing, so a job that sets no list keeps its digest.
+    assert _id(_exit_codes_yaml(0)) == _id(plain)
+    assert job_digest(_jobs(_exit_codes_yaml(0))[0]) == job_digest(plain_job)
+
+
+def test_equivalent_success_exit_code_spellings_share_an_identity():
+    accepting = _exit_codes_yaml(0, 1)
+    # the order of the codes and a repeated code are spelling
+    assert _id(_exit_codes_yaml(1, 0, 1)) == _id(accepting)
+    # and so is where the list is written
+    via_defaults = (
+        "\ndefaults:\n  successExitCodes:\n    - 0\n    - 1" + job_yaml("a")
+    )
+    assert _id(via_defaults) == _id(accepting)
 
 
 _IDENTITY_BASE = job_yaml(

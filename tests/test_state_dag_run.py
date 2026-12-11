@@ -4091,7 +4091,8 @@ async def test_a_task_reads_the_logical_date_of_its_run(tmp_path, dag_cron):
     script = (
         "import os\n"
         "date = os.environ['CRONSTABLE_DAG_LOGICAL_DATE']\n"
-        "open({!r}, 'a').write(date + '\\n')\n".format(str(out))
+        "with open({!r}, 'a') as f:\n"
+        "    f.write(date + '\\n')\n".format(str(out))
     )
     _set_cmd(cron, "ld", "a", [_PY, "-c", script])
     res = await cron._dag.backfill(
@@ -7657,6 +7658,84 @@ async def test_a_queued_skip_completion_is_retried_as_a_skip(
 
 
 # ===========================================================================
+# successExitCodes: the exit codes that end a task as a success
+# ===========================================================================
+
+_ACCEPTS_ONE = """
+dags:
+  - name: sync
+    tasks:
+      - id: copy
+        command: 'x'
+        successExitCodes:
+          - 0
+          - 1
+      - id: report
+        command: 'x'
+        dependsOn:
+          - copy
+"""
+
+
+async def _accepts_one_cron(dag_cron, copy):
+    cron = await dag_cron(_ACCEPTS_ONE)
+    _set_cmd(cron, "sync", "copy", copy)
+    _set_cmd(cron, "sync", "report", _OK)
+    return cron
+
+
+async def test_a_listed_exit_code_ends_the_task_as_a_success(
+    tmp_path, dag_cron
+):
+    cron = await _accepts_one_cron(dag_cron, _exit(1))
+    run_key = (await cron._dag.trigger("sync"))["runKey"]
+    body = await _drive(cron, "sync", run_key)
+    assert body["state"] == dag.SUCCESS
+    assert _states(body) == {"copy": dag.SUCCESS, "report": dag.SUCCESS}
+    copy = body["tasks"]["copy"]
+    # the entry keeps the code that the command returned
+    assert copy["exitCode"] == 1
+    assert copy["failReason"] is None
+    assert "skipReason" not in copy
+
+
+async def test_an_exit_code_off_the_list_fails_the_task(tmp_path, dag_cron):
+    cron = await _accepts_one_cron(dag_cron, _exit(2))
+    run_key = (await cron._dag.trigger("sync"))["runKey"]
+    body = await _drive(cron, "sync", run_key)
+    assert body["state"] == dag.FAILED
+    assert _states(body) == {
+        "copy": dag.FAILED,
+        "report": dag.UPSTREAM_FAILED,
+    }
+    copy = body["tasks"]["copy"]
+    assert copy["exitCode"] == 2
+    assert copy["failReason"] == (
+        "command exited with code 2 (successExitCodes accepts 0, 1)"
+    )
+
+
+async def test_a_task_inherits_the_success_exit_codes_of_defaults(
+    tmp_path, dag_cron
+):
+    yaml = (
+        "defaults:\n  successExitCodes:\n    - 0\n    - 3\n"
+        + _LINEAR
+        + "        successExitCodes:\n          - 0\n"
+    )
+    cron = await dag_cron(yaml)
+    # `a` takes the list from defaults; `b` replaces it with its own
+    _set_cmd(cron, "lin", "a", _exit(3))
+    _set_cmd(cron, "lin", "b", _exit(3))
+    run_key = (await cron._dag.trigger("lin"))["runKey"]
+    body = await _drive(cron, "lin", run_key)
+    assert _states(body) == {"a": dag.SUCCESS, "b": dag.FAILED}
+    assert body["tasks"]["a"]["exitCode"] == 3
+    assert body["tasks"]["b"]["failReason"] == "command exited with code 3"
+    assert body["state"] == dag.FAILED
+
+
+# ===========================================================================
 # when: conditions over parameters and XCom, with real task processes
 # ===========================================================================
 
@@ -8213,7 +8292,11 @@ async def test_a_lease_that_lapses_during_a_condition_read_starts_no_task(
     # `incremental` compares, so its lease runs out, and node B on another
     # host adopts the run
     marker = tmp_path / "incremental-ran"
-    ran = [_PY, "-c", "open(r'{}', 'a').write('x')".format(marker)]
+    ran = [
+        _PY,
+        "-c",
+        "with open(r'{}', 'a') as f: f.write('x')".format(marker),
+    ]
     a = await _when_cron(dag_cron, tmp_path, b"12\n")
     b = await _when_cron(dag_cron, tmp_path, b"12\n")
     b._state_host = "other-host"
@@ -8376,7 +8459,7 @@ async def test_a_lease_that_lapses_during_recovery_preparation_starts_no_task(
     ran = [
         _PY,
         "-c",
-        "open(r'{}').close(); open(r'{}', 'a').write('x')".format(
+        "open(r'{}').close()\nwith open(r'{}', 'a') as f: f.write('x')".format(
             fixed, marker
         ),
     ]

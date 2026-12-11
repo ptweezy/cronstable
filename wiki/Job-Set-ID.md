@@ -40,8 +40,15 @@ these properties:
 * **Equivalent schedule spellings match.** The `minute:`/`hour:` object form
   collapses to the same crontab line as the equivalent string form, and runs of
   whitespace in a string schedule are collapsed, so a reformatted crontab line
-  fingerprints the same (see
-  [schedules and time zones](Schedules-and-Timezones)).
+  fingerprints the same. The `@midnight` nickname fingerprints as its synonym
+  `@daily` (see [schedules and time zones](Schedules-and-Timezones)).
+* **A string schedule keeps its letter case.** A job written `@REBOOT` and a
+  job written `@reboot` run the same way and have different ids. The same
+  holds for `@DAILY` and `@daily`, and for a weekday written `MON` or `mon`.
+  Whitespace around a nickname is collapsed like any other, so `" @reboot "`
+  matches `@reboot`. A [classic crontab](Classic-Crontabs) entry takes its
+  nickname in lowercase, so the letter case of a crontab nickname leaves the
+  id unchanged.
 * **`user` / `group` are fingerprinted as configured** (for example,
   `www-data`), not as the resolved numeric uid/gid, which can differ host to
   host.
@@ -54,6 +61,9 @@ these properties:
   * The effective scheduling time zone: the resolved `utc` / `timezone` frame,
     so behaviorally identical spellings match.
   * `enabled`, `onlyIfLastSucceeded`, `failsWhen`.
+  * `successExitCodes` when the list differs from the default: the codes
+    in ascending order with each one counted once, so two spellings of one
+    set of codes match.
   * `onFailure` / `onPermanentFailure` / `onSuccess`, including the retry and
     reporting policy, with secret values redacted.
   * The sorted *names* of `environment` variables.

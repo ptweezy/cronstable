@@ -7,11 +7,14 @@ crontab import, or Task Scheduler conversion would stop the operation.
 Round-trip tests check that converted Task XML loads as configuration,
 JSON retains its values through the storage API, and folded calendar lines
 unfold unchanged. Redaction tests check that inserted secrets are removed.
+An agreement test checks that a job's ``schedule`` and the schedule preview
+give one answer for the same text.
 """
 
 import datetime
 import json
 import re
+from functools import lru_cache
 from xml.sax.saxutils import escape as xml_escape
 
 import pytest
@@ -19,7 +22,14 @@ from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
 from cronstable import _json, ical, taskxml
-from cronstable.config import ConfigError, parse_config_string
+from cronstable.config import (
+    DEFAULT_CONFIG,
+    ConfigError,
+    JobConfig,
+    mergedicts,
+    parse_config_string,
+)
+from cronstable.cron import Cron
 from cronstable.cronexpr import CronTab
 from cronstable.crontabs import CrontabError, parse_crontab
 from cronstable.redact import REDACTED, redact_lines, redact_secrets
@@ -160,6 +170,75 @@ def test_config_junk_raises_only_config_error(data):
         parse_config_string(data, "junk.yaml")
     except ConfigError:
         pass
+
+
+# --- a job's schedule and the schedule preview -------------------------------
+
+#: whitespace that ``str.strip`` removes, ASCII and beyond
+_BLANKS = st.text(
+    alphabet=" \t\n\r\x0b\x0c\x1c\x85\xa0\u2003\u3000", max_size=3
+)
+
+
+@st.composite
+def _nickname_like(draw):
+    """A nickname in a random letter case inside random blanks, sometimes
+    one edit away from the nickname."""
+    word = "".join(
+        char.upper() if draw(st.booleans()) else char
+        for char in draw(
+            st.sampled_from(("@reboot", "@reboot", "@daily", "@midnight"))
+        )
+    )
+    if draw(st.integers(0, 3)) == 0:
+        at = draw(st.integers(0, len(word)))
+        edit = draw(st.sampled_from(("", " ", "@", "s", "\u212a")))
+        word = word[:at] + edit + word[at + draw(st.integers(0, 1)) :]
+    return draw(_BLANKS) + word + draw(_BLANKS)
+
+
+@lru_cache(maxsize=None)
+def _preview_daemon():
+    return Cron(None, config_yaml=_VALID_CONFIG)
+
+
+@slow
+@given(
+    st.one_of(_nickname_like(), junk_text, cron_expressions(hashed=True))
+)
+@example("@reboot")
+@example("@REBOOT")
+@example(" @Reboot\n")
+@example("@reboot now")
+@example("@ reboot")
+@example("\xa0@rEbOoT\u3000")
+@example("@DAILY")
+@example("")
+def test_a_job_and_the_schedule_preview_read_a_schedule_alike(text):
+    # Whatever the text, a job's ``schedule`` and the schedule preview
+    # give one answer: both reject it for the engine's reason, both call
+    # it the reboot nickname, or both parse it to the same schedule.  The
+    # preview takes the job's name as its seed, so ``H`` items agree too.
+    preview = _preview_daemon().schedule_preview_payload(text, seed="t")
+    try:
+        job = JobConfig(
+            mergedicts(
+                DEFAULT_CONFIG,
+                {"name": "t", "command": "true", "schedule": text},
+            )
+        )
+    except ConfigError as err:
+        assert preview["valid"] is False
+        assert preview["error"] in str(err)
+        return
+    assert preview["valid"] is True
+    if preview["reboot"]:
+        assert type(job.schedule) is str
+        assert job.schedule == "@reboot"
+        assert text.strip().lower() == "@reboot"
+    else:
+        assert isinstance(job.schedule, CronTab)
+        assert preview["normalized"] == str(job.schedule)
 
 
 # --- Task Scheduler XML import ----------------------------------------------
@@ -410,6 +489,7 @@ _KEY = st.sampled_from(
 @example('password: "abc" and more text')
 @example('AWS_SECRET_ACCESS_KEY="not-"-real-secret-123"')
 @example("lis://password:on�}passwo@d@Z\x1elo")
+@example("AKIAIOSFODNN7EXAMPLEnectinIdb+srv://:h@")
 def test_redaction_is_total_and_stable(text):
     once = redact_secrets(text)
     assert isinstance(once, str)

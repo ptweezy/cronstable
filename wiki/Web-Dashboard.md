@@ -82,7 +82,7 @@ Each row shows:
 | **Job** | The job `name` and its command. |
 | **Owner** | *(cluster only, under [`distribution: spread`](Clustering-and-Leader-Election#distribution-one-leader-or-spread-the-load))* the node that currently **owns** the job. The dashboard highlights, in the accent color, the jobs owned by the node you're viewing, so you can see which work lands here. `EveryNode` jobs read **all nodes**, and a `Leader` job with no quorum reads **no quorum**. The column is hidden entirely outside spread mode. Sortable, so you can group jobs by node. |
 | **Schedule** | The raw schedule string; hover it for a plain-English reading. |
-| **Last run** | How long ago the last run finished (kept fresh every second) and an exit-code badge. |
+| **Last run** | How long ago the last run finished (kept fresh every second) and an exit-code badge. The badge is green for code `0` and for a nonzero code that the run succeeded with (see [success exit codes](Failure-Detection-and-Retries#success-exit-codes)), and red for any other code. |
 | **Took** | The last run's duration. |
 | **Next** | A live countdown to the next scheduled run (`—` while running, paused, or disabled). |
 | **Trend** | A **sparkline** of recent runs: one bar per run, height by duration, colored by outcome (pause-skipped slots paint neutral, not green). |

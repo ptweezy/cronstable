@@ -1,6 +1,6 @@
 # Failure detection and retries
 
-This page describes how cronstable decides whether a job run failed (`failsWhen`), the exact precedence order of failure reasons, the retry mechanism with exponential backoff (`onFailure.retry`), and when each of the three report hooks (`onFailure`, `onPermanentFailure`, `onSuccess`) fires.
+This page describes how cronstable decides whether a job run failed (`failsWhen` and `successExitCodes`), the exact precedence order of failure reasons, the retry mechanism with exponential backoff (`onFailure.retry`), and when each of the three report hooks (`onFailure`, `onPermanentFailure`, `onSuccess`) fires.
 
 ## Overview
 
@@ -16,14 +16,52 @@ A failure triggers `onFailure` reporting. If a retry is configured and not yet e
 | --- | --- | --- | --- |
 | `producesStdout` | Bool | `false` | If true, any captured standard output marks the run as failed. |
 | `producesStderr` | Bool | `true` | If true, any captured standard error marks the run as failed. |
-| `nonzeroReturn` | Bool | `true` | If true, an exit code other than `0` marks the run as failed. |
+| `nonzeroReturn` | Bool | `true` | If true, an exit code that [`successExitCodes`](#success-exit-codes) leaves out marks the run as failed. By default, that is every code other than `0`. |
 | `always` | Bool | `false` | If true, the run always counts as failed, regardless of exit code or output. |
 
-In the strictyaml schema (`cronstable/config.py`), a `failsWhen` map requires only `producesStdout`. `producesStderr`, `nonzeroReturn`, and `always` are `Opt(...)`. Defaults come from `DEFAULT_CONFIG["failsWhen"]` and are merged in before a `failsWhen` block is applied, so a partial `failsWhen` block inherits the defaults for the keys it omits.
+In the strictyaml schema (`cronstable/config.py`), every key of a `failsWhen` map is `Opt(...)`. Defaults come from `DEFAULT_CONFIG["failsWhen"]` and are merged in before a `failsWhen` block is applied, so a partial `failsWhen` block inherits the defaults for the keys it omits. A `defaults:` block merges the same way: a job's `failsWhen` block overrides the keys it sets and inherits the others from `defaults:`. For example, the following block stops stderr output from failing a run and keeps the inherited value of each other key:
+
+```yaml
+failsWhen:
+  producesStderr: false
+```
 
 Output detection considers both retained and discarded lines. A stream counts as nonempty if it has saved content *or* if any lines were discarded (`saveLimit` exhausted, or `saveLimit: 0`). For how `captureStdout`/`captureStderr` and `saveLimit` govern what is captured, see [output capturing](Output-Capturing).
 
 An uncaptured stream cannot produce a failure reason. `producesStderr` fires only when `captureStderr` is enabled, and `producesStdout` fires only when `captureStdout` is enabled.
+
+### Success exit codes
+
+Some programs exit with a nonzero code after a run that worked. `grep` exits with `1` when it finds no match, `diff` exits with `1` when its inputs differ, `rsync` exits with `24` when a source file vanishes during the transfer, and `robocopy` exits with a code from `0` to `7` when it meets no copy error. `successExitCodes` is a per-job (or per-`defaults`) list of the exit codes that pass the `nonzeroReturn` test. The default list holds only `0`.
+
+```yaml
+jobs:
+  - name: scan-log
+    command: grep -c ERROR /var/log/app.log
+    schedule: "*/15 * * * *"
+    successExitCodes:
+      - 0
+      - 1
+```
+
+This job passes when `grep` exits with `0` or `1`, and fails when it exits with `2`, which `grep` returns for an error such as a file it cannot read. Setting `nonzeroReturn: false` instead would pass every exit code, including the `2`.
+
+The list follows these rules:
+
+- The list is exact. A code passes only when the list holds it, and that includes `0`: a list whose only entry is `1` makes exit code `0` a failure.
+- Each code is an integer from `0` to `255`, and a code outside that range is a `ConfigError` at load. cronstable reads the list as a set: it takes the codes in any order and counts a repeated code once.
+- A job's list replaces the list that it inherits. The codes from a `defaults:` block are not added to the job's own, so a job can leave out a code that `defaults:` accepts (see [merge semantics](Includes-and-Defaults#successexitcodes-replaces-does-not-append)).
+- Only the exit-code test changes. With `nonzeroReturn: false`, no exit code fails the run, whatever the list holds. `producesStdout`, `producesStderr`, `always`, and a [`verify`](Result-Verification) check apply as they do for any other run, and the `verify` command itself passes only with exit code `0`.
+- A listed nonzero code passes only for a command that started and exited by itself. A command that could not start fails even when the list holds `127`, the exit code that such a run is recorded with. A run that cronstable terminated never passes through the list: a run that `executionTimeout` ended fails with code `-100`, and a canceled run stays canceled, including on Windows, where a terminated process exits with code `1`. A run killed at its [memory cap](Resource-Limits#memory) fails whatever `failsWhen` and the list say, and a run killed by a signal has a negative exit code, which a list cannot hold.
+- A run that passes with a nonzero code is a success. Its record keeps the exit code that the command returned, `onSuccess` fires, and the dashboards show the run as a success.
+
+A list that holds `126` or `127` logs a warning when the configuration loads. A shell exits with `126` for a file that it cannot run and with `127` for a command that it cannot find, so with either code in the list a broken command line ends the run as a success:
+
+```text
+job 'scan-log': successExitCodes holds 127. A shell exits with 126 for a file it cannot run and 127 for a command it cannot find, so a broken command would end the run as a success. List only the codes that the program returns for a run that worked
+```
+
+The list is part of the [job-set ID](Job-Set-ID) when it differs from the default. [DAG tasks](Orchestration-and-DAGs) accept `successExitCodes` as a launch field and inherit it from `defaults:`. A task that lists one code under both `skipExitCodes` and `successExitCodes` is a `ConfigError`, because the skip is decided first (see [conditional branching](Orchestration-and-DAGs#conditional-branching)).
 
 ### Precedence order
 
@@ -31,7 +69,7 @@ An uncaptured stream cannot produce a failure reason. `producesStderr` fires onl
 
 1. A [`verify`](Result-Verification) check failed -> `"verification failed: <reason>"`.
 2. `always` is true -> `"configured to mark every run as failed (failsWhen.always)"`.
-3. `nonzeroReturn` is true and `retcode != 0` -> `"command exited with code <n>"`.
+3. `nonzeroReturn` is true and [`successExitCodes`](#success-exit-codes) does not list the exit code -> `"command exited with code <n>"`. When the list differs from the default and the command exited by itself, the reason also names the accepted codes: `"command exited with code 2 (successExitCodes accepts 0, 1)"`.
 4. `producesStdout` is true and stdout is nonempty or any stdout lines were discarded -> `"command wrote to stdout (configured to count as a failure)"`.
 5. `producesStderr` is true and stderr is nonempty or any stderr lines were discarded -> `"command wrote to stderr (configured to count as a failure)"`.
 
@@ -41,7 +79,7 @@ The first match wins, and later conditions are not evaluated. Report templates r
 
 The runtime, not the child process, sets two synthetic exit codes:
 
-- **`127`**: the subprocess could not be launched at all, for example because the command does not exist or the argv could not be encoded. `RunningJob` sets `start_failed` and, in `wait()`, assigns `retcode = 127`, so the run counts as an ordinary failure instead of raising an internal error. With the default `nonzeroReturn: true`, this is a failure.
+- **`127`**: the subprocess could not be launched at all, for example because the command does not exist or the argv could not be encoded. `RunningJob` sets `start_failed` and, in `wait()`, assigns `retcode = 127`, so the run counts as an ordinary failure instead of raising an internal error. With the default `nonzeroReturn: true`, this is a failure, even when `successExitCodes` lists `127`.
 - **`-100`**: the run exceeded its `executionTimeout` and was canceled. `wait()` sets `retcode = -100` before terminating the process. The code replaces the process's own exit code, so it also marks a run whose own process exited by itself (for example with code 0) while a process that it started held a captured stream open past the deadline. With the default `nonzeroReturn: true`, this is a failure. See [concurrency and timeouts](Concurrency-and-Timeouts#execution-timeout).
 
 A run canceled to make way for a newer instance (`concurrencyPolicy: Replace`) is marked `replaced` and is *not* evaluated for failure, reported, or retried.
@@ -75,9 +113,17 @@ Retry state is kept in memory by default, so restarting the daemon discards pend
 | `maximumDelay` | Float | `300` | Upper bound in seconds on the backoff delay |
 | `backoffMultiplier` | Float | `2` | Factor the delay is multiplied by after each retry |
 
-In the schema, a `retry` map requires all four keys (no `Opt(...)`), but the `retry` map as a whole is optional, and the preceding `DEFAULT_CONFIG` values are merged in, so a job that omits `retry` entirely gets these defaults. If you do supply a `retry` map, strictyaml requires all four keys, and a partial `retry` block is a validation error.
+In the schema, the `retry` map and each of its four keys are optional (`Opt(...)`). The preceding `DEFAULT_CONFIG` values are merged in before a `retry` block is applied, so a job that omits `retry` gets these defaults, and a partial `retry` block inherits the defaults for the keys it omits. A `defaults:` block merges the same way: a job's `retry` block overrides the keys it sets and inherits the others from `defaults:`. For example, the following block retries a failed run up to three times. The delays keep their defaults, so the retries wait 1, 2, and 4 seconds:
 
-`JobConfig._validate_numeric_ranges` validates the numeric ranges and raises `ConfigError` on violation:
+```yaml
+onFailure:
+  retry:
+    maximumRetries: 3
+```
+
+`maximumRetries` is inherited like the other keys. A block that sets only delays retries a failed run only when a `defaults:` block sets a nonzero `maximumRetries`, because the built-in default of `0` disables retrying.
+
+`JobConfig._validate_numeric_ranges` validates the numeric ranges of the merged block, so it also checks the keys that a partial block inherits, and raises `ConfigError` on violation:
 
 - `maximumRetries >= -1`
 - `initialDelay >= 0`

@@ -25,7 +25,7 @@ Installing the `cronstable` distribution pulls in the following, taken from
 | --- | --- |
 | `strictyaml` | `>=1.7.3,<2` |
 | `aiohttp` | `>=3.14.4,<4` |
-| `sentry-sdk` | `>=2.8.0,<3` |
+| `sentry-sdk` | `>=2.8.0,<4` |
 | `aiosmtplib` | `>=5.1.3,<6` |
 | `jinja2` | `>=3.1.6,<4` |
 | `tzdata` | `>=2024.1` |
@@ -129,7 +129,7 @@ also available explicitly as `-debian`:
 | `-ubuntu` | `ubuntu:26.04` | 3.14 | Ubuntu LTS userland. |
 | `-rhel` | UBI 10 (`ubi-minimal`) | 3.12 | Red Hat base for RHEL / OpenShift. |
 | `-fedora` | `fedora:45` | 3.15 | Leading-edge RPM userland. |
-| `-opensuse` | `opensuse/leap:16.0` | 3.13 | SUSE / SLES family. |
+| `-opensuse` | `opensuse/leap:16.1` | 3.13 | SUSE / SLES family. |
 | `-amazonlinux` | `amazonlinux:2023` | 3.11 | AWS-centric deployments. |
 | `-distroless` | `gcr.io/distroless/python3-debian13` | 3.13 | No shell or package manager; minimal attack surface. |
 
@@ -376,7 +376,8 @@ apk add --allow-untrusted ./cronstable-linux-amd64v3.apk
 
 `--allow-untrusted` is required: these packages are not signed with a key in
 `/etc/apk/keys`, so apk declines them otherwise. Verify the download against the
-release's `SHA256SUMS` if your policy calls for it.
+release's `SHA256SUMS` or `SHA512SUMS` if your policy calls for it (see
+[verify a release](Release-Pipeline#verify-a-release)).
 
 Installing creates the `cronstable` service account and leaves the service
 stopped, because the shipped configuration schedules no jobs and no Alpine
@@ -742,7 +743,8 @@ The Windows binaries carry a version resource and are Authenticode-signed
 with Azure Artifact Signing. While the signing identity's reputation accrues,
 the first run of a browser-downloaded copy can still be blocked by SmartScreen.
 Choose **More info**, then **Run anyway**. If your policy calls for it,
-verify the download against the release's `SHA256SUMS`.
+verify the download against the release's `SHA256SUMS` or `SHA512SUMS` (see
+[verify a release](Release-Pipeline#verify-a-release)).
 
 The WinGet release workflow submits signed setup executables that embed the
 MSI and its one-directory payload, using the compatibility build on x64. See the

@@ -32,6 +32,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from cronstable import limits, platform, push
 from cronstable.config import (
+    DEFAULT_SUCCESS_EXIT_CODES,
     ConfigError,
     JobConfig,
     _resolve_secret,
@@ -888,6 +889,41 @@ class Reporter:
         raise NotImplementedError  # pragma: no cover
 
 
+def _sentry_sdk3_options() -> dict[str, Any]:
+    """Return the sentry-sdk 3 options that send what sentry-sdk 2 sends.
+
+    sentry-sdk 3 has no include_local_variables option, and several of its
+    defaults differ from those of sentry-sdk 2. With these options, events
+    carry no frame variables, HTTP bodies, or X-Forwarded-For and X-Real-IP
+    headers, and a message carries no stack trace. Log records at ERROR and
+    above become events, and records at INFO and above become breadcrumbs,
+    with no Sentry logs. The header terms come from the sentry-sdk 3
+    migration guide.
+    """
+    from sentry_sdk.integrations.logging import LoggingIntegration
+
+    return {
+        "attach_stacktrace": False,
+        "data_collection": {
+            "stack_frame_variables": False,
+            "http_bodies": [],
+            "http_headers": {
+                "request": {
+                    "mode": "denylist",
+                    "terms": ["forwarded", "-ip", "remote-", "via", "-user"],
+                },
+            },
+        },
+        "integrations": [
+            LoggingIntegration(
+                level=None,
+                event_level=logging.ERROR,
+                breadcrumb_level=logging.INFO,
+            ),
+        ],
+    }
+
+
 class SentryReporter(Reporter):
     def __init__(self) -> None:
         # Remember the last (dsn, environment, value limit) we initialized
@@ -914,6 +950,7 @@ class SentryReporter(Reporter):
         # Imported past the early returns so the sentry_sdk import cost is
         # paid only when a job actually reports to Sentry.
         import sentry_sdk
+        from sentry_sdk.consts import DEFAULT_OPTIONS
 
         # template_vars is rebuilt on every property access, so one read
         # serves the body render and every fingerprint line
@@ -927,12 +964,14 @@ class SentryReporter(Reporter):
 
         # The SDK client is process-wide and turns every error-level log
         # record of the daemon into an event. The reporter keeps frame
-        # local variables (run parameter values, the child environment)
-        # and HTTP request bodies out of those events.
-        kwargs: dict[str, Any] = {
-            "include_local_variables": False,
-            "max_request_body_size": "never",
-        }
+        # local variables (run parameter values, the child environment),
+        # HTTP request bodies, and the proxy headers that carry client
+        # addresses out of those events.
+        kwargs: dict[str, Any] = {"max_request_body_size": "never"}
+        if "include_local_variables" in DEFAULT_OPTIONS:
+            kwargs["include_local_variables"] = False
+        else:
+            kwargs.update(_sentry_sdk3_options())
         if config.get("maxStringLength"):
             kwargs["max_value_length"] = config["maxStringLength"]
         if config.get("environment"):
@@ -2973,6 +3012,8 @@ class RunningJob:
             "producesStdout": False,
             "producesStderr": False,
         }
+        # the check passes with exit code 0, whatever codes the job accepts
+        config.successExitCodes = DEFAULT_SUCCESS_EXIT_CODES
         check = RunningJob(
             config,
             None,
@@ -3167,8 +3208,10 @@ class RunningJob:
         fails_when = self.config.failsWhen
         if fails_when["always"]:
             return "configured to mark every run as failed (failsWhen.always)"
-        if fails_when["nonzeroReturn"] and self.retcode != 0:
-            return "command exited with code {}".format(self.retcode)
+        if fails_when["nonzeroReturn"]:
+            reason = self._exit_code_fail_reason()
+            if reason is not None:
+                return reason
         if fails_when["producesStdout"] and (
             self.stdout or self.stdout_discarded
         ):
@@ -3178,6 +3221,31 @@ class RunningJob:
         ):
             return "command wrote to stderr (configured to count as a failure)"
         return None
+
+    def _exit_code_fail_reason(self) -> str | None:
+        """Why the exit code fails ``failsWhen.nonzeroReturn``, or ``None``.
+
+        The code passes when the job's ``successExitCodes`` lists it. A
+        nonzero code passes only for a command that started and exited by
+        itself. A run that cronstable terminated (a timeout, a cancel) and
+        a command that never started fail with any nonzero code, listed or
+        not: a process that Windows terminates exits with code 1, and a
+        failed launch is recorded as 127.
+
+        The reason names the accepted codes when the job sets them and the
+        command exited by itself.
+        """
+        code = self.retcode
+        codes = self.config.successExitCodes
+        own_exit = not (self._terminated or self.start_failed)
+        if code in codes and (code == 0 or own_exit):
+            return None
+        reason = "command exited with code {}".format(code)
+        if own_exit and codes != DEFAULT_SUCCESS_EXIT_CODES:
+            reason += " (successExitCodes accepts {})".format(
+                ", ".join(map(str, codes))
+            )
+        return reason
 
     def _end_at_check_cancel(self) -> None:
         """End this run: its canceled verification check has no process."""

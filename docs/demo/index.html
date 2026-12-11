@@ -6736,9 +6736,13 @@ var qrcode = function() {
   const MONTHS = ["", "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December"];
   const DOWN = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-  const MON_NAMES = { jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12 };
-  const DOW_NAMES = { sun:0,mon:1,tue:2,wed:3,thu:4,fri:5,sat:6 };
+  // These tables have no prototype, so a lookup by typed text matches only
+  // their own keys: "constructor" and "__proto__" are unknown names here,
+  // as they are to the daemon, rather than Object.prototype members.
+  const MON_NAMES = { __proto__: null, jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12 };
+  const DOW_NAMES = { __proto__: null, sun:0,mon:1,tue:2,wed:3,thu:4,fri:5,sat:6 };
   const MACROS = {
+    __proto__: null,
     "@yearly":   "0 0 1 1 *", "@annually": "0 0 1 1 *",
     "@monthly":  "0 0 1 * *", "@weekly":   "0 0 * * 0",
     "@daily":    "0 0 * * *", "@midnight": "0 0 * * *",
@@ -6793,6 +6797,8 @@ var qrcode = function() {
   // day-of-month: plain values plus L / L-n / nW / LW, mirroring the
   // daemon's cronexpr._parse_dom. `has`/`values` stay plain-only; the
   // special forms carry month-shaped matching in domSideMatches below.
+  // '?' spells a whole unrestricted day field. As one item of a list it is
+  // a parse error here and in parseDayOfWeek, as in the daemon's engine.
   function parseDayOfMonth(spec) {
     spec = String(spec).trim().toLowerCase();
     const lastOffsets = new Set(), nearest = [];
@@ -6801,6 +6807,7 @@ var qrcode = function() {
     if (spec !== "*" && spec !== "?") {
       for (const item of spec.split(",")) {
         let m;
+        if (item === "?") throw new Error("bad ? item: " + spec);
         if (item === "l") lastOffsets.add(0);
         else if (item === "lw") lastWeekday = true;
         else if ((m = item.match(/^l-(\d+)$/))) {
@@ -6836,6 +6843,7 @@ var qrcode = function() {
     if (spec !== "*" && spec !== "?") {
       for (const item of spec.split(",")) {
         let m;
+        if (item === "?") throw new Error("bad ? item: " + spec);
         if ((m = item.match(/^l(\d+)(?:-(\d+))?$/))) {
           const lo = parseInt(m[1], 10);
           const hi = m[2] != null ? parseInt(m[2], 10) : lo;
@@ -7138,14 +7146,12 @@ var qrcode = function() {
   // The daemon engine's REJECTIONS that the tolerant parsers above accept
   // while the user types (see the asymmetry note in
   // tests/test_web_engine_parity.py): wrap-around ranges, out-of-range
-  // endpoints, oversized steps, steps whose first stride escapes the field,
-  // and the classic-crontab-only "@midnight" (the daemon's loader rewrites
-  // it to @daily; the literal is a config parse error).  describeCron gates
-  // its confident prose on this so the sandbox never affirms a schedule the
-  // daemon refuses to load; parseCron and the fire previews stay tolerant
-  // on purpose.  Mirrors cronexpr._parse_field's checks and
-  // croninfo._engine_accepts' role; the Playwright differential pins the
-  // describe output byte-for-byte.
+  // endpoints, oversized steps, and steps whose first stride escapes the
+  // field.  describeCron gates its confident prose on this so the sandbox
+  // never affirms a schedule the daemon refuses to load; parseCron and the
+  // fire previews stay tolerant on purpose.  Mirrors
+  // cronexpr._parse_field's checks and croninfo._engine_accepts' role; the
+  // Playwright differential pins the describe output byte-for-byte.
   function fieldRejected(spec, min, max, stepEnd, names, isDow, specials) {
     spec = String(spec).trim().toLowerCase();
     if (spec === "*" || spec === "?") return false;
@@ -7181,7 +7187,6 @@ var qrcode = function() {
   }
   function cronRejected(expr) {
     const low = String(expr || "").trim().toLowerCase();
-    if (low === "@midnight") return true;
     if (MACROS[low]) return false;
     const f = low.split(/\s+/);
     let sec = null, yr = null, core;
@@ -7212,43 +7217,49 @@ var qrcode = function() {
     const low = expr.toLowerCase();
     if (low === "@reboot") return "Once, when cronstable starts (@reboot)";
     const macroText = {
+      __proto__: null,   // own keys only, like MACROS
       "@yearly": "Once a year, at midnight on 1 January",
       "@annually": "Once a year, at midnight on 1 January",
       "@monthly": "At midnight on the 1st of every month",
       "@weekly": "At midnight every Sunday",
-      // no "@midnight" here: classic-crontab-only, the daemon rejects the
-      // literal (cronRejected below sends it to the Custom line)
       "@daily": "Every day at midnight",
+      "@midnight": "Every day at midnight",
       "@hourly": "Every hour, on the hour",
     };
     if (macroText[low]) return macroText[low];
     if (cronRejected(expr)) return "Custom schedule: " + expr;
     const p = parseCron(expr);
     if (p.type !== "fields") return "Custom schedule: " + expr;
-    const f = (MACROS[low] || expr).split(/\s+/);
+    const f = expr.split(/\s+/);
     // normalise to [second, minute, hour, dom, month, dow, year] tokens, so the
     // 5-/6-/7-field forms all describe consistently (see _parseCron).
     let sec = "0", yr = "*", core;
     if (f.length === 6) { core = f.slice(0, 5); yr = f[5]; }
     else if (f.length === 7) { sec = f[0]; core = f.slice(1, 6); yr = f[6]; }
     else core = f;
-    const [mi, h, dom, mon, dow] = core;
-    // '?' reads as '*' in the day fields (Quartz spelling), like the engine
-    const unres = (t) => t === "*" || t === "?";
-    const everyMin = mi === "*", everyHr = h === "*", everyDom = unres(dom), everyMon = mon === "*", everyDow = unres(dow);
-    const stepM = mi.match(/^\*\/(\d+)$/), stepH = h.match(/^\*\/(\d+)$/);
+    // the step of a "*/n" time field as a number, so "*/05" reads as
+    // "Every 5 minutes" (croninfo._star_step)
+    const starStep = (t) => { const m = t.match(/^\*\/(\d+)$/); return m ? +m[1] : null; };
+    // a step of 1 selects every value, the same set as "*", so a time
+    // field spelled "*/1" reads as "*" does ("Every minute")
+    const asStar = (t) => (starStep(t) === 1 ? "*" : t);
+    sec = asStar(sec);
+    const [, , dom, mon, dow] = core;
+    const mi = asStar(core[0]), h = asStar(core[1]);
+    const everyMin = mi === "*", everyHr = h === "*", everyMon = mon === "*";
+    const stepM = starStep(mi), stepH = starStep(h);
     // "*/n" only reads as a true fixed interval when n divides the field's span
     // (60 minutes / 24 hours); otherwise the last gap before the boundary is
     // shorter, so fall through to enumerating the actual values instead.
-    const stepMok = stepM && (60 % +stepM[1] === 0);
-    const stepHok = stepH && (24 % +stepH[1] === 0);
+    const stepMok = stepM != null && 60 % stepM === 0;
+    const stepHok = stepH != null && 24 % stepH === 0;
 
     let timePart;
     if (everyMin && everyHr) timePart = "Every minute";
-    else if (stepMok && everyHr) timePart = "Every " + stepM[1] + " minutes";
-    else if (everyMin && stepHok) timePart = "Every minute, every " + stepH[1] + " hours";
+    else if (stepMok && everyHr) timePart = "Every " + stepM + " minutes";
+    else if (everyMin && stepHok) timePart = "Every minute, every " + stepH + " hours";
     else if (!everyMin && everyHr && /^\d+$/.test(mi)) timePart = "Every hour at :" + pad2(+mi);
-    else if (stepHok && /^\d+$/.test(mi)) timePart = "At :" + pad2(+mi) + " every " + stepH[1] + " hours";
+    else if (stepHok && /^\d+$/.test(mi)) timePart = "At :" + pad2(+mi) + " every " + stepH + " hours";
     else if (/^\d+$/.test(mi) && /^\d+$/.test(h)) timePart = "At " + pad2(+h) + ":" + pad2(+mi);
     else {
       const mins = p.minute.values, hrs = p.hour.values;
@@ -7262,20 +7273,24 @@ var qrcode = function() {
     // keeps parse-crontab's AND rule ('0 0 13 * 5' is Friday the 13th),
     // unlike standard cron's OR, so the prose must say so too; the
     // wording mirrors the server describer (croninfo.describe_cron),
-    // including the special day-form phrases in source order.
+    // including the special day-form phrases in source order. The two
+    // Custom fallbacks below are croninfo._finish_split's.
     // A star among the plain items ("*,L" or "1,*,L") already covers
     // every day; the phrases would overstate the restriction, so punt.
     const starItem = (t) => String(t).trim().toLowerCase().split(",").some((s) => s === "*" || s === "?");
-    const dowPhr = everyDow ? [] : dowPhrases(dow);
-    const domPhr = everyDom ? [] : domPhrases(dom);
-    if ((!everyDom && (p.dom.values === null || (domPhr.length && starItem(dom)))) ||
-        (!everyDow && (p.dow.values === null || (dowPhr.length && starItem(dow)))))
+    const dowPhr = dowPhrases(dow);
+    const domPhr = domPhrases(dom);
+    if ((domPhr.length && starItem(dom)) || (dowPhr.length && starItem(dow)))
       return "Custom schedule: " + expr;
-    const dowVals = everyDow ? [] : (p.dow.values || []);
-    const domVals = everyDom ? [] : (p.dom.values || []);
-    // restricted but nothing usable (a reversed L range): no honest prose
-    if ((!everyDow && !dowVals.length && !dowPhr.length) ||
-        (!everyDom && !domVals.length && !domPhr.length))
+    // A null value list is a plain star ('*' or the Quartz '?'), alone or
+    // beside L ranges that name no day ("*,L6-3"), so the field restricts
+    // nothing, as in croninfo.
+    const freeDom = p.dom.values === null, freeDow = p.dow.values === null;
+    const dowVals = p.dow.values || [];
+    const domVals = p.dom.values || [];
+    // restricted but nothing usable (only a reversed L range): no honest prose
+    if ((!freeDow && !dowVals.length && !dowPhr.length) ||
+        (!freeDom && !domVals.length && !domPhr.length))
       return "Custom schedule: " + expr;
     const dayClauses = [];
     if (dowVals.length || dowPhr.length)
@@ -7294,20 +7309,23 @@ var qrcode = function() {
     // restrict to specific year(s) when a year column is present (6-/7-field)
     if (yr !== "*") clauses.push("in " + listJoin(p.year.values.map(String)));
     let base = [timePart, ...clauses].join(", ");
-    // A leading second column (7-field) with a non-default seconds value.
-    if (p.hasSeconds && sec !== "0") {
-      const stepS = sec.match(/^\*\/(\d+)$/), everySec = sec === "*";
-      const stepSok = stepS && (60 % +stepS[1] === 0);
+    // A leading second column (7-field) whose parsed values differ from the
+    // default second 0. The test reads values, not text, like croninfo's:
+    // "00" and "0,0" are second 0 alone and add no clause.
+    const secs = p.second.values;
+    if (p.hasSeconds && !(secs && secs.length === 1 && secs[0] === 0)) {
+      const stepS = starStep(sec), everySec = sec === "*";
+      const stepSok = stepS != null && 60 % stepS === 0;
       // A standalone cadence phrase ("Every second" / "Every N seconds") is
       // only TRUE when nothing above the seconds column is restricted -- the
       // job really does fire every (Nth) second of every minute. When a
       // minute/hour/day IS restricted the seconds only sub-select within those
       // matched minutes, so leading with "Every second" would overstate the
       // frequency (e.g. "* 30 * * * * *" fires 60x during :30, not 3600x/hr).
-      const topFree = everyMin && everyHr && everyDom && everyMon && everyDow && yr === "*";
+      const topFree = everyMin && everyHr && freeDom && everyMon && freeDow && yr === "*";
       if (topFree) {
         if (everySec) return "Every second";
-        if (stepSok) return "Every " + stepS[1] + " seconds";
+        if (stepSok) return "Every " + stepS + " seconds";
         return "At second" + (p.second.values.length > 1 ? "s " : " ") + p.second.values.map((x) => pad2(x)).join(", ");
       }
       // Restricted above seconds: append the seconds as a qualifying clause,
@@ -7761,7 +7779,8 @@ var qrcode = function() {
     let last = '<span class="faint">never</span>';
     if (lr) {
       const code = lr.exit_code;
-      const exit = code == null ? "" : '<span class="exit ' + (code === 0 ? "zero" : "nonzero") + '">exit ' + esc(code) + "</span>";
+      // a nonzero code reads as a success in a run that succeeded with it (successExitCodes, or failsWhen.nonzeroReturn: false)
+      const exit = code == null ? "" : '<span class="exit ' + (code === 0 || lr.outcome === "success" ? "zero" : "nonzero") + '">exit ' + esc(code) + "</span>";
       last = '<span class="nowrap" data-ago="' + escAttr(lr.finished_at) + '">' + fmtAgo(lr.finished_at) + "</span>" + exit;
     }
     const nsec = nextRunSeconds(job);
@@ -12065,7 +12084,7 @@ var qrcode = function() {
       ? e.attempt + (spec && spec.retries ? "/" + (spec.retries + 1) : "")
       : (e.attempt === 0 ? "—" : "—");
     const exit = e.exitCode != null
-      ? '<span class="exit ' + (e.exitCode === 0 ? "zero" : "nonzero") + '">' + esc(e.exitCode) + "</span>"
+      ? '<span class="exit ' + (e.exitCode === 0 || e.state === "success" ? "zero" : "nonzero") + '">' + esc(e.exitCode) + "</span>"
       : "—";
     let dur = "—";
     if (e.startedAt && e.finishedAt) dur = fmtDuration(e.finishedAt - e.startedAt);

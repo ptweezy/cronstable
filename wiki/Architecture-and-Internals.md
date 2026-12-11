@@ -280,8 +280,9 @@ scheduled-job retry). See
 `job_should_run`:
 
 - returns `False` for any disabled job (`job.enabled` is `False`);
-- when `startup` is `True`, returns `True` only for jobs whose schedule is the
-  string `"@reboot"`, and `False` for all others;
+- when `startup` is `True`, returns `True` only for jobs whose parsed schedule
+  is the string `"@reboot"`, which is what `_parse_schedule` stores for the
+  nickname in any letter case, and `False` for all others;
 - when `startup` is `False`, evaluates `CronTab` schedules with
   `crontab.test(schedule_slot(job))` (the current second for a second-level
   job, otherwise the current minute) and returns `True` when that slot
@@ -1014,7 +1015,9 @@ calls `await running_job.start()`, and registers the instance with
    [cancellation and killTimeout](Concurrency-and-Timeouts#cancellation-and-killtimeout).
 
 5. **Failure classification.** `fail_reason` is a property evaluated against
-   `failsWhen`: `always`, then `nonzeroReturn` (`retcode != 0`), then
+   `failsWhen`: `always`, then `nonzeroReturn` (an exit code that the job's
+   `successExitCodes` leaves out, or any nonzero code of a run that
+   cronstable terminated or that never started), then
    `producesStdout`/`producesStderr` (true when captured output is nonempty
    *or* lines were discarded). `failed` is `fail_reason is not None`. Ahead of
    all of these comes `limits_record.failure`: a run refused under

@@ -27,9 +27,11 @@ from cronstable.cron import (
     _job_run_info_from_dict,
     _run_stats,
 )
+from cronstable.croninfo import describe_cron, lint_schedule, next_fires
 from cronstable.job import JobOutputStream, JobRetryState
 from cronstable.resources import ResourceUsage
 from cronstable.state import Lease
+from tests._configs import REBOOT_NEAR_MISSES, REBOOT_SPELLINGS
 from tests._helpers import (
     _state_cfg,
     start_state,
@@ -920,6 +922,262 @@ def test_jobs_payload_ships_schedule_resolved_only_for_h():
     assert "hashed-slot" in [
         f["code"] for f in jobs["spread"]["schedule_findings"]
     ]
+
+
+# ---------------------------------------------------------------------------
+# the @midnight nickname: man 5 crontab's synonym of @daily
+# ---------------------------------------------------------------------------
+
+_MIDNIGHT_YAML = """
+jobs:
+  - name: rotate
+    command: "true"
+    schedule: "@midnight"
+  - name: report
+    command: "true"
+    schedule: "@daily"
+  - name: sweep
+    command: "true"
+    schedule: "0 0 * * *"
+dags:
+  - name: nightly
+    schedule: "@midnight"
+    tasks:
+      - id: load
+        command: "true"
+"""
+
+
+@pytest.mark.parametrize("expr", ["@midnight", "@MIDNIGHT", " @Midnight "])
+async def test_schedule_preview_reads_midnight_as_daily(expr):
+    cron = _cron(_RETRY_JOB)
+    resp = await cron._web_schedule_preview(
+        Req(query={"expr": expr, "count": "3"})
+    )
+    assert resp.status == 200
+    body = json.loads(resp.text)
+    assert body["valid"] is True
+    assert body["reboot"] is False
+    assert body["normalized"] == "@midnight"
+    assert body["description"] == "Every day at midnight"
+    assert body["never_fires"] is False
+    assert body["lint"] == []
+    # the next three midnights in the preview's zone, a day apart
+    fires = [datetime.datetime.fromisoformat(f) for f in body["fires"]]
+    assert [f.time() for f in fires] == [datetime.time(0)] * 3
+    day = datetime.timedelta(days=1)
+    assert [fires[1] - fires[0], fires[2] - fires[1]] == [day, day]
+
+
+async def test_schedule_duplicates_group_midnight_with_daily():
+    # a @midnight job, a @daily job, the five-field spelling and a workflow
+    # scheduled @midnight all start on the same instants: one herd
+    cron = _cron(_MIDNIGHT_YAML)
+    resp = await cron._web_schedule_duplicates(Req())
+    assert resp.status == 200
+    body = json.loads(resp.text)
+    assert body["jobs"] == 4
+    assert len(body["groups"]) == 1
+    group = body["groups"][0]
+    assert group["count"] == 4
+    assert group["jobs"] == ["dag:nightly", "report", "rotate", "sweep"]
+    assert group["expression"] == "@midnight"
+    assert group["description"] == "Every day at midnight"
+    assert group["timezone"] == "UTC"
+
+
+async def test_midnight_job_and_dag_run_on_the_daily_schedule():
+    cron = _cron(_MIDNIGHT_YAML)
+    jobs = {j["name"]: j for j in cron.jobs_payload()}
+    # the job keeps the spelling its configuration used
+    assert jobs["rotate"]["schedule"] == "@midnight"
+    assert jobs["rotate"]["schedule_findings"] == []
+    assert jobs["rotate"]["never_fires"] is False
+    for job in ("rotate", "dag:nightly"):
+        resp = await cron._web_schedule_why(
+            Req(query={"job": job, "at": "2026-07-14T00:00:00"})
+        )
+        body = json.loads(resp.text)
+        assert body["expression"] == "@midnight"
+        assert body["matches"] is True
+        resp = await cron._web_schedule_why(
+            Req(query={"job": job, "at": "2026-07-14T09:30:00"})
+        )
+        body = json.loads(resp.text)
+        assert body["matches"] is False
+        assert body["failed"] == ["minute", "hour"]
+        assert body["previous_fire"] == "2026-07-14T00:00:00+00:00"
+        assert body["next_fire"] == "2026-07-15T00:00:00+00:00"
+
+
+# ---------------------------------------------------------------------------
+# the @reboot nickname: a configuration and the preview read it alike
+# ---------------------------------------------------------------------------
+
+_REBOOT_DESCRIPTION = "Once, when cronstable starts (@reboot)"
+
+
+def _job_yaml_with_schedule(text, name="boot"):
+    # JSON string escapes are YAML double-quoted escapes, so the tab and
+    # the newline in a spelling reach the loader as written
+    return (
+        "jobs:\n  - name: {}\n    command: 'true'\n"
+        "    schedule: {}\n".format(name, json.dumps(text))
+    )
+
+
+async def _preview(cron, expr, **query):
+    resp = await cron._web_schedule_preview(
+        Req(query={"expr": expr, **query})
+    )
+    assert resp.status == 200
+    return json.loads(resp.text)
+
+
+@pytest.mark.parametrize("spelling", REBOOT_SPELLINGS)
+async def test_configuration_and_preview_agree_on_a_reboot_spelling(spelling):
+    # the configuration loads the spelling as a reboot job ...
+    cron = _cron(_job_yaml_with_schedule(spelling))
+    job = cron.cron_jobs["boot"]
+    assert job.schedule == "@reboot"
+    assert Cron.job_should_run(True, job) is True
+    # ... and the preview calls the same text a reboot schedule
+    body = await _preview(cron, spelling)
+    assert body["valid"] is True
+    assert body["reboot"] is True
+    assert body["expression"] == spelling.strip()
+    assert body["description"] == _REBOOT_DESCRIPTION
+    assert body["fires"] == []
+    assert body["never_fires"] is False
+    assert body["lint"] == []
+    # so do the describer, the previewer and the linter on their own
+    assert describe_cron(spelling) == _REBOOT_DESCRIPTION
+    assert next_fires(spelling, 3) == []
+    assert lint_schedule(spelling) == []
+    # the daemon explains the loaded job the way the preview explains
+    # the text
+    why = cron.schedule_why_payload("boot", "2026-07-14T09:00:00")
+    assert why["reboot"] is True
+    assert why["description"] == body["description"]
+
+
+@pytest.mark.parametrize("text", REBOOT_NEAR_MISSES)
+async def test_configuration_and_preview_agree_on_a_reboot_near_miss(text):
+    # neither reads text that only resembles the nickname as a schedule,
+    # and both give the engine's reason
+    cron = _cron(_RETRY_JOB)
+    body = await _preview(cron, text)
+    assert body["valid"] is False
+    assert "reboot" not in body
+    with pytest.raises(ConfigError, match="invalid schedule") as exc:
+        _cron(_job_yaml_with_schedule(text))
+    assert body["error"] in str(exc.value)
+    assert describe_cron(text) == "Custom schedule: " + text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "@daily",
+        "@DAILY",
+        " @Hourly ",
+        "@MIDNIGHT",
+        "0 9 * * MON-FRI",
+        "  */5   * * * *  ",
+        "H H * * *",
+        "@yearly now",
+        "@fortnightly",
+        "61 * * * *",
+        "0 */5 * * * ?",
+    ],
+)
+async def test_configuration_and_preview_agree_on_other_schedules(text):
+    # the same pairing holds off the reboot nickname: what one accepts the
+    # other accepts, under the letter case and spacing that the text has
+    cron = _cron(_RETRY_JOB)
+    body = await _preview(cron, text, seed="boot")
+    try:
+        job = _cron(_job_yaml_with_schedule(text)).cron_jobs["boot"]
+    except ConfigError as err:
+        assert body["valid"] is False
+        assert body["error"] in str(err)
+        return
+    assert body["valid"] is True
+    assert body["reboot"] is False
+    assert body["normalized"] == str(job.schedule)
+
+
+_REBOOT_SPELLED_YAML = """
+jobs:
+  - name: boot
+    command: "true"
+    schedule: " @REBOOT "
+  - name: plain
+    command: "true"
+    schedule: "@reboot"
+  - name: nightly
+    command: "true"
+    schedule: "@DAILY"
+"""
+
+
+async def test_reboot_job_in_another_spelling_reports_as_a_reboot_job():
+    cron = _cron(_REBOOT_SPELLED_YAML)
+    jobs = {j["name"]: j for j in cron.jobs_payload()}
+    # /jobs shows the schedule the way the configuration spells it, as it
+    # does for every schedule string
+    assert jobs["boot"]["schedule"] == " @REBOOT "
+    assert jobs["plain"]["schedule"] == "@reboot"
+    assert jobs["nightly"]["schedule"] == "@DAILY"
+    for name in ("boot", "plain"):
+        assert jobs[name]["scheduled_in"] is None
+        assert jobs[name]["never_fires"] is False
+        assert jobs[name]["schedule_findings"] == []
+        assert "schedule_resolved" not in jobs[name]
+    # /status names the schedule kind with the lowercase nickname
+    status = {row["job"]: row for row in cron.status_payload()}
+    for name in ("boot", "plain"):
+        assert status[name] == {
+            "job": name,
+            "status": "scheduled",
+            "scheduled_in": "@reboot",
+        }
+    text = (await cron._web_get_status(Req())).text
+    assert "boot: scheduled (@reboot)" in text
+    # /schedule/why answers for the job as it answers for any reboot job
+    plain = cron.schedule_why_payload("plain", "2026-07-14T09:00:00")
+    boot = cron.schedule_why_payload("boot", "2026-07-14T09:00:00")
+    assert boot == {**plain, "job": "boot"}
+    assert boot["expression"] == "@reboot"
+    assert boot["reboot"] is True
+    assert boot["matches"] is False
+    # the fleet views leave both reboot jobs out, and count them
+    resp = await cron._web_schedule_pressure(Req(query={}))
+    body = json.loads(resp.text)
+    assert body["jobs"] == 1
+    assert body["excluded"] == {"disabled": 0, "reboot": 2}
+    resp = await cron._web_schedule_duplicates(Req())
+    assert json.loads(resp.text)["jobs"] == 1
+    resp = await cron._web_calendar(Req(query={}))
+    assert resp.status == 200
+    assert "boot" not in resp.text and "nightly" in resp.text
+
+
+@pytest.mark.parametrize("spelling", ["@REBOOT", " @Reboot "])
+def test_dag_schedule_rejects_the_reboot_nickname_in_any_spelling(spelling):
+    # a workflow needs a timetable; the error names the nickname as the
+    # configuration spells it
+    yaml = (
+        "dags:\n  - name: d\n    schedule: {}\n    tasks:\n"
+        "      - id: a\n        command: 'true'\n".format(json.dumps(spelling))
+    )
+    with pytest.raises(ConfigError) as exc:
+        _cron(yaml)
+    message = str(exc.value)
+    assert "dag 'd': schedule {!r} is not a cron expression".format(
+        spelling
+    ) in message
+    assert "@reboot is not supported for dags" in message
 
 
 # ---------------------------------------------------------------------------

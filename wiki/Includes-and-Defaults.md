@@ -116,9 +116,10 @@ A [DAG task](Orchestration-and-DAGs) is a job invocation, so its launch fields
 inherit the `defaults:` block the same way a job's do. A global `shell`,
 `environment`, `env_file`, `workingDirectory`, `priority`,
 `captureStdout`/`captureStderr`, `monitorResources`, `resourceLimits`,
-run-scoped `secrets`, or reporter (`onFailure`/`onSuccess`/…) block covers DAG
-tasks too, with the task's own value winning on any key it sets. Approval gates
-ignore an inherited `resourceLimits`, because they run no process.
+`successExitCodes`, run-scoped `secrets`, or reporter
+(`onFailure`/`onSuccess`/…) block covers DAG tasks too, with the task's own
+value winning on any key it sets. Approval gates ignore an inherited
+`resourceLimits` or `successExitCodes`, because they run no process.
 
 The DAG-node fields that shape the graph (`dependsOn`, `triggerRule`,
 `skipExitCodes`, `when`, `retries`, `expand`, `onReject`, the poke settings)
@@ -173,7 +174,7 @@ supported on Windows`); see [running on Windows](Running-on-Windows). The merged
 | `dict1` value is a mapping, `dict2` value is `None` | Keep `dict1`'s mapping (treat `None` as "not overridden"). |
 | Both values are lists, key is `environment` | **Merge by key** (described later). |
 | Both values are lists, key is `secrets` | **Merge by name** (described later). |
-| Both values are lists, key is `fingerprint` | **Replace** with `dict2`'s list (no concatenation). |
+| Both values are lists, key is `fingerprint` or `successExitCodes` | **Replace** with `dict2`'s list (no concatenation). |
 | Both values are lists, any other key | **Concatenate** (`v1 + v2`). |
 | Otherwise (scalars, type mismatch) | Take `dict2`'s value. |
 | Key only in `dict1` | Keep `dict1`'s value. |
@@ -183,6 +184,11 @@ A job's `resourceLimits` map merges into the inherited one key by key, as the
 first row says. A bare `resourceLimits:` is a schema error, so it cannot clear
 an inherited map; to lift an inherited cap, set it to `max` (see
 [resource limits](Resource-Limits#inheriting-and-lifting-caps)).
+
+The `failsWhen` and `onFailure.retry` maps merge the same way, and every key
+of each is optional. A `defaults` block or a job sets only the keys it
+changes, and each key it omits keeps its inherited value (see
+[failure detection and retries](Failure-Detection-and-Retries)).
 
 ### `environment` merges by key
 
@@ -233,8 +239,30 @@ replace-not-append setting: a job or `defaults` block that supplies its own
 would silently prepend the three default entries, making custom Sentry issue
 grouping impossible. See [reporting](Reporting) for the Sentry reporter.
 
-`environment`, `secrets`, and `fingerprint` are the only exceptions; all
-other list-valued options concatenate.
+### `successExitCodes` replaces, does not append
+
+[`successExitCodes`](Failure-Detection-and-Retries#success-exit-codes) is
+the exact list of exit codes that end a run as a success, so a job or DAG
+task that sets it overrides the inherited list entirely. Concatenation
+would keep the default `0` in every list, and a job could never leave out a
+code that its `defaults` block accepts.
+
+```yaml
+defaults:
+  successExitCodes:
+    - 0
+    - 1
+jobs:
+  - name: sync
+    command: rsync -a /data/ backup:/data/
+    schedule: "0 3 * * *"
+    successExitCodes:   # this job accepts 0 and 24, and 1 fails it
+      - 0
+      - 24
+```
+
+`environment`, `secrets`, `fingerprint`, and `successExitCodes` are the only
+exceptions; all other list-valued options concatenate.
 
 ## The `include` directive
 
