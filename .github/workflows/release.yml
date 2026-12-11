@@ -1249,14 +1249,12 @@ jobs:
               $PIP install -r pyinstaller/build-requirements.txt
               $PIP install .                    # bakes the pinned version into cronstable/version.py
               # Bundle uvloop (the `speedups` extra): a wheel on amd64/arm64,
-              # else a source build. The cap is the one on the extra in
-              # pyproject.toml, which gives the reason, and every lane
-              # passes it. verify_extra.py launches a subprocess on its
-              # loop the way the job launcher does, and the soft policy
-              # uninstalls a build that fails, so the binary runs on
-              # asyncio. QEMU can miscompile a source build, and a wheel
-              # compiled against a newer glibc than this image can need a
-              # libc feature that the image lacks.
+              # else a source build. Every lane passes the cap that
+              # pyproject.toml sets on the extra and explains there.
+              # verify_extra.py launches a subprocess on the loop as the job
+              # launcher does, and the soft policy uninstalls a build that
+              # fails, leaving asyncio. QEMU can miscompile a source build,
+              # and a wheel can need a newer glibc than this image has.
               sh pyinstaller/install_extra.sh uvloop "@,<0.24" soft "using asyncio"
               # Bundle orjson (the `speedups` extra): a Rust build via
               # RUST_SETUP, because the cp315 orjson wheels for glibc need

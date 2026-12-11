@@ -132,7 +132,7 @@ def test_probe_fails_a_loop_that_cannot_start_a_new_session(
 def test_probe_fails_a_child_outside_its_own_process_group(
     verify_extra, as_uvloop
 ):
-    # kill_process_group signals the group that the child's pid names. A
+    # kill_process_group signals the group whose ID is the child's pid. A
     # child left in the caller's group never receives that signal.
     loops = as_uvloop(SharedGroupLoop)
     with pytest.raises(AssertionError) as failure:

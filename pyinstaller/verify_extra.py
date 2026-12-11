@@ -60,8 +60,8 @@ import sys
 #: child that outlives it is wedged.
 _SPAWN_TIMEOUT = 120
 
-#: What the uvloop probe's child runs. It prints its own process group,
-#: which must be the group that its pid names.
+#: What the uvloop probe's child runs. It prints its process group ID,
+#: which must equal its own pid.
 _SPAWN_CHILD = "import os, sys; sys.stdout.write(str(os.getpgrp()))"
 
 
@@ -98,8 +98,8 @@ def _verify_uvloop():
                 proc.communicate(), _SPAWN_TIMEOUT
             )
         except TimeoutError:
-            # The child is wedged or the loop missed its exit. End it, and
-            # let the loop collect what it can before the loop closes.
+            # The child is wedged or the loop missed its exit. Kill it, and
+            # let the loop reap it before the loop closes.
             with contextlib.suppress(OSError):
                 proc.kill()
             with contextlib.suppress(TimeoutError):
@@ -113,9 +113,9 @@ def _verify_uvloop():
                 "the subprocess exited with status %s: %s"
                 % (proc.returncode, err.decode(errors="replace").strip())
             )
-        # The launcher sends a job's signals to the process group that its
-        # pid names (cronstable.platform.kill_process_group), so the child
-        # must lead that group.
+        # The launcher signals a job through the process group whose ID is
+        # the job's pid (cronstable.platform.kill_process_group), so the
+        # child must lead its own group.
         group = out.decode(errors="replace")
         if group != str(proc.pid):
             raise AssertionError(
