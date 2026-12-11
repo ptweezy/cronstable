@@ -1,12 +1,14 @@
 """Classic (Vixie-style) crontab support: parsing, detection, integration."""
 
 import datetime
+import json
 
 import pytest
 
 from cronstable import config, crontabs
 from cronstable.config import ConfigError
 from cronstable.cronexpr import CronTab
+from tests._configs import REBOOT_NEAR_MISSES, REBOOT_SPELLINGS
 
 
 def test_basic_line_gets_standard_defaults():
@@ -176,6 +178,95 @@ def test_unknown_nickname_rejected():
         config.parse_crontab_string("@fortnightly cmd\n", "t.crontab")
     assert "t.crontab:1" in str(exc.value)
     assert "@fortnightly" in str(exc.value)
+
+
+def test_unknown_nickname_error_quotes_the_spelling_in_the_file():
+    with pytest.raises(ConfigError) as exc:
+        config.parse_crontab_string("@Fortnightly cmd\n", "t.crontab")
+    assert "unknown schedule nickname '@Fortnightly'" in str(exc.value)
+    # the supported list names the nicknames in lowercase
+    assert "@daily" in str(exc.value)
+
+
+def _yaml_job(schedule):
+    # JSON string escapes are YAML double-quoted escapes, so the tab and
+    # the newline in a spelling reach the loader as written
+    return config.parse_config_string(
+        "jobs:\n  - name: t\n    command: echo up\n"
+        "    schedule: {}\n".format(json.dumps(schedule)),
+        "t.yaml",
+    ).jobs[0]
+
+
+@pytest.mark.parametrize("spelling", REBOOT_SPELLINGS)
+def test_reboot_entry_reads_in_any_letter_case_like_a_yaml_job(spelling):
+    # a crontab line ends at the newline, so that spelling loses its own
+    line = spelling.rstrip("\n") + " echo up\n"
+    (job,) = config.parse_crontab_string(line, "t.crontab").jobs
+    assert job.name == "t.crontab:1"
+    assert job.command == "echo up"
+    # the reboot job that the lowercase entry makes, which reports the
+    # lowercase nickname
+    assert type(job.schedule) is str
+    assert job.schedule == "@reboot"
+    assert job.schedule_unparsed == "@reboot"
+    assert job.schedule_display == "@reboot"
+    # a YAML job with the same spelling is the same kind of job
+    assert _yaml_job(spelling).schedule == job.schedule
+
+
+@pytest.mark.parametrize("nickname", sorted(crontabs._NICKNAMES))
+def test_every_nickname_reads_in_any_letter_case(nickname):
+    (lower,) = config.parse_crontab_string(
+        nickname + " cmd\n", "t.crontab"
+    ).jobs
+    spellings = {nickname.upper(), nickname.title(), nickname.swapcase()}
+    assert nickname not in spellings
+    for spelling in sorted(spellings):
+        (job,) = config.parse_crontab_string(
+            spelling + " cmd\n", "t.crontab"
+        ).jobs
+        # the job takes the lowercase nickname, @daily for @midnight
+        assert job.schedule_unparsed == lower.schedule_unparsed, spelling
+        assert job.schedule_unparsed == job.schedule_unparsed.lower()
+        assert job.schedule == lower.schedule, spelling
+        # and a YAML job reads that spelling as the same schedule
+        assert _yaml_job(spelling).schedule == job.schedule, spelling
+
+
+# In a crontab the nickname is the first word of the line and the rest is
+# the command, so text that opens with the nickname and a blank is a reboot
+# entry there.  As a whole YAML ``schedule`` the same text is an error.
+_OPENS_WITH_REBOOT = [
+    text for text in REBOOT_NEAR_MISSES if text.split()[0] == "@reboot"
+]
+_NOT_THE_NICKNAME = [
+    text for text in REBOOT_NEAR_MISSES if text not in _OPENS_WITH_REBOOT
+]
+
+
+def test_near_miss_corpus_covers_both_kinds_of_entry():
+    assert _OPENS_WITH_REBOOT and _NOT_THE_NICKNAME
+
+
+@pytest.mark.parametrize("text", _NOT_THE_NICKNAME)
+def test_entry_that_resembles_the_reboot_nickname_is_rejected(text):
+    with pytest.raises(ConfigError) as exc:
+        config.parse_crontab_string(text + " echo up\n", "t.crontab")
+    assert "t.crontab:1" in str(exc.value)
+    with pytest.raises(ConfigError):
+        _yaml_job(text)
+
+
+@pytest.mark.parametrize("text", _OPENS_WITH_REBOOT)
+def test_reboot_entry_takes_the_rest_of_the_line_as_its_command(text):
+    (job,) = config.parse_crontab_string(
+        text.upper() + " echo up\n", "t.crontab"
+    ).jobs
+    assert job.schedule == "@reboot"
+    assert job.command == text.upper().split(None, 1)[1] + " echo up"
+    with pytest.raises(ConfigError):
+        _yaml_job(text)
 
 
 def test_escaped_percent_becomes_literal():

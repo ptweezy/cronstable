@@ -341,6 +341,51 @@ def test_crontab_midnight_entry_golden_value():
     assert job_digest(jobs[0]) == CRONTAB_MIDNIGHT_DIGEST
 
 
+def test_reboot_nickname_identity_ignores_spacing_and_keeps_letter_case():
+    # The identity hashes a schedule string as written, with its whitespace
+    # collapsed, and the reboot nickname follows that rule like every other
+    # schedule: spacing around it leaves the identity alone, and another
+    # letter case is another identity, the way @DAILY differs from @daily.
+    reboot = _jobs(job_yaml("a", schedule="@reboot"))
+    for spaced in (" @reboot", "@reboot ", "  @reboot  ", "\t@reboot\t"):
+        jobs = _jobs(job_yaml("a", schedule=spaced))
+        assert jobs[0].schedule == "@reboot", spaced
+        assert canonical_job(jobs[0])["schedule"] == "@reboot"
+        assert job_digest(jobs[0]) == job_digest(reboot[0]), spaced
+        assert job_set_id(jobs) == job_set_id(reboot), spaced
+    seen = {job_set_id(reboot)}
+    for spelling in ("@REBOOT", "@Reboot", "@rEbOoT"):
+        jobs = _jobs(job_yaml("a", schedule=spelling))
+        # one schedule for the scheduler, one identity per spelling
+        assert jobs[0].schedule == "@reboot", spelling
+        assert canonical_job(jobs[0])["schedule"] == spelling
+        assert job_digest(jobs[0]) != job_digest(reboot[0]), spelling
+        assert job_set_id(jobs) not in seen, spelling
+        seen.add(job_set_id(jobs))
+        # spacing collapses for these spellings too
+        spaced = job_yaml("a", schedule=" " + spelling + " ")
+        assert _id(spaced) == job_set_id(jobs), spelling
+
+
+def test_crontab_nickname_identity_ignores_letter_case():
+    # the crontab loader hands a nickname to the job in lowercase, so an
+    # entry written @REBOOT is the job that the @reboot entry makes
+    reboot = _crontab_jobs("@reboot /usr/local/bin/warm-cache\n")
+    for spelling in ("@REBOOT", "@Reboot"):
+        jobs = _crontab_jobs(spelling + " /usr/local/bin/warm-cache\n")
+        assert canonical_job(jobs[0])["schedule"] == "@reboot"
+        assert canonical_job(jobs[0]) == canonical_job(reboot[0])
+        assert job_digest(jobs[0]) == job_digest(reboot[0]), spelling
+        assert job_set_id(jobs) == job_set_id(reboot), spelling
+    # the same holds for the nicknames that have a timetable
+    daily = _crontab_jobs("@daily /usr/local/bin/rotate-logs\n")
+    for spelling in ("@DAILY", "@Daily", "@MIDNIGHT"):
+        jobs = _crontab_jobs(spelling + " /usr/local/bin/rotate-logs\n")
+        assert canonical_job(jobs[0])["schedule"] == "@daily"
+        assert job_digest(jobs[0]) == job_digest(daily[0]), spelling
+        assert job_set_id(jobs) == job_set_id(daily), spelling
+
+
 def test_environment_order_independent():
     one = job_yaml(
         "a",

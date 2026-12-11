@@ -33,8 +33,10 @@ import zoneinfo
 
 import pytest
 
+from cronstable.config import ConfigError, parse_config_string
 from cronstable.cronexpr import CronTab
 from cronstable.croninfo import describe_cron
+from tests._configs import REBOOT_NEAR_MISSES, REBOOT_SPELLINGS
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 
@@ -354,3 +356,60 @@ def test_client_engine_matches_daemon_engine_across_zone_transitions():
                 case["fromMs"] / 1000, datetime.UTC
             ).isoformat(),
         )
+
+
+def test_client_engine_reads_the_reboot_nickname_like_the_daemon():
+    """A job row and the schedule sandbox parse the schedule text as the
+    configuration wrote it, so the client takes the reboot nickname in the
+    letter cases and spacing that a configuration loads as a reboot job,
+    and describes it in the daemon's words. Text that only resembles the
+    nickname is no reboot schedule on either side."""
+    exprs = list(REBOOT_SPELLINGS) + list(REBOOT_NEAR_MISSES)
+    daemon = {}
+    for expr in exprs:
+        try:
+            job = parse_config_string(
+                "jobs:\n  - name: t\n    command: 'true'\n"
+                "    schedule: {}\n".format(json.dumps(expr)),
+                "",
+            ).jobs[0]
+        except ConfigError:
+            daemon[expr] = False
+        else:
+            daemon[expr] = job.schedule == "@reboot"
+    assert [daemon[expr] for expr in exprs] == (
+        [True] * len(REBOOT_SPELLINGS) + [False] * len(REBOOT_NEAR_MISSES)
+    )
+
+    with playwright_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as exc:  # no chromium provisioned
+            pytest.skip("playwright chromium unavailable: {}".format(exc))
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.set_content("<html><body></body></html>")
+        page.add_script_tag(content=_engine_script())
+        results = page.evaluate(
+            """(exprs) => exprs.map((expr) => {
+                try {
+                    return {
+                        type: window.__engine.parseCron(expr).type,
+                        describe: window.__engine.describeCron(expr),
+                    };
+                } catch (err) {
+                    return { threw: String(err) };
+                }
+            })""",
+            exprs,
+        )
+        browser.close()
+
+    assert not errors, errors
+    for expr, js in zip(exprs, results, strict=True):
+        assert "threw" not in js, "client engine threw on {!r}: {}".format(
+            expr, js.get("threw")
+        )
+        assert (js["type"] == "reboot") is daemon[expr], expr
+        assert js["describe"] == describe_cron(expr), expr
