@@ -543,19 +543,91 @@ sleep() { echo "DELAY:$1"; }
         [f"VERIFY:{digest}  {archive}"] if fetched else []
     )
     # The script unpacks only a verified archive and runs the interpreter
-    # only from one: once for its version and once for the libpython and
-    # ssl probe.
+    # only from one: once for its version, once for the libpython and ssl
+    # probe, and once to drop the build flags the image gcc rejects.
     installed = fetched and digest_ok
     assert [line for line in out if line.startswith("UNPACK:")] == (
         [f"UNPACK:-xzf {archive} -C {prefix} --strip-components=1"]
         if installed
         else []
     )
+    cflags = (ROOT / ".github/scripts/pbs_cflags.py").as_posix()
     assert [line for line in out if line.startswith("RUN:")] == (
-        ["RUN:-VV", "RUN:-"] if installed else []
+        ["RUN:-VV", "RUN:-", f"RUN:{cflags}"] if installed else []
     )
     if not fetched:
         assert "still failing after 5 attempts" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # The sysconfig data module, with a literal that pprint split.
+        (
+            "'BASECFLAGS': '-fno-omit-frame-pointer "
+            "-mno-omit-leaf-frame-pointer '\n"
+            "               '-marm -mno-thumb -Wsign-compare',\n",
+            "'BASECFLAGS': '-fno-omit-frame-pointer '\n"
+            "               '-marm -Wsign-compare',\n",
+        ),
+        # The config Makefile.
+        (
+            "BASECFLAGS=-mno-thumb -marm\nCFLAGS=$(BASECFLAGS) -O3\n",
+            "BASECFLAGS=-marm\nCFLAGS=$(BASECFLAGS) -O3\n",
+        ),
+        # The JSON copy, where the flag ends a string.
+        ('"CFLAGS": "-marm -mno-thumb"', '"CFLAGS": "-marm "'),
+        # A longer flag that starts with a rejected one stays.
+        (
+            "-mno-thumb-interwork -mno-thumb",
+            "-mno-thumb-interwork ",
+        ),
+    ],
+)
+def test_rejected_frame_pointer_flags_leave_whole_tokens(text, expected):
+    # gcc rejects these two on armv7; the others in each sample stay.
+    flags = ["-mno-omit-leaf-frame-pointer", "-mno-thumb"]
+    assert load("pbs_cflags").strip_flags(text, flags) == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX compiler stub")
+def test_frame_pointer_flags_are_tested_like_configure(tmp_path):
+    # configure keeps a flag only when an empty file compiles with it and
+    # -Werror. The stub compiler rejects -mno-thumb, as armv7 gcc does.
+    compiler = tmp_path / "cc"
+    compiler.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> "$0.log"\n'
+        "for arg; do\n"
+        '    [ "$arg" = -mno-thumb ] && exit 1\n'
+        "done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    compiler.chmod(0o755)
+    pbs_cflags = load("pbs_cflags")
+    assert pbs_cflags.accepts([str(compiler)], "-marm")
+    assert not pbs_cflags.accepts([str(compiler)], "-mno-thumb")
+    calls = (tmp_path / "cc.log").read_text(encoding="utf-8").splitlines()
+    assert calls == [
+        f"-Werror {flag} -x c -c - -o {os.devnull}"
+        for flag in ("-marm", "-mno-thumb")
+    ]
+
+
+# The binaries-freebsd prepare script for one matrix row, safe to run on the
+# test host: openssl resolves through $PATH.
+def freebsd_prepare(row):
+    step = next(
+        s
+        for s in workflow()["jobs"]["binaries-freebsd"]["steps"]
+        if s.get("uses", "").startswith("vmactions/freebsd-vm@")
+    )
+    return (
+        step["with"]["prepare"]
+        .replace("${{ matrix.pkgs }}", row["pkgs"])
+        .replace("/usr/local/bin/openssl", "openssl")
+    )
 
 
 @pytest.mark.parametrize(
@@ -576,11 +648,6 @@ def test_freebsd_installs_the_openssl_port_at_35_or_later(version, ok):
     if shell is None or not Path(shell).is_file():
         pytest.skip("Bash required for the FreeBSD package setup harness")
     job = workflow()["jobs"]["binaries-freebsd"]
-    step = next(
-        s
-        for s in job["steps"]
-        if s.get("uses", "").startswith("vmactions/freebsd-vm@")
-    )
     # Only `pkg install` succeeds: `pkg rquery` exits without output on a
     # VM that has no catalogue yet, so the step cannot use it.
     prelude = """
@@ -593,11 +660,7 @@ openssl() { echo "$OPENSSL_VERSION"; }
 """
     for row in job["strategy"]["matrix"]["include"]:
         assert "openssl" not in row["pkgs"], row
-        prepare = (
-            step["with"]["prepare"]
-            .replace("${{ matrix.pkgs }}", row["pkgs"])
-            .replace("/usr/local/bin/openssl", "openssl")
-        )
+        prepare = freebsd_prepare(row)
         result = subprocess.run(
             [shell, "-c", prelude + prepare],
             cwd=ROOT,
@@ -619,6 +682,50 @@ openssl() { echo "$OPENSSL_VERSION"; }
         if not ok:
             assert "must be 3.5 or later" in result.stderr
             assert version in result.stderr
+
+
+# pkg fails its first $FAILURES installs, and sleep only records the backoff.
+FREEBSD_RETRY_STUBS = """
+attempts=0
+pkg() {
+    [ "$1" = install ] || return 1
+    attempts=$((attempts + 1))
+    echo "INSTALL:$attempts"
+    [ "$attempts" -gt "$FAILURES" ]
+}
+openssl() { echo "OpenSSL 3.5.9 (stub)"; }
+sleep() { echo "DELAY:$1"; }
+"""
+
+
+@pytest.mark.parametrize("failures", [0, 2, 5])
+def test_freebsd_retries_package_downloads(failures):
+    # The step retries a package install that fails on a mirror error.
+    shell = shutil.which("bash")
+    if os.name == "nt":
+        shell = str(Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe")
+    if shell is None or not Path(shell).is_file():
+        pytest.skip("Bash required for the FreeBSD package setup harness")
+    job = workflow()["jobs"]["binaries-freebsd"]
+    for row in job["strategy"]["matrix"]["include"]:
+        result = subprocess.run(
+            [shell, "-c", FREEBSD_RETRY_STUBS + freebsd_prepare(row)],
+            cwd=ROOT,
+            env={**os.environ, "FAILURES": str(failures)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        ok = failures < 5
+        assert (result.returncode == 0) == ok, result.stdout + result.stderr
+        # The package install succeeds on attempt failures + 1, and the
+        # openssl install on the next attempt. Five failures use up the
+        # retry before openssl.
+        installs = failures + 2 if ok else 5
+        assert result.stdout.count("INSTALL:") == installs
+        assert result.stdout.count("DELAY:") == min(failures, 4)
+        if not ok:
+            assert "still failing after 5 attempts" in result.stderr
 
 
 # Processes are files in $STATE/proc, named by pid and holding the parent
@@ -1149,6 +1256,7 @@ def test_every_required_build_and_preparation_gates_publication():
         "backends-live",
         "cgroups-live",
         "tls-openssl1",
+        "fips-mode",
         "tox-static",
         "licenses",
         "preflight",
@@ -1188,6 +1296,7 @@ def test_builds_overlap_tests_but_advisory_jobs_wait_for_required_rows():
         "backends-live",
         "cgroups-live",
         "tls-openssl1",
+        "fips-mode",
         "dist",
     }
     for name in checks:
@@ -1642,12 +1751,15 @@ def test_prepared_release_rejects_changed_bytes(tmp_path):
     (tmp_path / "binaries").mkdir()
     binary = tmp_path / "binaries/cronstable-linux-amd64"
     binary.write_bytes(b"validated")
-    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    (tmp_path / "SHA256SUMS").write_text(digest + "  " + binary.name + "\n")
-    verifier.verify(tmp_path)
+    for manifest, algorithm in verifier.MANIFESTS:
+        digest = hashlib.new(algorithm, binary.read_bytes()).hexdigest()
+        (tmp_path / manifest).write_text(digest + "  " + binary.name + "\n")
+    # no committed release key: tests/test_release_manifest.py covers signing
+    unsigned = tmp_path / "no-key.pem"
+    assert verifier.verify(tmp_path, unsigned) is False
     binary.write_bytes(b"changed")
     with pytest.raises(ValueError, match="checksum mismatch"):
-        verifier.verify(tmp_path)
+        verifier.verify(tmp_path, unsigned)
 
 
 def image_archive(

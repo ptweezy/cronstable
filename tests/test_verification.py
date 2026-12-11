@@ -40,6 +40,30 @@ async def test_failed_command_skips_verification(tmp_path):
     assert not output.exists()
 
 
+async def test_command_that_exits_with_an_accepted_code_is_verified():
+    # successExitCodes judges the command; the check passes on 0 alone
+    run = job("exit(1)", "pass")
+    run.config.successExitCodes = (1,)
+    await run.start()
+    await run.wait()
+    assert run.retcode == 1
+    assert not run.failed
+    assert run.verification["outcome"] == "success"
+    assert run.verification["exit_code"] == 0
+
+
+async def test_verification_fails_on_a_code_the_command_may_exit_with():
+    run = job("exit(1)", "exit(1)")
+    run.config.successExitCodes = (0, 1)
+    await run.start()
+    await run.wait()
+    assert run.retcode == 1
+    assert run.failed
+    assert "verification failed" in run.fail_reason
+    assert run.verification["exit_code"] == 1
+    assert run.verification["fail_reason"] == "command exited with code 1"
+
+
 async def test_verifier_inherits_working_directory_and_environment(tmp_path):
     run = job(
         "from pathlib import Path; Path('result').write_text('done')",
@@ -48,6 +72,31 @@ async def test_verifier_inherits_working_directory_and_environment(tmp_path):
     )
     run.config.workingDirectory = str(tmp_path)
     run.config.environment = [{"key": "EXPECTED", "value": "done"}]
+    await run.start()
+    await run.wait()
+    assert not run.failed
+    assert run.verification["outcome"] == "success"
+
+
+async def test_verifier_reads_the_runs_parameters_and_no_others(monkeypatch):
+    # a run with parameters of its own drops the ones the daemon inherited,
+    # for the check as for the command
+    monkeypatch.setenv("CRONSTABLE_PARAM_STRAY", "from-the-daemon")
+    probe = (
+        "import os; exit('CRONSTABLE_PARAM_STRAY' in os.environ "
+        "or os.environ['CRONSTABLE_PARAM_TARGET'] != 'prod')"
+    )
+    run = job(probe, probe)
+    run.owns_params = True
+    run.extra_env = {"CRONSTABLE_PARAM_TARGET": "prod"}
+    await run.start()
+    await run.wait()
+    assert not run.failed
+    assert run.verification["outcome"] == "success"
+    # any other run keeps the environment it inherits, check included
+    kept = "import os; exit('CRONSTABLE_PARAM_STRAY' not in os.environ)"
+    run = job(kept, kept)
+    run.extra_env = {"OTHER": "1"}
     await run.start()
     await run.wait()
     assert not run.failed
@@ -121,7 +170,7 @@ dags:
     template = cron.cron_dags["flow"].task_templates["export"]
     template.command = [sys.executable, "-c", "pass"]
     template.verify["command"] = [sys.executable, "-c", "print('missing rows'); exit(1)"]
-    key = await cron._dag.trigger_run("flow")
+    key = (await cron._dag.trigger("flow"))["runKey"]
     result = await _drive(cron, "flow", key)
     assert result["tasks"]["export"]["exitCode"] == 0
     assert result["tasks"]["export"]["verification"]["outcome"] == "failure"

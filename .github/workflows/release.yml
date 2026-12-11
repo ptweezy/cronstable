@@ -1,12 +1,15 @@
 name: CI
 
-# Every push (any branch) and pull request runs the static and package
-# checks, then the tox matrix beside the build fan-out: PyInstaller binaries,
-# Docker images (build-only), and the `perf` benchmark against the latest
-# release tag. A branch or pull request that changes only documentation
-# skips the fan-out (.github/scripts/build_scope.py). A release gates on ALL
-# of it except the macOS 26 rows. Outside a release this workflow publishes
-# nothing; wiki.yml publishes wiki/.
+# Every commit runs the static and package checks, then the tox matrix beside
+# the build fan-out: PyInstaller binaries, Docker images (build-only), and the
+# `perf` benchmark against the latest release tag. A push to any branch of
+# this repository runs it, and so does a pull request from a fork. The pushes
+# to a branch of this repository test a pull request from that branch, so
+# the pull request's own run only checks the DCO (see `SAME_REPO_PR` in
+# tests/test_ci_fences.py). A branch or pull request that changes only
+# documentation skips the fan-out (.github/scripts/build_scope.py). A release
+# gates on ALL of it except the macOS 26 rows. Outside a release this workflow
+# publishes nothing; wiki.yml publishes wiki/.
 #
 # A release happens ONLY on:
 #   - a push to `main` where a pushed commit SUBJECT starts with a marker:
@@ -31,13 +34,14 @@ name: CI
 # Publication starts only after every build and test job succeeds: PyPI via
 # Trusted Publishing (skip-existing, so a retry is a no-op), then the tag
 # (RELEASE_TOKEN if set, else GITHUB_TOKEN) and a GitHub Release with every
-# binary and one SHA256SUMS, then Docker images, Homebrew and winget. PyPI
-# goes first so a failed upload leaves no orphan tag.
+# binary, SHA256SUMS, and SHA512SUMS with its signature, then Docker images,
+# Homebrew and winget. PyPI goes first so a failed upload leaves no orphan
+# tag.
 
 on:
   push:
     branches: ["**"]  # build + test on every commit, on every branch
-  pull_request:       # and on every PR (covers fork PRs, which don't push here)
+  pull_request:       # fork PRs, which don't push here, and the DCO check
   workflow_dispatch:
     inputs:
       bump:
@@ -55,11 +59,14 @@ on:
         options: [gate, accept, ignore]
         default: gate
 
-# One in-flight run per (head repo, branch, kind); a same-repo push and its PR
-# share a group. The HEAD repo keeps a fork PR from a branch named `main` out
-# of the push-to-main group, where it would cancel a release mid-publish. The
-# kind gives releases their own group: `cancel-in-progress: false` protects
-# only a started run, and a queued one loses its slot to the next push.
+# One in-flight run per (head repo, branch, kind). The kind is `release`,
+# `pr` or `ci`. `pr` keeps a pull_request run apart from the push run of the
+# same commit, so neither cancels the other, and a newer commit replaces
+# the older run of its own kind. The HEAD repo keeps a fork PR from a branch
+# named `main` out of the push-to-main group, where it would cancel a release
+# mid-publish. `release` gives releases their own group:
+# `cancel-in-progress: false` protects only a started run, and a queued one
+# loses its slot to the next push.
 #
 # The release test is a loose superset of `decide` (a false negative could
 # cancel a publish): any dispatch, or a push to `main` that has a message
@@ -67,7 +74,7 @@ on:
 # Like `decide`, it ignores pull requests and other branches, so their runs
 # stay cancellable when they carry `[release` commits from main.
 concurrency:
-  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}-${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && (contains(join(github.event.commits.*.message, '|'), '[release') || github.event.commits[19] != null))) && 'release' || 'ci' }}
+  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}-${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && (contains(join(github.event.commits.*.message, '|'), '[release') || github.event.commits[19] != null))) && 'release' || github.event_name == 'pull_request' && 'pr' || 'ci' }}
   cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && (contains(join(github.event.commits.*.message, '|'), '[release') || github.event.commits[19] != null))) }}
 
 # Least-privilege default for all jobs; the publish jobs opt up to the narrower
@@ -99,7 +106,13 @@ jobs:
   # version every builder pins through SETUPTOOLS_SCM_PRETEND_VERSION. One job,
   # so both steps share a full-history checkout. This file runs on every branch
   # and PR, so the decide step enforces the main-only release rule.
+  #
+  # `version` and `tox-static` are the two jobs that every build and test job
+  # needs, so their shared `if` decides whether a run does the work. It skips
+  # the pull_request run of a commit from a branch of this repository: the
+  # push run of that commit already tests it. Such a run keeps only `dco`.
   version:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-26.04
     outputs:
       release: ${{ steps.d.outputs.release }}
@@ -121,7 +134,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.SETUP_UV_VERSION }}
       - name: Decide release
@@ -320,7 +333,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Check optional Docker Hub login
         if: needs.version.outputs.release == 'true' && env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -352,6 +365,8 @@ jobs:
           retention-days: 7
 
   tox-static:
+    # The same condition as `version`; see the comment there.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -417,7 +432,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.SETUP_UV_VERSION }}
       - name: Install runtime + distributable extras
@@ -445,22 +460,24 @@ jobs:
         os: [ubuntu-26.04, windows-latest, macos-latest]
         python: ['3.11', '3.12', '3.13', '3.14', '3.15']
         include:
-          # Linux ARM64 on the oldest and newest Python, and on 3.14, which
-          # the release binaries bundle: releases ship ARM64 artifacts, and
-          # cryptography and orjson use different wheels there.
+          # Linux ARM64 on the oldest and newest Python. The newest is the
+          # one the release binaries bundle: releases ship ARM64 artifacts,
+          # and cryptography and orjson use different wheels there.
           - os: ubuntu-26.04-arm
             python: '3.11'
           - os: ubuntu-26.04-arm
-            python: '3.14'
-          - os: ubuntu-26.04-arm
             python: '3.15'
-          # Gating win-arm64 row: the released .exe targets it.
+          # Gating win-arm64 row, on the Python the released .exe bundles.
           - os: windows-11-arm
-            python: '3.14'
+            python: '3.15'
     runs-on: ${{ matrix.os }}
-    # Cells take 2-9 minutes. 30 bounds a hung asyncio test and leaves
-    # headroom for a degraded runner VM; 20 is too tight.
-    timeout-minutes: 30
+    # Cells take 10 to 25 minutes. The slowest are the Windows cells and the
+    # Linux cell that installs Chromium and runs the browser suites. pytest
+    # stops a hung test itself (the per-test timeout in pyproject.toml), so
+    # this bound covers what pytest cannot: a slow package mirror during the
+    # Chromium install, or a degraded runner VM. 30 leaves under five minutes
+    # of headroom and cancels healthy cells.
+    timeout-minutes: 45
     steps: &tox-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -482,8 +499,12 @@ jobs:
         if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.14'
         run: |
           set -euo pipefail
+          . .github/scripts/retry.sh
           pip install playwright
-          python -m playwright install --with-deps chromium
+          # --with-deps installs Chromium's system libraries with apt, which
+          # fails when the runner cannot resolve or reach a package mirror.
+          # A repeated install reuses what the last attempt finished.
+          retry 5 python -m playwright install --with-deps chromium
       # Both envs on every runner: the one for the other OS skips (the tox.ini
       # `platform` key), so each cell measures its own OS coverage profile.
       - if: ${{ !endsWith(matrix.python, 't') }}
@@ -684,7 +705,7 @@ jobs:
           docker logs etcd-plain
           exit 1
       - name: Start a kind cluster
-        uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
       - name: Run the live backend tests
         env:
           CRONSTABLE_LIVE_REQUIRED: '1'
@@ -813,7 +834,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.SETUP_UV_VERSION }}
       # Its own step, so a registry blip is retried before the tests start.
@@ -880,6 +901,77 @@ jobs:
       - version
       - tox-static
 
+  # Runs the hash and TLS call paths with RHEL 9's python3.12 while its
+  # OpenSSL serves from the FIPS provider. The other test jobs all run
+  # outside FIPS mode, where a hash call that a FIPS provider refuses still
+  # passes (wiki/Cryptographic-Inventory.md).
+  fips-mode:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      UBI9_PYTHON_IMAGE: registry.access.redhat.com/ubi9/python-312:1-1796314436@sha256:6a56afa30bbafbda620f5c72de6b74272fd55efe7a2790432f6f33c1bf214485
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.SETUP_UV_VERSION }}
+      # Its own step, so a registry blip is retried before the tests start.
+      - name: Pull the RHEL 9 Python image
+        run: |
+          set -euo pipefail
+          . .github/scripts/retry.sh
+          retry 5 docker pull "$UBI9_PYTHON_IMAGE"
+      - name: Run the tests on the FIPS provider
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.version.outputs.new }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/fips-mode"
+          mkdir -p "$out"
+          # The container runs as the image user, not the runner user.
+          chmod 777 "$out"
+          docker run --rm \
+            -e SETUPTOOLS_SCM_PRETEND_VERSION \
+            -e UV_HTTP_TIMEOUT -e UV_PYTHON_DOWNLOADS \
+            -v "$PWD:/src:ro" -v "$out:/out" \
+            -v "$(command -v uv):/usr/local/bin/uv:ro" \
+            "$UBI9_PYTHON_IMAGE" bash -euc '
+              # NO APOSTROPHES: this whole script is single-quoted (bash -euc).
+              # The install and the tests write into the tree, so they run
+              # on a copy of the read-only checkout.
+              cp -r /src /tmp/src
+              cd /tmp/src
+              # The system Python links the system OpenSSL. A Python that uv
+              # manages bundles an OpenSSL without a FIPS provider.
+              uv venv /tmp/venv --python python3.12
+              uv pip install --python /tmp/venv/bin/python -e ".[dev]"
+              # Red Hat builds of OpenSSL read this switch when the library
+              # loads, so it is set after the install and before the tests.
+              export OPENSSL_FORCE_FIPS_MODE=1 CRONSTABLE_FIPS_REQUIRED=1
+              /tmp/venv/bin/python -c "import _hashlib, ssl, sys; print(ssl.OPENSSL_VERSION); sys.exit(_hashlib.get_fips_mode() != 1)"
+              /tmp/venv/bin/python -m pytest --no-cov -p no:cacheprovider \
+                -v -rs --junitxml=/out/fips-mode.xml \
+                tests/test_fips_mode.py \
+                tests/test_hash_inventory.py
+            '
+          python3 - "$out/fips-mode.xml" <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(sys.argv[1]).getroot()
+          totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+          for suite in root.iter("testsuite"):
+              for key in totals:
+                  totals[key] += int(suite.get(key, 0))
+          print("hash and TLS tests on the FIPS provider:", totals)
+          assert totals["tests"] >= 1, "no test was collected"
+          assert totals["failures"] == 0 and totals["errors"] == 0
+          assert totals["skipped"] == 0, "a test skipped on the FIPS provider"
+          EOF
+    needs:
+      - version
+      - tox-static
+
   # The `release` job publishes this artifact verbatim, so the bytes checked
   # here are the bytes that ship.
   dist:
@@ -896,7 +988,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.SETUP_UV_VERSION }}
       - name: Build distributions
@@ -944,12 +1036,22 @@ jobs:
   # for tox so the Intel row does not hold a scarce macOS runner while a
   # required test is queued.
   nix:
+    # Without a name, GitHub appends the Intel row's installer URL and hash
+    # to its check name.
+    name: nix (${{ matrix.os }})
     needs: [version, preflight, tox]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.version.outputs.build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-26.04, macos-26-intel]
+        include:
+          # Nix 2.36 and later publish no Intel macOS build, so this row
+          # installs 2.35.6, the final release with one. Retirement map:
+          # wiki/Release-Pipeline.md, "Intel Mac support".
+          - os: macos-26-intel
+            nix_installer: https://releases.nixos.org/nix/nix-2.35.6/install
+            nix_installer_sha256: 6f7bf206efb54cd4941fb274930dbc74fdfc16fcb06757ef261c8d7d69cfd60e
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 60
@@ -957,8 +1059,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
+          # Both are empty on the Linux row, so the action installs its
+          # default release and checks that installer against its own hash.
+          install_url: ${{ matrix.nix_installer }}
+          install_sha256: ${{ matrix.nix_installer_sha256 }}
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: Evaluate all supported Nix systems
@@ -990,8 +1096,8 @@ jobs:
             runner: ubuntu-26.04
             platform: linux/amd64
             image: quay.io/pypa/manylinux2014_x86_64:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.14.8+20261009-x86_64-unknown-linux-gnu-install_only.tar.gz'
-            pysha: '83f9cb480b702548c592443f86209cf0fc03448d90692df257f095c01791dccc'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-x86_64-unknown-linux-gnu-install_only.tar.gz'
+            pysha: '182e7adf7e4f0e32dafac5143f00d466afd20eef45918ea170f78884e503ac18'
             floor: '2.17'
             # 64-bit, little-endian, EM_X86_64.
             archspec: elf:2:1:62
@@ -1005,8 +1111,8 @@ jobs:
             runner: ubuntu-26.04
             platform: linux/amd64
             image: quay.io/pypa/manylinux2014_x86_64:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.14.8+20261009-x86_64_v3-unknown-linux-gnu-install_only.tar.gz'
-            pysha: '37f748ae662fb29f7716242ea214ac7cd64cbea545eab4eb2de16ab0b1447e68'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-x86_64_v3-unknown-linux-gnu-install_only.tar.gz'
+            pysha: 'f63f23275c9ab41e59ded3d64f1efe00f51f7a2034f043e029e0c6a521a1e88e'
             floor: '2.17'
             archspec: elf:2:1:62
             nacl: hard
@@ -1017,8 +1123,8 @@ jobs:
             runner: ubuntu-26.04-arm
             platform: linux/arm64
             image: quay.io/pypa/manylinux2014_aarch64:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.14.8+20261009-aarch64-unknown-linux-gnu-install_only.tar.gz'
-            pysha: '2a99838d2ba71c91d9c72929ee73cdfad2ccd093d7746a14094f50e583989ec3'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-aarch64-unknown-linux-gnu-install_only.tar.gz'
+            pysha: '362378c07e01f1d7b18406760ace75e794c21dfff3693535b1bbffe88eec2e52'
             floor: '2.17'
             archspec: elf:2:1:183   # 64-bit, little-endian, EM_AARCH64
             nacl: hard
@@ -1032,8 +1138,8 @@ jobs:
             # manylinux_2_28: the only ppc64le cryptography wheel is tagged
             # manylinux_2_28, so the floor here is 2.28 (RHEL 8, Debian 10).
             image: quay.io/pypa/manylinux_2_28_ppc64le:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.14.8+20261009-ppc64le-unknown-linux-gnu-install_only.tar.gz'
-            pysha: '378833ef071e097935f96ba2e1ee3fb0623f4bfd1ae69fe49bfdcee79637eb4a'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-ppc64le-unknown-linux-gnu-install_only.tar.gz'
+            pysha: 'd9af6aa7469ddfe82b6f51ad7c32565368aa124cdc83863ccae746c5a0535a73'
             floor: '2.28'
             archspec: elf:2:1:21    # 64-bit, little-endian, EM_PPC64
             nacl: soft
@@ -1045,8 +1151,8 @@ jobs:
             platform: linux/s390x
             qemu: true
             image: quay.io/pypa/manylinux2014_s390x:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.14.8+20261009-s390x-unknown-linux-gnu-install_only.tar.gz'
-            pysha: 'e7dec125d83b556789f6b4a3bdadf60d2c18b0ad517bd30620d90651b7cb403f'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-s390x-unknown-linux-gnu-install_only.tar.gz'
+            pysha: 'd5ad8401c18d8d08f27aacf80c37530388f3e64d39be375ff7932273c1215154'
             floor: '2.17'
             archspec: elf:2:2:22    # 64-bit, BIG-endian, EM_S390
             nacl: soft
@@ -1063,8 +1169,8 @@ jobs:
             qemu: true
             # No manylinux2014 armv7l image exists; this one sets a 2.31 floor.
             image: quay.io/pypa/manylinux_2_31_armv7l:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.14.8+20261009-armv7-unknown-linux-gnueabihf-install_only.tar.gz'
-            pysha: '803714458e62af8a78f33d4b1ddd83fad35ccc1c313e2214ac0fb3f85b364e2f'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-armv7-unknown-linux-gnueabihf-install_only.tar.gz'
+            pysha: 'fdd489fc5072028cd4d1d353bba4ee33b1eec8fb6c0aa47e7e32e0ea13ed126b'
             floor: '2.31'
             archspec: elf:1:1:40    # 32-bit, little-endian, EM_ARM
             # Hard-float, and nothing in the bundle may need above ARMv7.
@@ -1181,9 +1287,10 @@ jobs:
               # else a source build. verify_extra.py uninstalls a build that
               # cannot run a loop (QEMU can miscompile), leaving asyncio.
               sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-              # Bundle orjson (the `speedups` extra): a wheel on amd64/arm64,
-              # else a Rust build via RUST_SETUP. Without either, the binary
-              # uses the byte-compatible stdlib encoder in cronstable/_json.
+              # Bundle orjson (the `speedups` extra): a Rust build via
+              # RUST_SETUP, because the cp315 orjson wheels for glibc need
+              # glibc 2.39 or later. Without Rust, the binary uses the
+              # byte-compatible stdlib encoder in cronstable/_json.
               RUST_SETUP=""
               if [ "${{ matrix.rust }}" = "1" ]; then
                 RUST_SETUP="$RUST_SETUP_CMD"
@@ -1334,7 +1441,7 @@ jobs:
           # limits on each rustup download make a stalled attempt fail, so
           # curl and `retry` both retry it.
           - libc: musl
-            image: python:3.14-alpine3.23
+            image: python:3.15-alpine3.23
             suffix: -musl
             toolchain: 'retry 5 apk add --no-cache build-base libffi-dev zlib-dev'
             nacl_tools: 'retry 3 apk add --no-cache libffi-dev make >/dev/null 2>&1 || true'
@@ -1345,7 +1452,7 @@ jobs:
             pq_tools: 'retry 5 apk add --no-cache rust cargo openssl-dev pkgconf'
           - libc: glibc
             # Overridden per row: bookworm for i686, trixie for riscv64.
-            image: python:3.14-slim-trixie
+            image: python:3.15-slim-trixie
             suffix: ''
             toolchain: 'retry 5 apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update && retry 5 apt-get -o Acquire::Retries=5 install -y --no-install-recommends build-essential libffi-dev zlib1g-dev'
             nacl_tools: 'retry 3 apt-get -o Acquire::Retries=5 install -y --no-install-recommends libffi-dev make >/dev/null 2>&1 || true'
@@ -1387,7 +1494,7 @@ jobs:
           # build for the manylinux route. riscv64 needs trixie for the port.
           - libc: glibc
             arch: i686
-            image: python:3.14-slim-bookworm
+            image: python:3.15-slim-bookworm
             floor: '2.36'
             # bookworm has OpenSSL 3.0 and rustc 1.63 (cryptography needs 3.5
             # and 1.83), so pq_openssl builds with rustup Rust and a static
@@ -1398,7 +1505,7 @@ jobs:
             pq_openssl: '1'
             pq_tools: 'retry 5 apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates perl make pkg-config'
             rust_setup: '. /src/.github/scripts/retry.sh && retry 5 apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update && retry 5 apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates && retry 3 curl --proto =https --tlsv1.2 --retry 5 --retry-connrefused --retry-delay 5 --connect-timeout 30 --max-time 60 -sSfo /tmp/rustup.sh https://sh.rustup.rs && env CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup sh /tmp/rustup.sh -y --default-toolchain stable --default-host i686-unknown-linux-gnu --profile minimal --no-modify-path'
-          - {libc: glibc, arch: riscv64, image: python:3.14-slim-trixie, floor: '2.41', pq: soft, pq_src: '1'}
+          - {libc: glibc, arch: riscv64, image: python:3.15-slim-trixie, floor: '2.41', pq: soft, pq_src: '1'}
     runs-on: ${{ matrix.runner }}
     steps:
       # Shallow checkout; see the dist job.
@@ -1571,7 +1678,7 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  # Self-contained MIPS binaries. Its own job because no `python:3.14-*` image
+  # Self-contained MIPS binaries. Its own job because no `python:3.15-*` image
   # has a mips variant: the base is Debian, Python comes from apt (3.11, the
   # newest for this port), and the build uses a venv because bookworm marks
   # that interpreter externally managed (PEP 668).
@@ -1702,7 +1809,7 @@ jobs:
   # Self-contained binaries for the legacy 32-bit ARM ABIs, both glibc:
   # hard-float ARMv6 (Raspberry Pi 1 and Zero) and soft-float armel (Kirkwood
   # NAS boxes). Debian armhf is ARMv7, so no `library/debian` or
-  # `python:3.14-*` image can supply an ARMv6 base; Python comes from apt
+  # `python:3.15-*` image can supply an ARMv6 base; Python comes from apt
   # (3.11), as on MIPS. PyPI has no ARMv6 or armel wheels, so everything
   # compiles, PyInstaller included. Two guards keep ARMv7 code out.
   # _PYTHON_HOST_PLATFORM: QEMU reports armv7l from uname, and this makes pip
@@ -1869,7 +1976,7 @@ jobs:
     steps: *legacy-arm-steps
 
   # Self-contained LoongArch binaries, glibc and musl. Its own job because
-  # `library/debian`, `library/alpine` and `python:3.14-*` have no loong64:
+  # `library/debian`, `library/alpine` and `python:3.15-*` have no loong64:
   # both bases are third-party, and the musl row installs Python from apk.
   # They target the new-world ABI; old-world distros (Loongnix, Kylin, UOS)
   # are binary-incompatible and not served. PyPI has no loong64 wheels, so
@@ -1887,7 +1994,7 @@ jobs:
             suffix: ''
             # A python.org build on Debian trixie: the only tag line in this
             # namespace that gets rebuilt (sid-slim and forky-slim are stale).
-            image: ghcr.io/loong64/python:3.14-slim-trixie
+            image: ghcr.io/loong64/python:3.15-slim-trixie
             toolchain: 'retry 5 apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update && retry 5 apt-get -o Acquire::Retries=5 install -y --no-install-recommends build-essential libffi-dev zlib1g-dev curl ca-certificates'
             rust_setup: '. /src/.github/scripts/retry.sh && retry 3 curl --proto =https --tlsv1.2 --retry 5 --retry-connrefused --retry-delay 5 --connect-timeout 30 --max-time 60 -sSfo /tmp/rustup.sh https://sh.rustup.rs && env CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup sh /tmp/rustup.sh -y --default-toolchain stable --profile minimal --no-modify-path'
             # OpenSSL 3.5 headers for the cryptography source build; Rust
@@ -2046,8 +2153,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.14'  # set explicitly; don't rely on the runner's preinstalled patch level
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+          python-version: '3.15'  # set explicitly; don't rely on the runner's preinstalled patch level
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.SETUP_UV_VERSION }}
       - name: Prepare macOS signing credentials
@@ -2105,8 +2212,8 @@ jobs:
         run: |
           set -euo pipefail
           # Install into a throwaway uv venv on the runner's native arch and
-          # freeze from it with `uv run` (uv discovers the setup-python 3.14).
-          uv venv --python "${{ steps.runtime.outputs.python-path || '3.14' }}"
+          # freeze from it with `uv run` (uv discovers the setup-python 3.15).
+          uv venv --python "${{ steps.runtime.outputs.python-path || '3.15' }}"
           uv pip install -r pyinstaller/build-requirements.txt
           uv pip install .                     # bakes the pinned version into cronstable/version.py
           # Bundle uvloop, orjson and isal (see binaries): wheels on both
@@ -2277,13 +2384,13 @@ jobs:
           - arch: amd64
             vmarch: x86_64
             # Host-native, so the orjson Rust build is cheap enough to try.
-            pkgs: python314 rust gmake pkgconf libsodium
+            pkgs: python315 rust gmake pkgconf libsodium
             orjson: '1'
             pq: '1'
             cflags: -I/usr/local/include
           - arch: amd64v3
             vmarch: x86_64
-            pkgs: python314 rust gmake pkgconf libsodium libffi sqlite3
+            pkgs: python315 rust gmake pkgconf libsodium libffi sqlite3
             orjson: '1'
             pq: '1'
             cflags: -I/usr/local/include
@@ -2293,7 +2400,7 @@ jobs:
             # compile from Rust source, and stdlib json is the fallback.
             # cryptography is built anyway because post-quantum push needs
             # it; a build that fails the X-Wing probe leaves x25519 sealing.
-            pkgs: python314 rust gmake pkgconf libsodium
+            pkgs: python315 rust gmake pkgconf libsodium
             orjson: '0'
             pq: '1'
             cflags: -I/usr/local/include -include sys/cdefs.h
@@ -2307,7 +2414,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build binary (FreeBSD ${{ matrix.vmarch }})
-        uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.version.outputs.new }}
         with:
@@ -2323,10 +2430,13 @@ jobs:
           envs: 'SETUPTOOLS_SCM_PRETEND_VERSION'
           prepare: |
             set -eu
+            . .github/scripts/retry.sh
             # The base OpenSSL 3.0 cannot seal ML-KEM, so the build links
-            # the OpenSSL 3.5 port, security/openssl.
-            pkg install -y ${{ matrix.pkgs }}
-            pkg install -y openssl
+            # the OpenSSL 3.5 port, security/openssl. pkg fetches every
+            # package before it installs any, so a retry after a mirror
+            # error repeats only downloads.
+            retry 5 pkg install -y ${{ matrix.pkgs }}
+            retry 5 pkg install -y openssl
             # The cryptography build is soft: against an older OpenSSL it
             # drops ML-KEM and the job still passes. Fail here instead.
             case "$(/usr/local/bin/openssl version)" in
@@ -2340,12 +2450,12 @@ jobs:
             set -eu
             . .github/scripts/retry.sh
 
-            # lang/python314 is built --without-ensurepip, so the venv has no
+            # lang/python315 is built --without-ensurepip, so the venv has no
             # pip; bootstrap it with base fetch, retrying only the download.
-            runtime=python3.14
+            runtime=python3.15
             if [ "${{ matrix.arch }}" = amd64v3 ]; then
               CFLAGS="-I/usr/local/include" LDFLAGS="-L/usr/local/lib" \
-                python3.14 docker/python_runtime.py --variant amd64v3 --prefix /tmp/cronstable-python-amd64v3
+                python3.15 docker/python_runtime.py --variant amd64v3 --prefix /tmp/cronstable-python-amd64v3
               runtime=/tmp/cronstable-python-amd64v3/bin/python3
               RUSTFLAGS="-C target-cpu=x86-64-v3"
               export RUSTFLAGS
@@ -2413,7 +2523,7 @@ jobs:
             mv dist/cronstable "dist/cronstable-freebsd-${{ matrix.arch }}"
             # Package with pkg(8) inside the VM; freebsd_pkg.py says why fpm
             # on Linux is not equivalent. The script is stdlib-only.
-            python3.14 .github/scripts/freebsd_pkg.py               "$SETUPTOOLS_SCM_PRETEND_VERSION"               "dist/cronstable-freebsd-${{ matrix.arch }}" dist/pkgout
+            python3.15 .github/scripts/freebsd_pkg.py               "$SETUPTOOLS_SCM_PRETEND_VERSION"               "dist/cronstable-freebsd-${{ matrix.arch }}" dist/pkgout
             # Install the package to run its post-install (pw service account)
             # and prove the payload runs from its installed path.
             pkg add dist/pkgout/cronstable-*.pkg
@@ -2482,7 +2592,7 @@ jobs:
             # gives pkg a configuration directory that lists only the local
             # repository.
             next="${SETUPTOOLS_SCM_PRETEND_VERSION},1"
-            python3.14 .github/scripts/freebsd_pkg.py "$next" \
+            python3.15 .github/scripts/freebsd_pkg.py "$next" \
               "dist/cronstable-freebsd-${{ matrix.arch }}" /tmp/cronstable-next
             pkg repo /tmp/cronstable-next
             mkdir /tmp/cronstable-repos
@@ -2655,7 +2765,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build binary (NetBSD 11.0 amd64)
-        uses: vmactions/netbsd-vm@c8a0d7ddb84619a7a8cc4e652efa7950b3fd9f92 # v1.5.2
+        uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1.5.3
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.version.outputs.new }}
         with:
@@ -2769,7 +2879,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build binary (OmniOS r151054 amd64)
-        uses: vmactions/omnios-vm@9576f0b6d15e7696548409baa533bc0a339caf42 # v1.3.7
+        uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.version.outputs.new }}
         with:
@@ -2925,9 +3035,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: py
         with:
-          python-version: '3.14'
+          python-version: '3.15'
           architecture: ${{ matrix.pyarch }}
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.SETUP_UV_VERSION }}
       - name: Build amd64v3 Python
@@ -2945,8 +3055,8 @@ jobs:
           CRONSTABLE_BUNDLE: both
         run: |
           set -euo pipefail
-          # Pass the interpreter path, not `--python 3.14`: on the i686 row a
-          # bare version can resolve to the x64 3.14 and ship a 64-bit build
+          # Pass the interpreter path, not `--python 3.15`: on the i686 row a
+          # bare version can resolve to the x64 3.15 and ship a 64-bit build
           # under a 32-bit name.
           uv venv --python "${{ steps.runtime.outputs.python-path || steps.py.outputs.python-path }}"
           uv pip install -r pyinstaller/build-requirements.txt
@@ -3537,7 +3647,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.SETUP_UV_VERSION }}
       - name: Install current and baseline environments
@@ -4180,6 +4290,19 @@ jobs:
              "$work"/
           ( cd "$work" && sha256sum -- * ) > SHA256SUMS
           cat SHA256SUMS
+          # The same files under SHA-512: the manifest that the next step
+          # signs.
+          ( cd "$work" && sha512sum -- * ) > SHA512SUMS
+
+      # A detached ML-DSA-87 signature over SHA512SUMS, written beside it as
+      # SHA512SUMS.sig. The committed public key is the switch: with none in
+      # the tree this step signs nothing, and with one a missing secret fails
+      # the release. See packaging/release-signing/README.md. The secret
+      # reaches this one step.
+      - name: Sign the release manifest
+        env:
+          RELEASE_MLDSA87_KEY: ${{ secrets.RELEASE_MLDSA87_KEY }}
+        run: bash .github/scripts/sign_release_manifest.sh SHA512SUMS
 
       # Scoop is a pull channel: once this file is in ScoopInstaller/Extras,
       # its Excavator bot updates it from each release SHA256SUMS asset.
@@ -4263,6 +4386,8 @@ jobs:
             dist/
             binaries/
             SHA256SUMS
+            SHA512SUMS
+            SHA512SUMS.sig
             scoop/
             homebrew/
             perf/
@@ -4288,6 +4413,7 @@ jobs:
       - backends-live
       - cgroups-live
       - tls-openssl1
+      - fips-mode
       - tox-static
       - licenses
       - release-prepare
@@ -4305,7 +4431,9 @@ jobs:
           persist-credentials: true
 
       # release-prepare assembled and hashed the wheel, sdist and binaries:
-      # publish those exact bytes rather than rebuilding.
+      # publish those exact bytes rather than rebuilding. The check covers
+      # both manifests, and the ML-DSA-87 signature of SHA512SUMS whenever
+      # the release public key is committed.
       - name: Download prepared release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -4353,7 +4481,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.version.outputs.new }}
           name: ${{ needs.version.outputs.new }}
@@ -4366,6 +4494,8 @@ jobs:
           # Release. An unmatched entry, as under perf=ignore, is skipped.
           files: |
             SHA256SUMS
+            SHA512SUMS
+            SHA512SUMS.sig
             scoop/cronstable.json
             perf/perf-summary.md
             perf/perf-results.json
@@ -4516,7 +4646,7 @@ jobs:
             type=raw,value=latest-debian,enable=${{ startsWith(matrix.distro, 'debian') }}
 
       - name: Log in to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -4524,7 +4654,7 @@ jobs:
 
       - name: Log in to Docker Hub
         if: steps.registries.outputs.dockerhub == 'true'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}

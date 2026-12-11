@@ -1,4 +1,5 @@
 import ipaddress
+import json
 import logging
 import os
 import sys
@@ -17,6 +18,7 @@ from cronstable.config import (
     parse_config_string,
 )
 from cronstable.platform import IS_WINDOWS
+from tests._configs import REBOOT_NEAR_MISSES, REBOOT_SPELLINGS
 from tests.test_netutil import (
     _lenient_getaddrinfo,
     _socket_layer,
@@ -1688,6 +1690,325 @@ def test_nan_rejected_on_float_ranges(snippet, message):
     assert message in str(exc.value)
 
 
+# --- partial failsWhen and onFailure.retry blocks ---------------------------
+#
+# Every key of the two maps is optional.  A block takes each key it leaves
+# out from the block it inherits: DEFAULT_CONFIG, then the `defaults:` blocks
+# on the way to the job.
+
+_FAILS_WHEN_DEFAULTS = DEFAULT_CONFIG["failsWhen"]
+_RETRY_DEFAULTS = DEFAULT_CONFIG["onFailure"]["retry"]
+
+
+def _block_job(snippet, defaults=""):
+    conf = config.parse_config_string(
+        defaults + "jobs:\n"
+        "  - name: test\n"
+        "    command: foo\n"
+        '    schedule: "* * * * *"\n' + snippet,
+        "",
+    )
+    (job,) = conf.jobs
+    return job
+
+
+@pytest.mark.parametrize(
+    "key, text, value",
+    [
+        ("producesStdout", "true", True),
+        ("producesStderr", "false", False),
+        ("nonzeroReturn", "false", False),
+        ("always", "true", True),
+    ],
+)
+def test_fails_when_block_with_one_key_takes_the_other_defaults(
+    key, text, value
+):
+    job = _block_job("    failsWhen:\n      {}: {}\n".format(key, text))
+    assert job.failsWhen == dict(_FAILS_WHEN_DEFAULTS, **{key: value})
+    # the block set the key away from its default, on the job alone
+    assert _FAILS_WHEN_DEFAULTS[key] is not value
+
+
+@pytest.mark.parametrize(
+    "key, text, value",
+    [
+        ("maximumRetries", "3", 3),
+        ("initialDelay", "5", 5.0),
+        ("maximumDelay", "60", 60.0),
+        ("backoffMultiplier", "1.5", 1.5),
+    ],
+)
+def test_retry_block_with_one_key_takes_the_other_defaults(key, text, value):
+    job = _block_job(
+        "    onFailure:\n      retry:\n        {}: {}\n".format(key, text)
+    )
+    assert job.onFailure["retry"] == dict(_RETRY_DEFAULTS, **{key: value})
+    # the block set the key away from its default, on the job alone
+    assert _RETRY_DEFAULTS[key] != value
+    assert job.onFailure["report"] == DEFAULT_CONFIG["onFailure"]["report"]
+
+
+def test_partial_blocks_merge_key_by_key_from_defaults_to_job():
+    conf = config.parse_config_string(
+        """
+defaults:
+  failsWhen:
+    producesStderr: false
+  onFailure:
+    retry:
+      maximumRetries: 3
+      maximumDelay: 60
+
+jobs:
+  - name: inherits
+    command: foo
+    schedule: "* * * * *"
+  - name: overrides
+    command: foo
+    schedule: "* * * * *"
+    failsWhen:
+      nonzeroReturn: false
+    onFailure:
+      retry:
+        maximumDelay: 30
+        backoffMultiplier: 3
+""",
+        "",
+    )
+    jobs = {job.name: job for job in conf.jobs}
+    inherited_fails_when = {
+        "producesStdout": False,
+        "producesStderr": False,
+        "nonzeroReturn": True,
+        "always": False,
+    }
+    inherited_retry = {
+        "maximumRetries": 3,
+        "initialDelay": 1,
+        "maximumDelay": 60,
+        "backoffMultiplier": 2,
+    }
+    assert jobs["inherits"].failsWhen == inherited_fails_when
+    assert jobs["inherits"].onFailure["retry"] == inherited_retry
+    assert conf.job_defaults["failsWhen"] == inherited_fails_when
+    assert conf.job_defaults["onFailure"]["retry"] == inherited_retry
+    assert jobs["overrides"].failsWhen == dict(
+        inherited_fails_when, nonzeroReturn=False
+    )
+    assert jobs["overrides"].onFailure["retry"] == dict(
+        inherited_retry, maximumDelay=30, backoffMultiplier=3
+    )
+
+
+def test_partial_blocks_merge_key_by_key_through_an_include(tmp_path):
+    (tmp_path / "shared.yaml").write_text(
+        "defaults:\n"
+        "  failsWhen:\n"
+        "    producesStderr: false\n"
+        "  onFailure:\n"
+        "    retry:\n"
+        "      maximumRetries: 3\n"
+        "jobs:\n"
+        "  - name: included\n"
+        "    command: echo x\n"
+        '    schedule: "0 3 * * *"\n'
+        "    failsWhen:\n"
+        "      always: true\n"
+        "    onFailure:\n"
+        "      retry:\n"
+        "        initialDelay: 5\n"
+    )
+    entry = tmp_path / "main.yaml"
+    entry.write_text(
+        "include:\n"
+        "  - shared.yaml\n"
+        "defaults:\n"
+        "  failsWhen:\n"
+        "    producesStdout: true\n"
+        "  onFailure:\n"
+        "    retry:\n"
+        "      maximumDelay: 60\n"
+        "jobs:\n"
+        "  - name: inline\n"
+        "    command: echo x\n"
+        '    schedule: "0 3 * * *"\n'
+        "    onFailure:\n"
+        "      retry:\n"
+        "        backoffMultiplier: 3\n"
+    )
+    jobs = {job.name: job for job in config.parse_config(str(entry)).jobs}
+    # a job of the included file takes that file's defaults and no others
+    assert jobs["included"].failsWhen == {
+        "producesStdout": False,
+        "producesStderr": False,
+        "nonzeroReturn": True,
+        "always": True,
+    }
+    assert jobs["included"].onFailure["retry"] == {
+        "maximumRetries": 3,
+        "initialDelay": 5,
+        "maximumDelay": 300,
+        "backoffMultiplier": 2,
+    }
+    # the inline job's retry block takes one key from each layer: the
+    # included file, the built-in defaults, this file's `defaults:`, and
+    # the job
+    assert jobs["inline"].onFailure["retry"] == {
+        "maximumRetries": 3,
+        "initialDelay": 1,
+        "maximumDelay": 60,
+        "backoffMultiplier": 3,
+    }
+    assert jobs["inline"].failsWhen == {
+        "producesStdout": True,
+        "producesStderr": False,
+        "nonzeroReturn": True,
+        "always": False,
+    }
+
+
+_PARTIAL_DAG = """
+defaults:
+  failsWhen:
+    producesStderr: false
+  onFailure:
+    retry:
+      maximumRetries: 3
+
+dags:
+  - name: pipe
+    schedule: "* * * * *"
+    tasks:
+      - id: a
+        command: foo
+      - id: b
+        command: bar
+        dependsOn:
+          - a
+        failsWhen:
+          nonzeroReturn: false
+"""
+
+# _PARTIAL_DAG with every failsWhen and retry key written out
+_SPELLED_OUT_DAG = """
+defaults:
+  failsWhen:
+    producesStdout: false
+    producesStderr: false
+    nonzeroReturn: true
+    always: false
+  onFailure:
+    retry:
+      maximumRetries: 3
+      initialDelay: 1
+      maximumDelay: 300
+      backoffMultiplier: 2
+
+dags:
+  - name: pipe
+    schedule: "* * * * *"
+    tasks:
+      - id: a
+        command: foo
+      - id: b
+        command: bar
+        dependsOn:
+          - a
+        failsWhen:
+          producesStdout: false
+          producesStderr: false
+          nonzeroReturn: false
+          always: false
+"""
+
+
+def test_partial_fails_when_reaches_dag_task_templates():
+    # failsWhen is a launch key: a task takes `defaults:` and may set its own
+    (dag_config,) = config.parse_config_string(_PARTIAL_DAG, "").dags
+    templates = dag_config.task_templates
+    assert templates["a"].failsWhen == {
+        "producesStdout": False,
+        "producesStderr": False,
+        "nonzeroReturn": True,
+        "always": False,
+    }
+    assert templates["b"].failsWhen == {
+        "producesStdout": False,
+        "producesStderr": False,
+        "nonzeroReturn": False,
+        "always": False,
+    }
+    # a task has no retry key of its own, so its template holds the block
+    # that `defaults:` left
+    for template in templates.values():
+        assert template.onFailure["retry"] == {
+            "maximumRetries": 3,
+            "initialDelay": 1,
+            "maximumDelay": 300,
+            "backoffMultiplier": 2,
+        }
+    # the schedule job stays on the built-in defaults
+    assert dag_config.schedule_job.failsWhen == _FAILS_WHEN_DEFAULTS
+    assert dag_config.schedule_job.onFailure["retry"] == _RETRY_DEFAULTS
+
+
+def test_partial_fails_when_keeps_the_dag_recovery_revision():
+    from cronstable import recovery
+
+    (partial,) = config.parse_config_string(_PARTIAL_DAG, "").dags
+    (spelled_out,) = config.parse_config_string(_SPELLED_OUT_DAG, "").dags
+    assert recovery.configuration_revision(
+        partial
+    ) == recovery.configuration_revision(spelled_out)
+
+
+@pytest.mark.parametrize(
+    "line, message",
+    [
+        ("maximumRetries: -2", "onFailure.retry.maximumRetries must be >= -1"),
+        ("initialDelay: -1", "onFailure.retry.initialDelay must be >= 0"),
+        ("initialDelay: .nan", "onFailure.retry.initialDelay must be >= 0"),
+        ("maximumDelay: 0", "onFailure.retry.maximumDelay must be > 0"),
+        (
+            "backoffMultiplier: 0",
+            "onFailure.retry.backoffMultiplier must be > 0",
+        ),
+    ],
+    ids=[
+        "maximumRetries",
+        "initialDelay",
+        "initialDelay-nan",
+        "maximumDelay",
+        "backoffMultiplier",
+    ],
+)
+def test_partial_retry_block_is_range_checked(line, message):
+    with pytest.raises(ConfigError) as exc:
+        _block_job("    onFailure:\n      retry:\n        " + line + "\n")
+    assert str(exc.value) == "Job test: " + message
+
+
+def test_partial_retry_block_is_range_checked_after_the_merge():
+    # the value out of range comes from `defaults:`, and the job's own block
+    # leaves that key out
+    defaults = "defaults:\n  onFailure:\n    retry:\n      maximumDelay: 0\n"
+    with pytest.raises(ConfigError) as exc:
+        _block_job(
+            "    onFailure:\n      retry:\n        maximumRetries: 3\n",
+            defaults=defaults,
+        )
+    assert str(exc.value) == (
+        "Job test: onFailure.retry.maximumDelay must be > 0"
+    )
+    # a job that sets the key itself replaces the inherited value
+    job = _block_job(
+        "    onFailure:\n      retry:\n        maximumDelay: 30\n",
+        defaults=defaults,
+    )
+    assert job.onFailure["retry"] == dict(_RETRY_DEFAULTS, maximumDelay=30)
+
+
 def test_sentry_fingerprint_override_replaces():
     # a job that supplies its own sentry fingerprint must replace the default
     # entirely, not have the three default entries prepended to it.
@@ -2380,6 +2701,7 @@ def test_schedule_string_seven_field_has_seconds():
         ('    schedule: "0 0 12 * * * *"\n', True),  # 7-field, explicit second
         ('    schedule: "@reboot"\n', False),
         ('    schedule: "@daily"\n', False),
+        ('    schedule: "@midnight"\n', False),
     ],
 )
 def test_has_seconds_string_forms(schedule, expect_seconds):
@@ -2425,6 +2747,75 @@ def test_schedule_object_minute_only_unchanged():
 def test_bad_schedule_string_reports_config_error(schedule):
     with pytest.raises(ConfigError, match="invalid schedule"):
         _one_job(schedule)
+
+
+def test_midnight_nickname_loads_as_the_daily_schedule():
+    # @midnight is man 5 crontab's synonym of @daily, so a line copied from
+    # a crontab into a YAML job loads.  The job keeps its own spelling and
+    # runs on the schedule @daily spells.
+    from cronstable.cronexpr import CronTab
+
+    job = _one_job('    schedule: "@midnight"\n')
+    daily = _one_job('    schedule: "@daily"\n')
+    assert job.schedule_unparsed == "@midnight"
+    assert job.schedule_display == "@midnight"
+    assert isinstance(job.schedule, CronTab)
+    assert job.schedule == daily.schedule
+    assert str(job.schedule) == "@midnight"
+    assert job.has_seconds is False
+    assert job.schedule_findings == []
+    assert job.schedule_resolved_or_none is None
+    # letter case and stray spacing read like every other nickname's
+    for spelling in ("@MIDNIGHT", "@Midnight", " @midnight "):
+        other = _one_job('    schedule: "{}"\n'.format(spelling))
+        assert other.schedule == daily.schedule, spelling
+        assert other.schedule_unparsed == spelling
+
+
+@pytest.mark.parametrize("nickname", ["@midnite", "@noon", "@midnight 5"])
+def test_unknown_schedule_nickname_is_a_config_error(nickname):
+    with pytest.raises(ConfigError, match="invalid schedule") as exc:
+        _one_job('    schedule: "{}"\n'.format(nickname))
+    assert nickname in str(exc.value)
+    assert "@-nickname" in str(exc.value)
+
+
+def _schedule_yaml(text: str) -> str:
+    # JSON string escapes are YAML double-quoted escapes, so the tab and
+    # the newline in a spelling reach the loader as written
+    return "    schedule: {}\n".format(json.dumps(text))
+
+
+@pytest.mark.parametrize("spelling", REBOOT_SPELLINGS)
+def test_reboot_nickname_loads_in_any_letter_case_and_spacing(spelling):
+    # the reboot nickname reads like the engine's own nicknames: in any
+    # letter case, with the whitespace around it ignored
+    job = _one_job(_schedule_yaml(spelling))
+    # the scheduler tells a reboot job by this exact string, so the parsed
+    # schedule is the lowercase nickname whatever the config wrote
+    assert type(job.schedule) is str
+    assert job.schedule == "@reboot"
+    # the job keeps its own spelling, as a job written @DAILY does
+    assert job.schedule_unparsed == spelling
+    assert job.schedule_display == spelling
+    assert job.has_seconds is False
+    assert job.schedule_findings == []
+    assert job.schedule_findings_json == []
+    assert job.schedule_resolved_or_none is None
+
+
+def test_reboot_nickname_in_a_block_scalar_loads():
+    # a block scalar hands the loader the nickname with a trailing newline
+    job = _one_job("    schedule: |\n      @Reboot\n")
+    assert job.schedule_unparsed == "@Reboot\n"
+    assert job.schedule == "@reboot"
+
+
+@pytest.mark.parametrize("text", REBOOT_NEAR_MISSES)
+def test_text_that_resembles_the_reboot_nickname_is_a_config_error(text):
+    with pytest.raises(ConfigError, match="invalid schedule") as exc:
+        _one_job(_schedule_yaml(text))
+    assert repr(text) in str(exc.value)
 
 
 @pytest.mark.parametrize("blank", ['""', '" "'])
@@ -2923,6 +3314,301 @@ def test_a_raise_that_may_be_refused_is_advised_at_load(
         # it has to name the job, or an operator with 300 of them cannot act
         assert "'p'" in advisories[0]
         assert "high" in advisories[0]
+
+
+# ---- successExitCodes: the exact list, its range, and inheritance ----------
+
+
+def _exit_codes(*codes):
+    """``codes`` as an already-indented ``successExitCodes`` job key."""
+    items = "".join("      - {}\n".format(code) for code in codes)
+    return "    successExitCodes:\n" + items
+
+
+def _exit_codes_job(snippet):
+    """The single job of a config carrying ``snippet`` as an extra key."""
+    return config.parse_config_string(
+        "jobs:\n"
+        "  - name: copy\n"
+        "    command: echo hi\n"
+        '    schedule: "* * * * *"\n' + snippet,
+        "",
+    ).jobs[0]
+
+
+def test_success_exit_codes_default_to_zero():
+    assert _exit_codes_job("").successExitCodes == (0,)
+    assert config.DEFAULT_SUCCESS_EXIT_CODES == (0,)
+    assert DEFAULT_CONFIG["successExitCodes"] == [0]
+
+
+def test_success_exit_codes_load_sorted_and_deduplicated():
+    job = _exit_codes_job(_exit_codes(3, 0, 1, 3))
+    assert job.successExitCodes == (0, 1, 3)
+    # the list is exact: it holds 0 only when the job writes it
+    assert _exit_codes_job(_exit_codes(1)).successExitCodes == (1,)
+    # both ends of the range of an exit code
+    assert _exit_codes_job(_exit_codes(255, 0)).successExitCodes == (0, 255)
+
+
+_INHERITED_EXIT_CODES = """
+defaults:
+  successExitCodes:
+    - 0
+    - 1
+
+jobs:
+  - name: inherits
+    command: echo hi
+    schedule: "* * * * *"
+  - name: replaces
+    command: echo hi
+    schedule: "* * * * *"
+    successExitCodes:
+      - 24
+  - name: resets
+    command: echo hi
+    schedule: "* * * * *"
+    successExitCodes:
+      - 0
+"""
+
+
+def test_success_exit_codes_replace_an_inherited_list():
+    # A job's list takes the place of the one in `defaults:`. Appending, as
+    # most lists do, would leave a job with no way to drop an inherited code.
+    merged = config.mergedicts(
+        {"successExitCodes": [0, 1]}, {"successExitCodes": [24]}
+    )
+    assert merged == {"successExitCodes": [24]}
+    conf = config.parse_config_string(_INHERITED_EXIT_CODES, "")
+    assert {job.name: job.successExitCodes for job in conf.jobs} == {
+        "inherits": (0, 1),
+        "replaces": (24,),
+        "resets": (0,),
+    }
+
+
+@pytest.mark.parametrize(
+    "codes, listed",
+    [
+        pytest.param((256,), "256", id="above-255"),
+        pytest.param((0, -1), "-1", id="negative"),
+        # every code out of range is named once, in order
+        pytest.param((300, 0, -100, 300), "-100, 300", id="several"),
+    ],
+)
+def test_success_exit_codes_outside_the_exit_code_range_are_refused(
+    codes, listed
+):
+    with pytest.raises(ConfigError) as exc:
+        _exit_codes_job(_exit_codes(*codes))
+    message = "Job copy: successExitCodes must be exit codes from 0 to 255"
+    assert "{}, got {}".format(message, listed) in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        pytest.param("    successExitCodes: 1\n", id="scalar"),
+        pytest.param("    successExitCodes:\n      - one\n", id="text"),
+    ],
+)
+def test_success_exit_codes_are_a_list_of_integers(snippet):
+    with pytest.raises(ConfigError):
+        _exit_codes_job(snippet)
+
+
+def test_success_exit_codes_from_a_dict_built_config_cannot_be_empty():
+    # with no code listed, every run would fail its exit-code test
+    job_dict = mergedicts(
+        DEFAULT_CONFIG,
+        {
+            "name": "copy",
+            "command": "echo hi",
+            "schedule": "* * * * *",
+            "successExitCodes": [],
+        },
+    )
+    with pytest.raises(
+        ConfigError,
+        match="Job copy: successExitCodes must list at least one exit code",
+    ):
+        JobConfig(job_dict)
+
+
+_EXIT_CODE_DAG = """
+defaults:
+  successExitCodes:
+    - 0
+    - 1
+
+dags:
+  - name: pipe
+    tasks:
+      - id: inherits
+        command: foo
+      - id: own
+        command: foo
+        successExitCodes:
+          - 0
+          - 24
+      - id: gate
+        type: approval
+"""
+
+
+def test_success_exit_codes_apply_to_dag_tasks():
+    # A launch key, like failsWhen: a task sets its own list, or inherits
+    # the one in `defaults:`.
+    conf = config.parse_config_string(_EXIT_CODE_DAG, "")
+    templates = conf.dags[0].task_templates
+    assert templates["inherits"].successExitCodes == (0, 1)
+    assert templates["own"].successExitCodes == (0, 24)
+    # a gate runs no command, so the inherited list does not reach it
+    assert templates["gate"].successExitCodes == (0,)
+
+
+@pytest.mark.parametrize(
+    "task, message",
+    [
+        pytest.param(
+            "      - id: a\n        command: foo\n"
+            "        skipExitCodes:\n          - 99\n          - 3\n"
+            "        successExitCodes:\n          - 0\n          - 99\n"
+            "          - 3\n",
+            "dag 'pipe': task 'a': skipExitCodes and successExitCodes both "
+            "list 3, 99. An exit code either skips the task or ends it as a "
+            "success, so list each code under one of the two keys",
+            id="code-in-both-lists",
+        ),
+        pytest.param(
+            "      - id: gate\n        type: approval\n"
+            "        successExitCodes:\n          - 0\n          - 1\n",
+            "dag 'pipe': task 'gate': an approval gate runs no command, so "
+            "it cannot set successExitCodes",
+            id="codes-on-a-gate",
+        ),
+        pytest.param(
+            "      - id: a\n        command: foo\n"
+            "        successExitCodes:\n          - 256\n",
+            "dag 'pipe': task 'a': Job pipe.a: successExitCodes must be "
+            "exit codes from 0 to 255, got 256",
+            id="out-of-range",
+        ),
+    ],
+)
+def test_success_exit_codes_on_a_dag_task_are_checked(task, message):
+    dags_yaml = "dags:\n  - name: pipe\n    tasks:\n" + task
+    with pytest.raises(ConfigError) as exc:
+        config.parse_config_string(dags_yaml, "")
+    assert message in str(exc.value)
+
+
+_SKIP_CODE_INHERITED_AS_SUCCESS = """
+defaults:
+  successExitCodes:
+    - 0
+    - 99
+
+dags:
+  - name: pipe
+    tasks:
+      - id: a
+        command: foo
+        skipExitCodes:
+          - 99
+"""
+
+
+def test_a_skip_code_cannot_be_an_inherited_success_code():
+    # the overlap is read from the effective list, wherever it was written
+    with pytest.raises(ConfigError) as exc:
+        config.parse_config_string(_SKIP_CODE_INHERITED_AS_SUCCESS, "")
+    overlap = "task 'a': skipExitCodes and successExitCodes both list 99."
+    assert overlap in str(exc.value)
+    # the task's own list replaces the inherited one, which ends the overlap
+    own_list = "        successExitCodes:\n          - 0\n"
+    conf = config.parse_config_string(
+        _SKIP_CODE_INHERITED_AS_SUCCESS + own_list, ""
+    )
+    task = conf.dags[0].tasks[0]
+    assert task.spec.skip_exit_codes == (99,)
+    assert task.job_template.successExitCodes == (0,)
+
+
+_UNRUNNABLE_EXIT_CODES = """
+jobs:
+  - name: grep
+    command: x
+    schedule: "* * * * *"
+    successExitCodes:
+      - 0
+      - 1
+      - 2
+  - name: odd
+    command: x
+    schedule: "* * * * *"
+    successExitCodes:
+      - 127
+      - 0
+      - 126
+  - name: plain
+    command: x
+    schedule: "* * * * *"
+
+dags:
+  - name: pipe
+    tasks:
+      - id: copy
+        command: x
+        successExitCodes:
+          - 0
+          - 1
+      - id: find
+        command: x
+        successExitCodes:
+          - 0
+          - 127
+"""
+
+_UNRUNNABLE_CODE_WARNING = (
+    "{}: successExitCodes holds {}. A shell exits with 126 for a file it "
+    "cannot run and 127 for a command it cannot find, so a broken command "
+    "would end the run as a success. List only the codes that the program "
+    "returns for a run that worked"
+)
+
+
+def test_unrunnable_success_exit_codes_warn_at_load(caplog):
+    conf = config.parse_config_string(_UNRUNNABLE_EXIT_CODES, "")
+    with caplog.at_level(logging.WARNING, logger="cronstable.config"):
+        config._warn_if_success_exit_codes_hide_failures(conf)
+    # 1 and 2 are what grep, diff, and robocopy return for a run that
+    # worked, so they are no cause for a warning
+    assert [record.getMessage() for record in caplog.records] == [
+        _UNRUNNABLE_CODE_WARNING.format("job 'odd'", "126, 127"),
+        _UNRUNNABLE_CODE_WARNING.format("dag 'pipe': task 'find'", "127"),
+    ]
+    # the warning changes nothing: the job keeps the codes it lists
+    assert conf.jobs[1].successExitCodes == (0, 126, 127)
+
+
+def test_a_config_load_warns_about_unrunnable_success_exit_codes(
+    tmp_path, caplog
+):
+    path = tmp_path / "cronstable.yaml"
+    job = "jobs:\n  - name: copy\n    command: x\n    schedule: '@reboot'\n"
+    path.write_text(job + _exit_codes(0, 127), encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="cronstable.config"):
+        conf = config.parse_config(str(path))
+    warned = [
+        record.getMessage()
+        for record in caplog.records
+        if "successExitCodes" in record.getMessage()
+    ]
+    assert warned == [_UNRUNNABLE_CODE_WARNING.format("job 'copy'", "127")]
+    assert conf.jobs[0].successExitCodes == (0, 127)
 
 
 # ---- resourceLimits: grammar, bounds, inheritance and the OS advisory ------
@@ -5495,8 +6181,11 @@ def test_env_interp_unterminated_default_is_linear_not_quadratic():
     # re.sub restart its ``[^}]*`` default scan to end-of-string at every
     # ``${`` offset: O(n^2), a config-load / --validate-config / hot-reload
     # stall.  The hand-written scanner keeps it amortised linear; assert via
-    # growth ratio (~4x per 2x input before the fix, ~2x after) rather than
-    # wall-clock, so a slow CI box cannot flake it.
+    # growth ratio (4x runtime per 2x input for the quadratic scan, ~2x for
+    # the linear one) rather than wall-clock.  One sample of a few
+    # milliseconds can absorb a scheduler stall on a shared CI runner, so
+    # each size keeps its best of five interleaved runs, and an 8x input gap
+    # keeps linear (~8x) far from quadratic (~64x).
     import time
 
     # unterminated (no closing ``}``): every fragment is left verbatim, and a
@@ -5507,13 +6196,14 @@ def test_env_interp_unterminated_default_is_linear_not_quadratic():
     assert config._interpolate_env_value("}" + "${a:-" * 40, "p", "loc") == (
         "}" + "${a:-" * 40
     )
-    timings = []
-    for n in (16_000, 32_000, 64_000):
-        value = "${a:-" * n
-        started = time.perf_counter()
-        config._interpolate_env_value(value, "p", "loc")
-        timings.append(time.perf_counter() - started)
-    assert timings[2] < timings[0] * 8, timings  # quadratic would be ~16x
+    values = ["${a:-" * n for n in (8_000, 64_000)]
+    timings = [float("inf")] * len(values)
+    for _ in range(5):
+        for i, value in enumerate(values):
+            started = time.perf_counter()
+            config._interpolate_env_value(value, "p", "loc")
+            timings[i] = min(timings[i], time.perf_counter() - started)
+    assert timings[1] < timings[0] * 24, timings
 
 
 def test_env_interp_skip_is_structural_not_by_key_name(monkeypatch):

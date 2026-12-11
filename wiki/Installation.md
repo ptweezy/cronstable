@@ -25,7 +25,7 @@ Installing the `cronstable` distribution pulls in the following, taken from
 | --- | --- |
 | `strictyaml` | `>=1.7.3,<2` |
 | `aiohttp` | `>=3.14.4,<4` |
-| `sentry-sdk` | `>=2.8.0,<3` |
+| `sentry-sdk` | `>=2.8.0,<4` |
 | `aiosmtplib` | `>=5.1.3,<6` |
 | `jinja2` | `>=3.1.6,<4` |
 | `tzdata` | `>=2024.1` |
@@ -101,7 +101,7 @@ FROM ghcr.io/ptweezy/cronstable:latest
 COPY cronstable.yaml /etc/cronstable.d/cronstable.yaml
 ```
 
-The image is built from `python:3.14-slim` (a multi-stage build that copies a
+The image is built from `python:3.15-slim` (a multi-stage build that copies a
 self-contained venv into the runtime stage) and sets `PYTHONUNBUFFERED=1` and
 `PYTHONDONTWRITEBYTECODE=1`. It requires no writable paths at runtime. For the
 hardened Kubernetes/Docker setup (read-only root filesystem, dropped
@@ -124,12 +124,12 @@ also available explicitly as `-debian`:
 
 | Tag suffix | Base image | Python | Notes |
 | --- | --- | --- | --- |
-| *(none)* / `-debian` | `python:3.14-slim` | 3.14 | Default. Widest architecture coverage. |
-| `-alpine` | `python:3.14-alpine` | 3.14 | musl libc; smallest image. |
+| *(none)* / `-debian` | `python:3.15-slim` | 3.15 | Default. Widest architecture coverage. |
+| `-alpine` | `python:3.15-alpine` | 3.15 | musl libc; smallest image. |
 | `-ubuntu` | `ubuntu:26.04` | 3.14 | Ubuntu LTS userland. |
 | `-rhel` | UBI 10 (`ubi-minimal`) | 3.12 | Red Hat base for RHEL / OpenShift. |
-| `-fedora` | `fedora:44` | 3.14 | Leading-edge RPM userland. |
-| `-opensuse` | `opensuse/leap:16.0` | 3.13 | SUSE / SLES family. |
+| `-fedora` | `fedora:45` | 3.15 | Leading-edge RPM userland. |
+| `-opensuse` | `opensuse/leap:16.1` | 3.13 | SUSE / SLES family. |
 | `-amazonlinux` | `amazonlinux:2023` | 3.11 | AWS-centric deployments. |
 | `-distroless` | `gcr.io/distroless/python3-debian13` | 3.13 | No shell or package manager; minimal attack surface. |
 
@@ -214,11 +214,9 @@ On a 32-bit userland with a 64-bit kernel, install the push extra as
 the 32-bit machine, so pip skips `cryptography`, which has no 32-bit wheel,
 rather than failing to build it from source.
 
-On Python 3.15, the `speedups` extra skips `isal`, which has no wheel for
-that version, so the daemon compresses responses with the standard library's
-`zlib`. The `orjson` wheels for Python 3.15 on glibc Linux require glibc 2.39
-or later, which Debian 13 and Ubuntu 24.04 provide. On an older glibc, pip
-builds `orjson` from source, which requires a Rust toolchain.
+For Python 3.15 on glibc Linux, the `orjson` wheels in the `speedups` extra
+require glibc 2.39 or later, which Debian 13 and Ubuntu 24.04 provide. On an
+older glibc, pip builds `orjson` from source, which requires a Rust toolchain.
 
 ## Install using pipx
 
@@ -378,7 +376,8 @@ apk add --allow-untrusted ./cronstable-linux-amd64v3.apk
 
 `--allow-untrusted` is required: these packages are not signed with a key in
 `/etc/apk/keys`, so apk declines them otherwise. Verify the download against the
-release's `SHA256SUMS` if your policy calls for it.
+release's `SHA256SUMS` or `SHA512SUMS` if your policy calls for it (see
+[verify a release](Release-Pipeline#verify-a-release)).
 
 Installing creates the `cronstable` service account and leaves the service
 stopped, because the shipped configuration schedules no jobs and no Alpine
@@ -667,6 +666,12 @@ wheel. The `amd64`, `amd64v3`, and `arm64` builds for Linux (both libcs),
 macOS, and Windows include it. The other builds gzip web and cluster responses with
 the standard library's `zlib`, which produces the same format more slowly.
 
+The glibc `armv7` build ships without `orjson`, the JSON library in the
+`speedups` extra, and uses the standard library JSON encoder. The Python 3.15
+`orjson` wheel for ARMv7 requires glibc 2.39, newer than the 2.31 that this
+build targets, and the build installs no Rust toolchain to compile `orjson`
+from source.
+
 The `mips64le` build covers 64-bit little-endian MIPS on glibc hosts. It is
 built in an emulated Debian bookworm container, the last Debian suite that
 carries this port, pinned to a snapshot of that archive because bookworm's LTS
@@ -738,7 +743,8 @@ The Windows binaries carry a version resource and are Authenticode-signed
 with Azure Artifact Signing. While the signing identity's reputation accrues,
 the first run of a browser-downloaded copy can still be blocked by SmartScreen.
 Choose **More info**, then **Run anyway**. If your policy calls for it,
-verify the download against the release's `SHA256SUMS`.
+verify the download against the release's `SHA256SUMS` or `SHA512SUMS` (see
+[verify a release](Release-Pipeline#verify-a-release)).
 
 The WinGet release workflow submits signed setup executables that embed the
 MSI and its one-directory payload, using the compatibility build on x64. See the

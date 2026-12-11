@@ -9,10 +9,10 @@ that needs no copy of the old package (the vectors are program OUTPUT, not
 code).  Two deliberate exceptions: the ``aware_next`` vectors pin the
 in-house engine's real-instant DST policy, because at a DST edge the legacy
 library can answer a NEGATIVE delay; and entries flagged ``"extension"``
-hold the ``L-n``, ``nW``/``LW`` and ``d#n`` day forms the legacy library
-rejected, their vectors recorded from the in-house engine, so the replay
-pins the extended dialect the same way.  Regenerate/extend the vectors
-with ``tests/gen_cron_golden.py``.
+hold the ``L-n``, ``nW``/``LW`` and ``d#n`` day forms and the ``@midnight``
+nickname, all of which the legacy library rejected, their vectors recorded
+from the in-house engine, so the replay pins the extended dialect the same
+way.  Regenerate/extend the vectors with ``tests/gen_cron_golden.py``.
 
 If the old package happens to be importable (a dev machine, never CI), a live
 differential test ALSO cross-checks every vector directly, so corpus edits
@@ -122,6 +122,82 @@ def test_str_is_stable_and_normalized():
     assert str(CronTab("*/5 * * * *")) == str(CronTab("*/5 * * * *"))
     assert str(CronTab("@daily")) == "@daily"
     assert repr(CronTab("@daily")) == "CronTab('@daily')"
+
+
+def test_every_nickname_parses_to_its_five_field_expansion():
+    # the table is the whole grammar of the @ forms: each key, in any
+    # letter case and with outer whitespace, is the schedule its
+    # expansion spells, and its lowercased name is the source
+    assert sorted(cronexpr._MACROS) == [
+        "@annually",
+        "@daily",
+        "@hourly",
+        "@midnight",
+        "@monthly",
+        "@weekly",
+        "@yearly",
+    ]
+    for nickname, fields in cronexpr._MACROS.items():
+        tab = CronTab(nickname)
+        assert tab == CronTab(fields), nickname
+        assert str(tab) == nickname
+        for spelling in (nickname.upper(), "  %s\n" % nickname.title()):
+            other = CronTab(spelling)
+            assert other == tab, spelling
+            assert str(other) == nickname, spelling
+
+
+def test_midnight_is_a_synonym_of_daily():
+    # man 5 crontab lists @midnight beside @daily: one schedule under two
+    # names, each keeping its own spelling as the source text
+    midnight, daily = CronTab("@midnight"), CronTab("@daily")
+    assert midnight == daily
+    assert midnight == CronTab("0 0 * * *")
+    assert (str(midnight), str(daily)) == ("@midnight", "@daily")
+    assert repr(midnight) == "CronTab('@midnight')"
+    assert midnight.resolved_source == "@midnight"
+    assert midnight.resolved_differs is False
+    assert (midnight.minutes, midnight.hours) == (
+        frozenset({0}),
+        frozenset({0}),
+    )
+    now = datetime.datetime(2026, 1, 7, 12, 0, 30)
+    assert midnight.next(now=now, default_utc=True) == 43170.0
+    assert midnight.prev(now=now, default_utc=True) == 43230.0
+    ny = ZoneInfo("America/New_York")
+    start = datetime.datetime(2026, 3, 7, 12, 0, tzinfo=ny)
+    fires = [next(iter(tab.occurrences(start))) for tab in (midnight, daily)]
+    assert fires[0] == fires[1] == datetime.datetime(2026, 3, 8, tzinfo=ny)
+    assert midnight.test(datetime.datetime(2026, 1, 8)) is True
+    assert midnight.test(datetime.datetime(2026, 1, 8, 0, 1)) is False
+
+
+def test_midnight_carries_no_hash_item():
+    # the h in the name follows a g, so it never opens an H item: the
+    # nickname parses the same with a hash key, without one, and with
+    # the empty key the crontab sniffer passes
+    plain = CronTab("@midnight")
+    for key in ("a-job", ""):
+        keyed = CronTab("@midnight", hash_key=key)
+        assert keyed == plain
+        assert keyed.resolved_source == "@midnight"
+        assert keyed.resolved_differs is False
+
+
+def test_unknown_nicknames_stay_errors():
+    # only the table's names are nicknames; a near miss, a nickname with
+    # trailing fields, and @reboot (the scheduler's own word, which never
+    # reaches this parser) all fail the field count
+    for text in (
+        "@midnite",
+        "@noon",
+        "@midnight *",
+        "@midnight @midnight",
+        "@reboot",
+        "@",
+    ):
+        with pytest.raises(ValueError, match="@-nickname"):
+            CronTab(text)
 
 
 def test_aware_test_reads_civil_fields():

@@ -2,11 +2,14 @@
 # Image paths and platforms live in .github/docker-matrix.json.
 # Optional fields default to empty; runtime defaults to builder, libc to gnu,
 # python to python3, and entrypoint to ["cronstable"].
-# Base images name a tag and its multi-arch index digest. Dependabot proposes
-# new digests in the generated Dockerfiles; copy them here and regenerate.
+# Each builder and runtime value names a repository and a tag. The generated
+# Dockerfile pins that tag to its multi-arch index digest on its FROM lines,
+# and the generator carries the digest into every new render, so Dependabot
+# updates it there. To pin a tag that a Dockerfile does not hold yet, run
+# python scripts/generate_build_files.py --pin IMAGE:TAG@sha256:DIGEST.
 
 [debian]
-builder = "python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170"
+builder = "python:3.15-slim"
 toolchain = '''
     retry apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update; \
     retry apt-get -o Acquire::Retries=5 install -y --no-install-recommends build-essential libffi-dev zlib1g-dev git; \
@@ -32,7 +35,7 @@ extra_labels = '''
 
 # musl wheels and the musl runtime must stay paired.
 [alpine]
-builder = "python:3.14-alpine@sha256:f6a589d43c42b9e7f7dc67a12d37132491f362859a5d750607710cc56da3bc72"
+builder = "python:3.15-alpine"
 toolchain = "    retry apk add --no-cache build-base libffi-dev git"
 python = "python"
 libc = "musl"
@@ -44,7 +47,7 @@ description = "A job scheduler with retries, alerts, saved run history, workflow
 
 # Amazon Linux's default Python is too old; use 3.11 in both stages.
 [amazonlinux]
-builder = "amazonlinux:2023@sha256:c04a1012acc483977f61f7f91c28624a39a621e56a59781319a75dec528be9b6"
+builder = "amazonlinux:2023"
 toolchain = '''
     retry dnf --setopt=retries=10 install -y python3.11 python3.11-pip python3.11-devel gcc git; \
     dnf clean all
@@ -61,7 +64,7 @@ description = "A job scheduler with retries, alerts, saved run history, workflow
 # Debian 13 provides the same Python 3.13 layout as the distroless runtime.
 # An absolute entrypoint and exec-form smoke check work without a shell.
 [distroless]
-builder = "debian:13-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad"
+builder = "debian:13-slim"
 builder_env = "ENV DEBIAN_FRONTEND=noninteractive"
 toolchain = '''
     retry apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update; \
@@ -69,14 +72,14 @@ toolchain = '''
     rm -rf /var/lib/apt/lists/*
 '''
 python = "python3.13"
-runtime = "gcr.io/distroless/python3-debian13:latest@sha256:0db804f397ca31a1498c9d94c3c1df53fe49ac8007e5942b1cb547c1c3355c09"
+runtime = "gcr.io/distroless/python3-debian13:latest"
 entrypoint = "[\"/opt/venv/bin/cronstable\"]"
 description = "A job scheduler with retries, alerts, saved run history, workflows, and dashboards for single machines and clusters (distroless)."
 
 # System libsodium avoids PyNaCl's bundled autotools tests under QEMU.
 # The runtime must carry libsodium to match the builder link.
 [fedora]
-builder = "fedora:44@sha256:43b29f65a41eb9c35e1cd5323e3bdf3b655c2357a9f4f1ff2f9c2798e5045d80"
+builder = "fedora:45"
 toolchain = '''
     retry dnf --setopt=retries=10 install -y python3 python3-pip python3-devel gcc make libffi-devel libsodium-devel git; \
     dnf clean all
@@ -98,7 +101,7 @@ description = "A job scheduler with retries, alerts, saved run history, workflow
 # python313 includes ensurepip; no separate pip package is needed.
 # System libsodium avoids emulated bundled-library builds; ship libsodium26.
 [opensuse]
-builder = "opensuse/leap:16.0@sha256:40b8e1fc290b203380b9adc7cd147ef2141f5a613c7cf7117f678f626855654e"
+builder = "opensuse/leap:16.1"
 toolchain = '''
     retry zypper --non-interactive refresh; \
     retry zypper --non-interactive install python313 python313-devel gcc make libffi-devel libsodium-devel git; \
@@ -125,12 +128,12 @@ description = "A job scheduler with retries, alerts, saved run history, workflow
 
 # UBI builder and ubi-minimal runtime share their Python 3.12 layout.
 [rhel]
-builder = "registry.access.redhat.com/ubi10/ubi:latest@sha256:7495bfa53ae7a81a58aeface0bb4858d12741832c542c29dc690d67b183b73b0"
+builder = "registry.access.redhat.com/ubi10/ubi:latest"
 toolchain = '''
     retry dnf --setopt=retries=10 install -y python3 python3-pip python3-devel gcc make libffi-devel git; \
     dnf clean all
 '''
-runtime = "registry.access.redhat.com/ubi10/ubi-minimal:latest@sha256:ab67cd02caf8706e34a695a1432ebe965934f6128ec352a6c3f4048b43a4fb5e"
+runtime = "registry.access.redhat.com/ubi10/ubi-minimal:latest"
 runtime_install = '''
 RUN set -eux; \
     retry() { n=0; until "$@"; do n=$((n+1)); if [ "$n" -ge 5 ]; then return 1; fi; echo "retry $n: $*"; sleep $((n*30)); done; }; \
@@ -145,7 +148,7 @@ rust_cleanup = '''
 description = "A job scheduler with retries, alerts, saved run history, workflows, and dashboards for single machines and clusters (RHEL/UBI 10)."
 
 [ubuntu]
-builder = "ubuntu:26.04@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944"
+builder = "ubuntu:26.04"
 builder_env = "ENV DEBIAN_FRONTEND=noninteractive"
 toolchain = '''
     retry apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update; \

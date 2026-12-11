@@ -25,6 +25,17 @@ on a schedule, defined in YAML or loaded from an existing crontab, and adds
 retries, alerts, saved run history, workflows, and dashboards for the web, the
 terminal, and iOS.
 
+[Live demo](https://demo.cronstable.com) ·
+[Quick start](#quick-start) ·
+[Installation](#installation) ·
+[Documentation](https://github.com/ptweezy/cronstable/wiki) ·
+[iOS app](#ios-app)
+
+[![cronstable web dashboard, animated: a tour of the live job overview, the command palette, a live log tail, a workflow's task graph, the nine-node cluster and fleet matrix, the wallboard and incident timeline, the device-pairing QR panel for encrypted push alerts, and the accessibility options (a color-vision-safe palette and larger UI scale)](https://raw.githubusercontent.com/ptweezy/cronstable/main/docs/img/dashboard-reel.webp)](https://raw.githubusercontent.com/ptweezy/cronstable/main/docs/img/dashboard-reel.webp)
+
+> A tour of the web dashboard. To try it in your browser, open the
+> [live demo](https://demo.cronstable.com).
+
 ## Why cronstable?
 
 ### Scheduling
@@ -74,7 +85,8 @@ terminal, and iOS.
   and idempotency keys (see
   [durable state](https://github.com/ptweezy/cronstable/wiki/Durable-State)).
 * **Durable workflows**: run tasks as a directed acyclic graph (DAG) with
-  dependencies, data sharing, dynamic fan-out, sensors, and approval gates
+  dependencies, data sharing, dynamic fan-out, conditional branching, sensors,
+  and approval gates
   (see [workflow orchestration](https://github.com/ptweezy/cronstable/wiki/Orchestration-and-DAGs)).
 * **Selective workflow recovery**: retry failed tasks or replay failed dates
   while reusing successful results (see
@@ -347,10 +359,6 @@ see
 
 ## Web dashboard
 
-[![cronstable web dashboard, animated: a tour of the live job overview, the command palette, a live log tail, a workflow's task graph, the nine-node cluster and fleet matrix, the wallboard and incident timeline, the device-pairing QR panel for encrypted push alerts, and the accessibility options (a color-vision-safe palette and larger UI scale)](https://raw.githubusercontent.com/ptweezy/cronstable/main/docs/img/dashboard-reel.webp)](https://raw.githubusercontent.com/ptweezy/cronstable/main/docs/img/dashboard-reel.webp)
-
-> Web UI tour.
-
 The daemon serves the built-in web dashboard at `/` on each `http://` and
 `https://` listener. It's one self-contained page, with no build step and no
 external requests, served under a strict Content Security Policy. To turn it
@@ -390,8 +398,15 @@ output, set `archiveOutput: true` on the job or under `defaults:`. For every
 panel, shortcut, and setting, see the
 [web dashboard guide](https://github.com/ptweezy/cronstable/wiki/Web-Dashboard).
 
-To try the dashboard with a varied set of demo jobs, run this command from a
-clone of this repository, and then open <http://localhost:8080/>:
+To try the dashboard without installing anything, open the
+[live demo](https://demo.cronstable.com). It's a public board that all
+visitors share, and it needs no account or token. You can start, cancel,
+pause, and resume its sample jobs, trigger its workflows, and approve or
+reject their gates.
+
+For a demo board on your own machine with a varied set of jobs, run this
+command from a clone of this repository, and then open
+<http://localhost:8080/>:
 
 ```shell
 docker compose up
@@ -656,7 +671,15 @@ running, so make task side effects safe to repeat, for example with an
 Scheduled DAGs also support catch-up and `backfill` over a date range. Tasks
 can pass data with `cronstable xcom push` and `cronstable xcom pull`, fan out
 over a list that an upstream task produced, and poll for conditions with
-`type: sensor`. For details, see
+`type: sensor`. A task can skip itself with an exit code listed in
+`skipExitCodes`, and a `triggerRule` such as `none_failed_min_one_success`
+joins the branches. A workflow can declare run parameters under `params:`.
+A manual or API trigger supplies the values, cronstable checks them, and
+each task reads them as `CRONSTABLE_PARAM_<NAME>` variables. A task with
+`when:` runs only when a parameter, or a value that an upstream task
+published, meets its comparisons. Otherwise the task is skipped and its
+command never starts. A plain job can declare `params:` too, and a manual
+start supplies its values. For details, see
 [orchestration and DAGs](https://github.com/ptweezy/cronstable/wiki/Orchestration-and-DAGs).
 
 ### Tutorial 4: Coordinate two replicas
@@ -1122,10 +1145,26 @@ fields of the job's `failsWhen` option:
 
 | Field | Default | When `true` |
 | --- | --- | --- |
-| `nonzeroReturn` | `true` | A nonzero exit status fails the run. |
+| `nonzeroReturn` | `true` | An exit status that `successExitCodes` leaves out fails the run. By default, that is every nonzero status. |
 | `producesStderr` | `true` | Output on a captured stderr fails the run. |
 | `producesStdout` | `false` | Output on a captured stdout fails the run. |
 | `always` | `false` | Every run fails, whatever its exit status or output. |
+
+Some programs exit with a nonzero status after a run that worked: `grep` exits
+with `1` when it finds no match, and `robocopy` exits with `1` when it copies
+files. To accept those statuses and still fail on any other, list them in the
+job's `successExitCodes` option. The list is exact, so include `0` unless a
+clean exit is a failure for the job:
+
+```yaml
+jobs:
+  - name: scan-log
+    command: grep -c ERROR /var/log/app.log
+    schedule: "*/15 * * * *"
+    successExitCodes:
+      - 0
+      - 1
+```
 
 A `retry` block inside `onFailure` retries a failed run with exponential
 backoff. The `onPermanentFailure` hook runs only after the last retry fails:

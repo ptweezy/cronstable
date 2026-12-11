@@ -33,8 +33,10 @@ import zoneinfo
 
 import pytest
 
+from cronstable.config import ConfigError, parse_config_string
 from cronstable.cronexpr import CronTab
 from cronstable.croninfo import describe_cron
+from tests._configs import REBOOT_NEAR_MISSES, REBOOT_SPELLINGS
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 
@@ -73,7 +75,7 @@ def _python_side(exprs):
         try:
             tab = CronTab(expr)
         except (ValueError, KeyError):
-            out[expr] = {"valid": False}
+            out[expr] = {"valid": False, "describe": describe_cron(expr)}
             continue
         fires = [
             int(dt.replace(tzinfo=datetime.UTC).timestamp() * 1000)
@@ -100,11 +102,71 @@ _STEP_REJECTS = [
     "0 0 * * */2.5",
 ]
 
+#: Text that names an ``Object.prototype`` member once lowercased, as a
+#: whole expression (the nickname tables) and as a month or weekday item
+#: (the name tables). The daemon rejects each one and describes it as a
+#: custom schedule; the client must not throw on it, must not affirm it,
+#: and must describe it the same way. Like ``_STEP_REJECTS``, these stay
+#: out of the golden corpus.
+_PROTOTYPE_NAMES = [
+    "constructor",
+    "__proto__",
+    "CONSTRUCTOR",
+    "0 0 * constructor *",
+    "0 0 * jan-__proto__ *",
+    "0 0 * * mon,constructor",
+    "0 0 * * __proto__#2",
+]
+
+#: ``?`` as one item of a day-field list. ``?`` spells a whole unrestricted
+#: day field, so the daemon rejects each of these and describes it as a
+#: custom schedule. The client must not affirm one and must describe it
+#: the same way. The first three pair the ``?`` with an L range that names
+#: no day, so the field gives the describer no day phrase. Like
+#: ``_STEP_REJECTS``, these stay out of the golden corpus.
+_QUESTION_MARK_ITEMS = [
+    "0 0 * * ?,L6-3",
+    "0 0 * * L6-3,?",
+    "5 * * * * ?,L6-3 *",
+    "0 0 * * ?,L5",
+    "0 0 ?,L * *",
+    "0 0 15W,? * *",
+]
+
+#: Daemon-valid spellings for the describers: seconds columns that parse
+#: to second 0 alone, a star beside L ranges that name no day, and star
+#: steps with zero padding or a step of 1. The golden corpus holds the
+#: engine vectors that tests/gen_cron_golden.py records, so these stay
+#: here.
+_DESCRIBE_CASES = [
+    "00 0 0 * * * *",
+    "00 * * * * * *",
+    "0 0 * * *,L6-3",
+    "0 0 1 * *,L7-3",
+    "5 * * * * *,L6-3 *",
+    "*/1 * * * *",
+    "*/05 * * * *",
+    "0 */1 * * *",
+    "*/1 * * * * * *",
+]
+
 
 def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
     with open(GOLDEN, encoding="utf-8") as f:
-        exprs = sorted(set(json.load(f)["exprs"]) | set(_STEP_REJECTS))
+        exprs = sorted(
+            set(json.load(f)["exprs"])
+            | set(_STEP_REJECTS)
+            | set(_PROTOTYPE_NAMES)
+            | set(_QUESTION_MARK_ITEMS)
+            | set(_DESCRIBE_CASES)
+        )
     expected = _python_side(exprs)
+    # each describer case reaches the byte-for-byte comparison below
+    for expr in _DESCRIBE_CASES:
+        assert expected[expr]["valid"], expr
+    # and each '?' item reaches the rejected branch
+    for expr in _QUESTION_MARK_ITEMS:
+        assert not expected[expr]["valid"], expr
 
     with playwright_api.sync_playwright() as p:
         try:
@@ -116,40 +178,47 @@ def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.set_content("<html><body></body></html>")
         page.add_script_tag(content=_engine_script())
-        got = page.evaluate(
-            """(args) => {
-                const out = {};
-                for (const expr of args.exprs) {
+        # One result per expression, in order: in an object keyed by the
+        # expression text, the "__proto__" entry would set the object's
+        # prototype instead of adding a key.
+        results = page.evaluate(
+            """(args) => args.exprs.map((expr) => {
+                try {
                     const p = window.__engine.parseCron(expr);
+                    const rejected = window.__engine.cronRejected(expr);
                     // what the schedule sandbox affirms: a fields-typed
                     // parse the validity gate does not veto (describeCron
                     // gates its confident prose on exactly this pair)
-                    const affirmed = p.type === "fields" &&
-                        !window.__engine.cronRejected(expr);
+                    const affirmed = p.type === "fields" && !rejected;
+                    const describe = window.__engine.describeCron(expr);
                     if (p.type !== "fields") {
-                        out[expr] = {
-                            valid: false, type: p.type, affirmed
+                        return {
+                            valid: false, type: p.type, affirmed, describe
                         };
-                        continue;
                     }
                     const runs = window.__engine.nextRuns(
                         p, args.count, "UTC", args.fromMs);
-                    out[expr] = {
+                    return {
                         valid: true,
                         affirmed,
                         fires: runs.map((x) => x.t),
-                        describe: window.__engine.describeCron(expr),
+                        describe,
                     };
+                } catch (err) {
+                    return { threw: String(err) };
                 }
-                return out;
-            }""",
+            })""",
             {"exprs": exprs, "fromMs": _FROM_MS, "count": _COUNT},
         )
         browser.close()
 
     assert not errors, errors
+    got = dict(zip(exprs, results, strict=True))
     for expr in exprs:
         py, js = expected[expr], got[expr]
+        assert "threw" not in js, "client engine threw on {!r}: {}".format(
+            expr, js.get("threw")
+        )
         if not py["valid"]:
             # The tolerant PARSER may still chew on it (it degrades while
             # the user types), but the sandbox must not AFFIRM it: a
@@ -163,6 +232,8 @@ def test_client_engine_matches_daemon_engine_over_the_golden_corpus():
                 "client affirmed a daemon-rejected expression: "
                 "{!r}".format(expr)
             )
+            if expr in _PROTOTYPE_NAMES or expr in _QUESTION_MARK_ITEMS:
+                assert py["describe"] == js["describe"], expr
             continue
         if not js["valid"]:
             # @reboot and unkeyed H forms never reach here (the daemon
@@ -285,3 +356,60 @@ def test_client_engine_matches_daemon_engine_across_zone_transitions():
                 case["fromMs"] / 1000, datetime.UTC
             ).isoformat(),
         )
+
+
+def test_client_engine_reads_the_reboot_nickname_like_the_daemon():
+    """A job row and the schedule sandbox parse the schedule text as the
+    configuration wrote it, so the client takes the reboot nickname in the
+    letter cases and spacing that a configuration loads as a reboot job,
+    and describes it in the daemon's words. Text that only resembles the
+    nickname is no reboot schedule on either side."""
+    exprs = list(REBOOT_SPELLINGS) + list(REBOOT_NEAR_MISSES)
+    daemon = {}
+    for expr in exprs:
+        try:
+            job = parse_config_string(
+                "jobs:\n  - name: t\n    command: 'true'\n"
+                "    schedule: {}\n".format(json.dumps(expr)),
+                "",
+            ).jobs[0]
+        except ConfigError:
+            daemon[expr] = False
+        else:
+            daemon[expr] = job.schedule == "@reboot"
+    assert [daemon[expr] for expr in exprs] == (
+        [True] * len(REBOOT_SPELLINGS) + [False] * len(REBOOT_NEAR_MISSES)
+    )
+
+    with playwright_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as exc:  # no chromium provisioned
+            pytest.skip("playwright chromium unavailable: {}".format(exc))
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.set_content("<html><body></body></html>")
+        page.add_script_tag(content=_engine_script())
+        results = page.evaluate(
+            """(exprs) => exprs.map((expr) => {
+                try {
+                    return {
+                        type: window.__engine.parseCron(expr).type,
+                        describe: window.__engine.describeCron(expr),
+                    };
+                } catch (err) {
+                    return { threw: String(err) };
+                }
+            })""",
+            exprs,
+        )
+        browser.close()
+
+    assert not errors, errors
+    for expr, js in zip(exprs, results, strict=True):
+        assert "threw" not in js, "client engine threw on {!r}: {}".format(
+            expr, js.get("threw")
+        )
+        assert (js["type"] == "reboot") is daemon[expr], expr
+        assert js["describe"] == describe_cron(expr), expr

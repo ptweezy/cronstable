@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import json
 import time
 from zoneinfo import ZoneInfo
 
@@ -7,7 +8,12 @@ import pytest
 
 import cronstable.cron
 from cronstable.job import JobOutputStream, JobRetryState
-from tests._configs import _ONE_JOB, _PAUSABLE_JOB, job_yaml
+from tests._configs import (
+    _ONE_JOB,
+    _PAUSABLE_JOB,
+    REBOOT_SPELLINGS,
+    job_yaml,
+)
 from tests._cron_helpers import (
     _EVERY_SECOND_AND_MINUTE,
     _RELOAD_AFTER,
@@ -148,6 +154,44 @@ LONDON = ZoneInfo("Europe/London")
             "",
             True,
         ),
+        # the reboot nickname in another letter case, and with spaces
+        # around it, is the same startup-only schedule
+        (
+            "@REBOOT",
+            "",
+            "",
+            DT(2020, 7, 20, 15, 1, 1, tzinfo=UTC),
+            False,
+            "",
+            False,
+        ),
+        (
+            "@REBOOT",
+            "",
+            "",
+            DT(2020, 7, 20, 15, 1, 1, tzinfo=UTC),
+            True,
+            "",
+            True,
+        ),
+        (
+            " @Reboot ",
+            "",
+            "",
+            DT(2020, 7, 20, 15, 1, 1, tzinfo=UTC),
+            True,
+            "",
+            True,
+        ),
+        (
+            "@REBOOT",
+            "",
+            "",
+            DT(2020, 7, 20, 15, 1, 1, tzinfo=UTC),
+            True,
+            "enabled: false",
+            False,
+        ),
         # enabled: false
         (
             "* * * * *",
@@ -191,6 +235,38 @@ jobs:
     cron = cronstable.cron.Cron(None, config_yaml=config_yaml)
     job = list(cron.cron_jobs.values())[0]
     assert cron.job_should_run(startup, job) == result
+
+
+@pytest.mark.parametrize("spelling", REBOOT_SPELLINGS)
+async def test_reboot_job_in_any_spelling_launches_on_the_startup_pass_only(
+    monkeypatch, spelling
+):
+    # JSON string escapes are YAML double-quoted escapes, so the tab and
+    # the newline in a spelling reach the loader as written
+    cron = cronstable.cron.Cron(
+        None,
+        config_yaml=(
+            "jobs:\n  - name: boot\n    command: echo hi\n"
+            "    schedule: {}\n".format(json.dumps(spelling))
+        ),
+    )
+    launched = []
+
+    async def fake_launch(job):
+        launched.append(job.name)
+
+    monkeypatch.setattr(cron, "launch_scheduled_job", fake_launch)
+    job = cron.cron_jobs["boot"]
+    assert cron.job_should_run(True, job) is True
+    assert cron.job_should_run(False, job) is False
+    await cron.spawn_jobs(True)
+    assert launched == ["boot"]
+    # the job has no timetable: seeding leaves it out of the next-fire
+    # index, so no later pass finds it due
+    cron._ensure_seeded(cronstable.cron.get_now(UTC))
+    assert "boot" not in cron._next_fire
+    await cron.spawn_jobs(False)
+    assert launched == ["boot"]
 
 
 # =====================================================================
@@ -963,7 +1039,7 @@ async def test_perf_wake_is_o_due_not_o_all(monkeypatch, capsys):
 def _launch_recorder(monkeypatch, cron):
     launched = []
 
-    async def fake(job, *, with_retries=True, refusals=None):
+    async def fake(job, **kwargs):
         launched.append(job.name)
         return True
 
@@ -1035,7 +1111,7 @@ async def test_manual_start_allowed_while_paused(monkeypatch):
     await cron.pause_job_by_name("p")
     # a pause skips SCHEDULED fires only: the operator asking by hand is the
     # operator overriding their own pause (unlike the disabled 409).
-    await cron.start_job_by_name("p")
+    await cron.start_job("p")
     assert launched == ["p"]
 
 
@@ -1184,6 +1260,46 @@ async def test_pause_and_sla_pass_survives_a_broken_config(monkeypatch):
         2020, 1, 1, 13, 30, 0, tzinfo=UTC
     )
     assert cron.metrics._job("s").sla_late == {STALE: 1}
+
+
+async def test_state_chores_survive_a_refused_config(tmp_path, monkeypatch):
+    # The durable-state chores must NOT share run()'s reload try/except
+    # either: a node that refuses its configuration keeps running the jobs
+    # it loaded, and its manifest is how peers know that (the GC keep-set,
+    # the DAG fleet warning).
+    state = "state:\n  path: {}\n".format(tmp_path / "store")
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(state + _ONE_JOB)
+    cron = cronstable.cron.Cron(str(cfg))
+    monkeypatch.setattr("cronstable.cron.next_sleep_interval", lambda *a: 0.01)
+    writes = []
+    persist = cron._persist_manifest
+
+    async def counted():
+        writes.append(1)
+        await persist()
+
+    monkeypatch.setattr(cron, "_persist_manifest", counted)
+    refused = []
+
+    async def refuse():
+        refused.append(1)
+        raise cronstable.config.ConfigError("bad yaml on disk")
+
+    task = asyncio.create_task(cron.run())
+    try:
+        await _wait_until(lambda: len(writes) == 1)  # the backend start
+        monkeypatch.setattr(cron, "reload_config", refuse)
+        await _wait_until(lambda: refused)
+        # the manifest falls due on a pass that refuses its reload
+        cron._manifest_next = 0.0
+        seen = len(refused)
+        await _wait_until(lambda: len(refused) >= seen + 3)
+    finally:
+        cron.signal_shutdown()
+        await asyncio.wait_for(task, timeout=5)
+    assert len(writes) == 2
+    assert list(cron.cron_jobs) == ["j"]  # still the jobs it loaded
 
 
 async def test_sla_stale_check_breaches_and_clears(monkeypatch, caplog):

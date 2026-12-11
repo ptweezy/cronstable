@@ -9,7 +9,7 @@ always pinned so the DST findings land on known transition dates.
 import datetime
 from zoneinfo import ZoneInfo
 
-from cronstable import croninfo
+from cronstable import cronexpr, croninfo
 from cronstable.cronexpr import LOCAL_ZONE, LocalZone
 from cronstable.croninfo import (
     Finding,
@@ -880,11 +880,11 @@ def test_describe_seconds_every_second_and_explicit_second_list():
 
 def test_describe_degrades_when_the_engine_rejects():
     # the tolerant field parsers accept a superset of the engine
-    # (wrap-around ranges, steps whose first stride escapes the field,
-    # the classic-crontab-only @midnight); the confident prose is gated
-    # on the engine's own verdict, per the module contract ("text the
-    # engine rejects degrades to a Custom schedule phrase").  It used to
-    # affirm every one of these while the daemon refused to load them.
+    # (wrap-around ranges, steps whose first stride escapes the field);
+    # the confident prose is gated on the engine's own verdict, per the
+    # module contract ("text the engine rejects degrades to a Custom
+    # schedule phrase").  It used to affirm every one of these while the
+    # daemon refused to load them.
     for expr in (
         "0 0 * * fri-mon",  # wrap-around range
         "0 0 1 */12 *",  # month step escapes [1, 12]
@@ -892,7 +892,6 @@ def test_describe_degrades_when_the_engine_rejects():
         "59/1 * * * *",  # first stride escapes the field
         "0 0 31-1 * *",
         "0 0 * nov-feb *",
-        "@midnight",  # classic-crontab-only; the loader rewrites it
     ):
         with pytest.raises(ValueError):
             CronTab(expr)
@@ -904,9 +903,131 @@ def test_describe_degrades_when_the_engine_rejects():
         "30/20 * * * *",  # bare start with a step, in range
         "0 0 * * */7",
         "@daily",
+        "@midnight",
     ):
         CronTab(expr)  # engine-valid by definition of this arm
         assert not describe_cron(expr).startswith("Custom schedule"), expr
+
+
+def test_describe_steps_print_the_parsed_number():
+    # the prose prints the step as a number, so zero padding drops out
+    assert describe_cron("*/05 * * * *") == "Every 5 minutes, every day"
+    assert describe_cron("* */02 * * *") == (
+        "Every minute, every 2 hours, every day"
+    )
+    assert describe_cron("5 */06 * * *") == "At :05 every 6 hours, every day"
+    assert describe_cron("*/015 * * * * * *") == "Every 15 seconds"
+
+
+@pytest.mark.parametrize(
+    "stepped, starred, text",
+    [
+        ("*/1 * * * *", "* * * * *", "Every minute, every day"),
+        ("*/01 * * * *", "* * * * *", "Every minute, every day"),
+        ("0 */1 * * *", "0 * * * *", "Every hour at :00, every day"),
+        ("* */1 * * *", "* * * * *", "Every minute, every day"),
+        ("*/1 */1 * * *", "* * * * *", "Every minute, every day"),
+        (
+            "*/1 5 * * *",
+            "* 5 * * *",
+            "At every minute past hour 05, every day",
+        ),
+        ("*/1 * * * * * *", "* * * * * * *", "Every second"),
+        ("5 */1 * * * * *", "5 * * * * * *", "At second 05"),
+        (
+            "*/1 30 4 * * * *",
+            "* 30 4 * * * *",
+            "At 04:30, every day, every second",
+        ),
+    ],
+)
+def test_describe_reads_a_time_step_of_one_as_a_star(stepped, starred, text):
+    # a step of 1 selects every value, the same set as "*", so the two
+    # spellings share one sentence, never "Every 1 minutes"
+    assert describe_cron(stepped) == describe_cron(starred) == text
+
+
+def test_describe_seconds_clause_follows_the_parsed_values():
+    # a seconds column that parses to second 0 alone is the 5- and 6-field
+    # default however it is spelled, so it adds no seconds clause
+    for sec in ("0", "00", "0,0", "0-0"):
+        assert describe_cron(sec + " 0 0 * * * *") == "At 00:00, every day"
+        assert describe_cron(sec + " * * * * * *") == (
+            "Every minute, every day"
+        )
+
+
+def test_describe_star_beside_l_ranges_that_name_no_day():
+    # a reversed L range (L6-3) is legal and matches no day, so beside a
+    # star the field still covers every day: it adds no day clause, and
+    # the seconds phrase stands alone, as it does for a plain "*"
+    assert describe_cron("0 0 * * *,L6-3") == "At 00:00, every day"
+    assert describe_cron("0 0 1 * *,L7-3") == (
+        "At 00:00, on the 1st of the month"
+    )
+    assert describe_cron("5 * * * * *,L6-3 *") == "At second 05"
+    # alone, a reversed L range leaves no day to describe
+    assert describe_cron("0 0 * * L6-3") == "Custom schedule: 0 0 * * L6-3"
+
+
+def test_every_engine_nickname_has_its_own_sentence():
+    # describe_cron answers a nickname from _MACRO_TEXT and reads anything
+    # else as fields, so a nickname the engine parses without a sentence
+    # here would describe as a Custom line.  The two tables hold the same
+    # keys.
+    assert set(croninfo._MACRO_TEXT) == set(cronexpr._MACROS)
+    for nickname, sentence in croninfo._MACRO_TEXT.items():
+        tab = CronTab(nickname)
+        for spelling in (nickname, nickname.upper(), "  %s\n" % nickname):
+            assert describe_cron(spelling) == sentence, spelling
+        # the prebuilt-tab and hash-key paths answer the same sentence
+        assert describe_cron(nickname, tab=tab) == sentence
+        assert describe_cron(nickname, hash_key="a-job") == sentence
+    # a name outside the table is an engine error, so it reads as Custom
+    with pytest.raises(ValueError):
+        CronTab("@fortnightly")
+    assert describe_cron("@fortnightly") == "Custom schedule: @fortnightly"
+
+
+def test_midnight_describes_previews_and_lints_as_daily():
+    # @midnight is man 5 crontab's synonym of @daily: one schedule, so
+    # one sentence, one set of fire times and one (empty) lint verdict
+    assert describe_cron("@midnight") == "Every day at midnight"
+    assert describe_cron("@midnight") == describe_cron("@daily")
+    start = datetime.datetime(2026, 7, 18, 12, 0, tzinfo=_UTC)
+    fires = next_fires("@midnight", 3, start=start)
+    assert fires == next_fires("@daily", 3, start=start)
+    assert [f.isoformat() for f in fires] == [
+        "2026-07-19T00:00:00+00:00",
+        "2026-07-20T00:00:00+00:00",
+        "2026-07-21T00:00:00+00:00",
+    ]
+    assert _codes("@midnight") == _codes("@daily") == []
+    # a zone with transitions: midnight is outside both moved hours, so
+    # the DST notes stay away from the nickname as they do from @daily
+    assert _codes("@midnight", tz=_NY) == _codes("@daily", tz=_NY) == []
+
+
+def test_duplicate_schedules_group_midnight_with_daily():
+    entries = [
+        _entry("a", "@midnight"),
+        _entry("b", "@MIDNIGHT"),
+        _entry("c", "@daily"),
+        _entry("d", "0 0 * * *"),
+        _entry("elsewhere", "@midnight", tz=_NY),
+        _entry("hourly", "@hourly"),
+    ]
+    groups = duplicate_schedules(entries)
+    assert len(groups) == 1
+    group = groups[0]
+    assert group["jobs"] == ["a", "b", "c", "d"]
+    assert group["count"] == 4
+    # the most common spelling names the group, and its sentence is the
+    # nickname's own: a Custom line here would mean the describer refuses
+    # text the engine parses
+    assert group["expression"] == "@midnight"
+    assert group["description"] == "Every day at midnight"
+    assert group["timezone"] == "UTC"
 
 
 # --- describe_cron's prebuilt-tab escape hatch ------------------------------

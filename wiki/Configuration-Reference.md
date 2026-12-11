@@ -85,7 +85,7 @@ push: { ... }       # optional: E2E-encrypted push alerts (relay + device regist
 | `headers` | `MapPattern(Str, Str)` | none | Extra HTTP response headers applied to all endpoints. A `Content-Type` entry (in any spelling) is ignored: every endpoint owns its own content type. Some routes set headers themselves, such as `ETag`, `Vary`, and `Cache-Control`, and an entry can't replace those; see [response headers](HTTP-API#response-headers). |
 | `allowedOrigins` | `Seq(Str)` | `[]` | Extra exact-match browser `Origin`s allowed to call the **mutating** endpoints: every mutating (non-GET/HEAD/OPTIONS) route except `/mcp`, such as job start/cancel/pause/resume, DAG trigger/backfill/recover, task decisions, `/push/devices`, and `/shutdown`. Cross-site browser requests to them are refused `403` as a CSRF/DNS-rebinding defense. Same-origin requests (the served dashboard) and clients that send no `Origin` (curl, monitoring) always pass. `/mcp` keeps enforcing its own `mcp.allowedOrigins`. A `headers` entry of `Access-Control-Allow-Origin: <origin>` allow-lists that origin implicitly. `Access-Control-Allow-Origin: "*"` disables the check (logged loudly). |
 | `authToken` | `Map` with `value` / `fromFile` / `fromEnvVar` (each `EmptyNone() \| Str`) | none | Opt-in bearer-token auth. When set but resolving empty, cronstable does not start the web API (it logs the error; scheduled jobs keep running). `--validate-config` does not resolve token sources, so it does not catch this. |
-| `authTokens` | `Seq(Map)`, each with the `authToken` source triple, `scopes` (`Seq` of `view`/`control`/`approve`), and an optional `label` | none | Multiple named bearer tokens with per-token scopes (`control` and `approve` imply `view`). `label` identifies a token in logs and lets you revoke it by dropping the entry and reloading. Tokens must resolve nonempty and be distinct from each other and from `authToken`. See [HTTP control API](HTTP-API#authentication). |
+| `authTokens` | `Seq(Map)`, each with the `authToken` source triple, `scopes` (`Seq` of `view`/`control`/`approve`/`params`), and an optional `label` | none | Multiple named bearer tokens with per-token scopes (`control`, `approve`, and `params` imply `view`). `params` lets a token that also holds `control` choose [run parameter](Orchestration-and-DAGs#run-parameters) values. `label` identifies a token in logs and lets you revoke it by dropping the entry and reloading. Tokens must resolve nonempty and be distinct from each other and from `authToken`. See [HTTP control API](HTTP-API#authentication). |
 | `anonymousScopes` | `Seq(Enum)`, accepting only `view` | none | Scopes granted to requests that present no credential at all, so the instance serves a public read-only board (dashboard, run history, log tails, calendar feeds, `/metrics`). The schema rejects `control` and `approve`, so no anonymous path to a mutating route can be configured. `GET /push/devices` is excluded as well, and a presented-but-wrong token is still `401` rather than a downgrade to this grant. Requires at least one `authToken`/`authTokens` entry, because a tokenless daemon already grants every scope to everyone. See [public read-only access](HTTP-API#public-read-only-access-webanonymousscopes). |
 | `socketMode` | `Str` | none | Octal permissions applied to a `unix://` listen socket. It only ever applies to unix sockets, so it is irrelevant on Windows, where `unix://` listeners are unsupported. |
 | `tls.cert` | `EmptyNone() \| Str` | none | Path to the certificate (chain) every `https://` listener serves. Required together with `tls.key`: one without the other is a `ConfigError` at load, as is TLS material with no `https://` address in `listen`, or an `https://` address with no certificate. Whether the files exist is not checked at load (a mounted secret may not exist at first boot); an unloadable certificate keeps the web API down with a logged error and is retried on the next reload. Rotating these files in place restarts the listeners. See [listener TLS](Listener-TLS). |
@@ -437,7 +437,22 @@ Per-DAG keys:
 | `catchupJitterSeconds` | `Int` | `0` | Spread boot-time catch-up. |
 | `clusterPolicy` | `Leader` / `PreferLeader` / `EveryNode` | `Leader` | Which node schedules the DAG under leader election. |
 | `enabled` | `Bool` | `true` | Disable without deleting. |
-| `retainRuns` | `Int` | `50` | Keep the newest N terminal runs (must be ≥ 1). On a [rate-limited or slow store](Durable-State#rate-limiting-maxopspersecond), a busy DAG can hold more between retention passes. |
+| `retainRuns` | `Int` | `50` | Keep the newest N terminal runs (must be ≥ 1). Retention also keeps the scheduled or catch-up run with the latest logical date, which [catch-up](Orchestration-and-DAGs#scheduling-catch-up-and-backfill) counts from. On a [rate-limited or slow store](Durable-State#rate-limiting-maxopspersecond), a busy DAG can hold more between retention passes. |
+| `params` | `Seq(Map)` | none | The [run parameters](Orchestration-and-DAGs#run-parameters) a caller can supply when it starts a run. At most 32. |
+
+Per-parameter keys, under `params`:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | `Str` | required | Starts with a letter and holds at most 64 letters, digits, and underscores. Unique within the DAG, ignoring case. A name that reads as a secret, such as one that ends with `password` or `token`, is a `ConfigError`. |
+| `type` | `string` / `integer` / `number` / `boolean` | `string` | The JSON type of a supplied value. |
+| `default` | a value of `type` | none | The value a run stores when the caller supplies none. Every parameter sets `default` or `required: true`. |
+| `required` | `Bool` | `false` | The caller supplies the value on every run. A `ConfigError` together with `default`, and on a DAG that has a `schedule`. |
+| `allowed` | `Seq` of values of `type` | none | The complete list of accepted values. A `ConfigError` on a `boolean`. |
+| `minimum` / `maximum` | `Int`/`Float` | none | Inclusive bounds, for `integer` and `number`. |
+| `pattern` | `Str` | none | A regular expression in Python syntax that the whole value has to match, for `string`. |
+| `maxLength` | `Int` | none | The longest accepted value in characters, from `1` to `4096`, for `string`. |
+| `description` | `Str` | none | Text the dashboard shows under the field. |
 
 Per-task keys:
 
@@ -447,7 +462,9 @@ Per-task keys:
 | `command` | `Str` or `Seq(Str)` | required (not for `approval`) | The command to run. |
 | `type` | `task` / `sensor` / `approval` | `task` | Node kind. |
 | `dependsOn` | `Seq(Str)` | `[]` | Upstream task ids. |
-| `triggerRule` | `all_success` / `all_done` | `all_success` | When the task becomes ready. |
+| `triggerRule` | `all_success` / `all_done` / `none_failed` / `none_failed_min_one_success` / `all_done_min_one_failed` | `all_success` | When the task becomes ready, read from its upstreams once all of them are terminal. The last two rules need at least one `dependsOn` entry. See the [rule table](Orchestration-and-DAGs#tasks-and-dependencies). |
+| `skipExitCodes` | `Seq(Int)` | none | Exit codes, each from `1` to `255`, with which the task's command ends the task `skipped`. A `ConfigError` on an `approval` task, and for a code that the task's `successExitCodes` also lists. See [conditional branching](Orchestration-and-DAGs#conditional-branching). |
+| `when` | `Seq(Map)` | none | Comparisons that all have to hold for the task to run. A task whose condition does not hold ends `skipped`, and its command never starts. The entry keys follow this table. See [conditions](Orchestration-and-DAGs#conditions-on-parameters-and-xcom-values). |
 | `retries` | `Int` | `0` | Per-task retry attempts (DAG-owned). Must be `>= 0`: the job-level `-1` retry-forever sentinel is a `ConfigError` here. |
 | `retryDelaySeconds` | `Int`/`Float` | `0` | Delay between attempts. |
 | `expand` | `Map{fromTask, key}` | none | Dynamic mapping: fan out over an upstream's XCom (cross-communication) list (a direct, non-mapped dependency). |
@@ -456,12 +473,37 @@ Per-task keys:
 | `pokeJitterSeconds` | `Int`/`Float` | `0` | Sensor: jitter added to each poke. |
 | `onReject` | `fail` / `skip` | `fail` | Approval gate: what a rejection does. |
 
+Each `when` entry sets one source (`param` or `xcom`) and one operator
+(`equals`, `notEquals`, `in`, `notIn`, `lessThan`, `lessThanOrEqual`,
+`greaterThan`, or `greaterThanOrEqual`):
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `param` | `Str` | The name of a parameter the DAG declares under `params`. |
+| `xcom` | `Map{task, key}` | A task upstream of this one that is not mapped, and the XCom key it published. |
+| `equals` | `Str` | Holds when the source equals the value. |
+| `notEquals` | `Str` | Holds when the source does not equal the value. |
+| `in` | `Seq(Str)` | Holds when the source equals one of the values. |
+| `notIn` | `Seq(Str)` | Holds when the source equals none of the values. |
+| `lessThan` | `Str` | Holds when the source is a number below the value, which is a number. A `param` source has the type `integer` or `number`, and an `xcom` source is read as a number. |
+| `lessThanOrEqual` | `Str` | Holds when the source is a number at or below the value. |
+| `greaterThan` | `Str` | Holds when the source is a number above the value. |
+| `greaterThanOrEqual` | `Str` | Holds when the source is a number at or above the value. |
+
+A comparison value is written as text. For `param`, cronstable converts the
+text to the parameter's declared type and checks it against the parameter's
+constraints. For `xcom`, the text is compared as it is and holds at most
+4096 bytes. The value of `lessThan`, `lessThanOrEqual`, `greaterThan`, or
+`greaterThanOrEqual` is a finite number for either source, and the
+parameter's constraints do not apply to it.
+
 Plus the shared launch fields a job takes: `shell`, `environment`,
 `captureStdout` / `captureStderr`, `monitorResources`, `saveLimit`,
-`maxLineLength`, `streamPrefix`, `failsWhen`, `executionTimeout`,
-`killTimeout`, `priority`, `resourceLimits`, `statsd`, `user` / `group`,
-`env_file`, `workingDirectory`, `secrets`, `stateAllowedScopes`, `verify`,
-`pool`, `poolSlots`, `queuePriority`, `queueTimeout`, and report-only
+`maxLineLength`, `streamPrefix`, `failsWhen`, `successExitCodes`,
+`executionTimeout`, `killTimeout`, `priority`, `resourceLimits`, `statsd`,
+`user` / `group`, `env_file`, `workingDirectory`, `secrets`,
+`stateAllowedScopes`, `verify`, `pool`, `poolSlots`, `queuePriority`,
+`queueTimeout`, and report-only
 `onFailure` / `onSuccess` hooks (each accepts a `report` block that fires on
 the task's runs; there is no `onFailure.retry` on a task, because a task's
 attempts come from the node's `retries` field listed earlier). Where a task's
@@ -469,7 +511,10 @@ attempts come from the node's `retries` field listed earlier). Where a task's
 
 The graph is validated at load: unknown/duplicate ids, a cycle, a self-edge, or
 an `expand.fromTask` that is not a direct non-mapped dependency are config
-errors.
+errors. So is a `params` entry whose `default` or `allowed` values fail the
+entry's own type and constraints, and a `when` entry that names an undeclared
+parameter, a value the parameter cannot hold, or an `xcom.task` that is
+mapped or is not upstream of the task.
 
 ### `logging`
 
@@ -521,7 +566,7 @@ in a `defaults` block (only the common keys are).
 | --- | --- | --- | --- |
 | `name` | `Str` | required | Job identifier, unique across the whole assembled configuration (all files and includes together): the scheduler tracks jobs by name, so a duplicate is a `ConfigError` at load naming the duplicated job names. A job name must also differ from every [DAG's](Orchestration-and-DAGs) schedule job name (`dag:<dag name>`). Other names beginning with `dag:` are valid. Used in logs, the stream prefix, reports, statsd, and the HTTP API. |
 | `command` | `Str` or `Seq(Str)` | required | A shell command string (run through `shell`) or an argv list (run directly, no shell). The shell used for a string `command` is platform-specific: `/bin/sh` on POSIX, and cmd.exe through `%ComSpec%` on Windows when `shell` is left empty. An argv list bypasses the shell on every platform. See [commands and environment](Commands-and-Environment) and [running on Windows](Running-on-Windows). |
-| `schedule` | `Str` or `Map` | required | A crontab string (5, 6, or 7 fields), an `@yearly`/`@annually`/`@monthly`/`@weekly`/`@daily`/`@hourly` nickname, the literal `@reboot`, or a mapping with `second`, `minute`, `hour`, `dayOfMonth`, `month`, `year`, `dayOfWeek` (each `Str`, all optional). The mapping is assembled into a crontab: 5 fields normally, 6 when `year` is set, 7 when `second` is set (second/year emitted only when used, the rest default to `*`). A `second` schedules at second granularity; `year` restricts to specific years. See [schedules and timezones](Schedules-and-Timezones). |
+| `schedule` | `Str` or `Map` | required | A crontab string (5, 6, or 7 fields), an `@yearly`/`@annually`/`@monthly`/`@weekly`/`@daily`/`@midnight`/`@hourly` nickname, `@reboot`, or a mapping with `second`, `minute`, `hour`, `dayOfMonth`, `month`, `year`, `dayOfWeek` (each `Str`, all optional). Nicknames, `@reboot` included, are case-insensitive. The mapping is assembled into a crontab: 5 fields normally, 6 when `year` is set, 7 when `second` is set (second/year emitted only when used, the rest default to `*`). A `second` schedules at second granularity; `year` restricts to specific years. See [schedules and timezones](Schedules-and-Timezones). |
 | `shell` | `Str` | `/bin/sh` (POSIX) / empty (Windows) | Shell used to run a string `command`. Ignored when `command` is a list. The default is platform-specific: on POSIX a string `command` runs as `["/bin/sh", "-c", command]`; on Windows the default is empty, which routes a string `command` through the Windows command processor `%ComSpec%` (cmd.exe) by using `asyncio.create_subprocess_shell`. For PowerShell or another interpreter set `shell:` explicitly, or pass `command` as a list to bypass the shell entirely (on every platform). The `shell` field itself works on all OSes. See [running on Windows](Running-on-Windows). |
 | `enabled` | `Bool` | `true` | When `false`, the job is parsed and validated but never scheduled or runnable. |
 
@@ -580,16 +625,21 @@ Approval gates reject pools. See [resource pools](Resource-Pools).
 
 ### Command failure rules
 
-`failsWhen` determines when a completed run is treated as a failure. In the
-strictyaml schema only `producesStdout` is a required key inside `failsWhen`.
-The others are optional. The `DEFAULT_CONFIG` defaults are:
+`failsWhen` determines when a completed run is treated as a failure. Every key
+inside `failsWhen` is optional. A `failsWhen` block merges key by key over the
+block the job inherits, so a key that the block omits keeps the value from a
+`defaults:` block that sets it, or else its `DEFAULT_CONFIG` default. The
+`DEFAULT_CONFIG` defaults are:
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `failsWhen.producesStdout` | `Bool` | `false` | Fail if any stdout was captured. |
 | `failsWhen.producesStderr` | `Bool` | `true` | Fail if any stderr was captured. |
-| `failsWhen.nonzeroReturn` | `Bool` | `true` | Fail if the process exits with a nonzero return code. |
+| `failsWhen.nonzeroReturn` | `Bool` | `true` | Fail if the process exits with a code that `successExitCodes` leaves out. By default, that is every nonzero return code. |
 | `failsWhen.always` | `Bool` | `false` | Fail whenever the process exits, regardless of output or return code. |
+| `successExitCodes` | `Seq(Int)` | `[0]` | The exit codes that pass `failsWhen.nonzeroReturn`, each from `0` to `255`. The list is exact, so a list without `0` makes exit code `0` a failure. A job's list replaces an inherited one. A nonzero code passes only for a command that started and exited by itself, so a launch failure (recorded as `127`) and a run that cronstable terminated never pass through the list. Part of the [job-set ID](Job-Set-ID) when it differs from the default. See [success exit codes](Failure-Detection-and-Retries#success-exit-codes). |
+
+The following job sets one key and keeps the defaults of the other three:
 
 ```yaml
 jobs:
@@ -597,10 +647,20 @@ jobs:
     command: echo "hi"
     schedule: "* * * * *"
     failsWhen:
-      producesStdout: false
-      producesStderr: true
-      nonzeroReturn: true
-      always: false
+      producesStderr: false
+```
+
+The following job accepts the two exit codes that `grep` returns for a
+search that worked, `0` for a match and `1` for no match:
+
+```yaml
+jobs:
+  - name: scan-log
+    command: grep -c ERROR /var/log/app.log
+    schedule: "*/15 * * * *"
+    successExitCodes:
+      - 0
+      - 1
 ```
 
 See [failure detection and retries](Failure-Detection-and-Retries).
@@ -622,9 +682,10 @@ blocks all share the same `_report_schema` and the same `_REPORT_DEFAULTS`
 | `onPermanentFailure.report` | `_report_schema` | defaults later | Reporters fired only after all retries are exhausted. |
 | `onSuccess.report` | `_report_schema` | defaults later | Reporters fired on a successful run. |
 
-When a `retry` block is present, the strictyaml schema requires all four keys
-inside `onFailure.retry`: `maximumRetries`, `initialDelay`, `maximumDelay`, and
-`backoffMultiplier`. See
+Every key inside `onFailure.retry` is optional. A `retry` block merges key by
+key over the block the job inherits, as a `failsWhen` block does, so a `retry`
+block that sets only `maximumRetries` keeps the inherited `initialDelay`,
+`maximumDelay`, and `backoffMultiplier`. See
 [failure detection and retries](Failure-Detection-and-Retries).
 
 [Reporting (mail, Sentry, shell, webhook)](Reporting) covers the `report`
@@ -759,6 +820,7 @@ in-memory history alone (the gate then resets on restart). See
 | `env_file` | `Str` | none | Path to a `KEY=VALUE` file; blank lines and `#` comments are ignored. Variables in `environment` override file values. A read error or a line without `=` raises a `ConfigError`. |
 | `workingDirectory` | `Str` or null | none | Directory the job's process starts in, the equivalent of the "Start in" box on a Task Scheduler action. Unset inherits cronstable's own working directory; under a `defaults:` block that sets it, a bare `workingDirectory:` on a job opts that one job back out to inheriting. The daemon expands `~` and `${VAR}` and makes the result absolute at load, so a relative value settles against cronstable's working directory once rather than per run. It deliberately does not check that the directory exists at load, because a load also happens on hosts that are not the target. The OS checks at spawn, and a missing directory records the run as a launch failure (exit `127`) whose log line names it. Not part of the [job-set ID](Job-Set-ID). See [commands and environment](Commands-and-Environment#workingdirectory) and [running on Windows](Running-on-Windows#working-directory). |
 | `secrets` | `Seq(Map({"name": Str, "value"/"fromFile"/"fromEnvVar": Str}))` | `[]` | Run-scoped secrets staged for the job over the [job-facing state endpoint](Durable-State#run-scoped-secrets) rather than placed in the environment, so they never show in `/proc/<pid>/environ`. Each needs a `name` and at least one source; when several are set, `value` wins over `fromFile`, which wins over `fromEnvVar` (a nameless or sourceless entry is a `ConfigError`; a same-named entry merges last-wins, like `environment`). A job reads one with `cronstable secret get NAME`. Requires a `state` section with `jobApi` enabled, else load fails naming the offending job(s). |
+| `params` | `Seq(Map)` | none | The [run parameters](Commands-and-Environment#params) a manual start can supply, with the keys a DAG's `params` entry takes. Every parameter needs a `default`. At most 32. A job key, so a `defaults:` block cannot set it. |
 | `stateAllowedScopes` | `Seq(Str)` | `[]` | Extra scope names (besides the job's own name and `global`) this job's `cronstable state\|cursor\|lock\|artifact` calls may explicitly name through `--scope`. Naming any other scope (most dangerously another job's own name, which IS that job's private scope) is refused (`403`). See [scopes](Durable-State#scopes). |
 
 ```yaml
@@ -924,8 +986,9 @@ strictyaml enforces only the type (`Int`/`Float`). After type validation,
 `JobConfig._validate_numeric_ranges` enforces value ranges (plus one
 cross-field rule) and raises a `ConfigError` (prefixed `Job <name>:`) on
 violation. `JobConfig._validate_resource_limits` checks the `resourceLimits`
-rows the same way after it reads each cap from its text. These checks run at
-load time, not at run time.
+rows the same way after it reads each cap from its text, and
+`JobConfig._validate_success_exit_codes` checks the `successExitCodes` row.
+These checks run at load time, not at run time.
 
 | Rule | Condition |
 | --- | --- |
@@ -944,6 +1007,7 @@ load time, not at run time.
 | an `onLate` reporter requires an `sla` threshold | when a reporter is configured (a mail `to`/`from`, a sentry `dsn`, a shell `command`, a webhook `url`, or an enabled `push` or `eventlog` block) while all three `sla` keys are unset |
 | `monitorResources.interval >= 0.1` | always (a sub-100ms cadence would busy-loop the process-table walk) |
 | `0 <= monitorResources.history <= 2000` | always (bounds what one run adds to a durable ledger record) |
+| `0 <= code <= 255` for each `successExitCodes` entry | always |
 | `0.01 <= resourceLimits.cpu <= 1000000` | only when `cpu` is a number (the floor is the kernel's smallest `cpu.max` quota, 1 ms per 100 ms period) |
 | `1 MiB <= resourceLimits.memory < 8 EiB` | only when `memory` is a size (the ceiling keeps the cap inside a signed 64-bit field) |
 | `1 <= resourceLimits.processes <= 4194304` | only when `processes` is a number (4194304 is the largest `pids.max` a 64-bit Linux kernel accepts; a 32-bit kernel accepts up to 32768) |

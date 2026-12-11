@@ -44,6 +44,7 @@ from typing import (
 
 from cronstable.cronexpr import (
     _DOW_NAMES,
+    _MACROS,
     _MONTH_NAMES,
     _ONE_SECOND,
     LOCAL_ZONE,
@@ -99,15 +100,7 @@ _DOWN = [
     "Friday",
     "Saturday",
 ]
-_MACROS = {
-    "@yearly": "0 0 1 1 *",
-    "@annually": "0 0 1 1 *",
-    "@monthly": "0 0 1 * *",
-    "@weekly": "0 0 * * 0",
-    "@daily": "0 0 * * *",
-    "@midnight": "0 0 * * *",
-    "@hourly": "0 * * * *",
-}
+#: One sentence per nickname in the engine's ``_MACROS`` table.
 _MACRO_TEXT = {
     "@yearly": "Once a year, at midnight on 1 January",
     "@annually": "Once a year, at midnight on 1 January",
@@ -251,14 +244,13 @@ def _engine_accepts(expr: str, hash_key: str | None) -> bool:
     The tolerant parsers the describers lean on (the splitters below and
     :func:`cronstable.cronexpr.expand_field`) deliberately accept a
     superset of the engine (wrap-around ranges like ``fri-mon``, steps
-    whose first stride escapes the field, the classic-crontab-only
-    ``@midnight``).  Without this gate, the prose would stay affirmative
-    for text the daemon refuses to load.  The confident phrasing is gated
-    on the engine's own verdict instead, per the module contract: what
-    the engine rejects reads as a Custom line.  The web page's
-    ``describeCron`` gates on the same rules (``cronRejected``); the two
-    must move together, and the Playwright differential in
-    tests/test_web_engine_parity.py pins them.
+    whose first stride escapes the field).  Without this gate, the prose
+    would stay affirmative for text the daemon refuses to load.  The
+    confident phrasing is gated on the engine's own verdict instead, per
+    the module contract: what the engine rejects reads as a Custom line.
+    The web page's ``describeCron`` gates on the same rules
+    (``cronRejected``); the two must move together, and the Playwright
+    differential in tests/test_web_engine_parity.py pins them.
     """
     try:
         if hash_key is None:
@@ -270,14 +262,19 @@ def _engine_accepts(expr: str, hash_key: str | None) -> bool:
     return True
 
 
-#: The macros the engine itself parses, computed once at import: macro
-#: acceptance is a fact of the engine's grammar, fixed for the process
-#: lifetime (@midnight is the one _MACRO_TEXT key the engine refuses).
-_ENGINE_MACROS = frozenset(m for m in _MACRO_TEXT if _engine_accepts(m, None))
-
 #: The ``*/n`` step form of a time field, shared by the time and seconds
 #: describers.
 _STAR_STEP = re.compile(r"^\*/(\d+)$")
+
+
+def _star_step(spec: str) -> int | None:
+    """The step of a ``*/n`` time field as a number, or ``None``.
+
+    The prose prints this number rather than the typed digits, so
+    ``*/05`` reads as "Every 5 minutes".
+    """
+    match = _STAR_STEP.match(spec)
+    return None if match is None else int(match.group(1))
 
 
 def describe_cron(
@@ -303,13 +300,7 @@ def describe_cron(
     low = (expr or "").strip().lower()
     if low == "@reboot":
         return "Once, when cronstable starts (@reboot)"
-    # @midnight is absent from the engine-accepted set: it is classic-
-    # crontab-only (the loader rewrites it to @daily before the engine
-    # ever sees it), so the literal is a config parse error and must not
-    # read as a supported spelling. It falls through to the fields path
-    # below, whose own engine gate on the ORIGINAL text sends it to the
-    # Custom line.
-    if low in _ENGINE_MACROS:
+    if low in _MACRO_TEXT:
         return _MACRO_TEXT[low]
     if hash_key is not None and _HASH_HINT.search(expr or ""):
         try:
@@ -322,7 +313,7 @@ def describe_cron(
             return "%s (H slots hashed from the job name)" % describe_cron(
                 tab.resolved_source, tab=tab
             )
-    fields = _MACROS.get(low, expr).split()
+    fields = expr.split()
     try:
         sec_spec, year_spec = "0", "*"
         if len(fields) == 5:
@@ -334,6 +325,12 @@ def describe_cron(
         else:
             return "Custom schedule: %s" % expr
         mi, hr, dom, mon, dow = core
+        # a step of 1 selects every value, the same set as "*", so a time
+        # field spelled "*/1" reads as "*" does ("Every minute")
+        sec_spec, mi, hr = (
+            "*" if _star_step(spec) == 1 else spec
+            for spec in (sec_spec, mi, hr)
+        )
         dom_plain, dom_phrases = _split_special_dom(dom)
         dow_plain, dow_phrases = _split_special_dow(dow)
         minutes = expand_field(mi, 0, 59)
@@ -416,25 +413,25 @@ def _describe_time(
     hours: list[int] | None,
 ) -> str:
     """The leading time-of-day phrase of :func:`describe_cron`."""
-    step_m = _STAR_STEP.match(mi)
-    step_h = _STAR_STEP.match(hr)
+    step_m = _star_step(mi)
+    step_h = _star_step(hr)
     # "*/n" only reads as a true fixed interval when n divides the span;
     # otherwise the pre-boundary gap is shorter, so enumerate instead.
-    step_m_ok = step_m is not None and 60 % int(step_m.group(1)) == 0
-    step_h_ok = step_h is not None and 24 % int(step_h.group(1)) == 0
+    step_m_ok = step_m is not None and 60 % step_m == 0
+    step_h_ok = step_h is not None and 24 % step_h == 0
     if minutes is None and hours is None:
         return "Every minute"
     if step_m_ok and hours is None:
         assert step_m is not None
-        return "Every %s minutes" % step_m.group(1)
+        return "Every %d minutes" % step_m
     if minutes is None and step_h_ok:
         assert step_h is not None
-        return "Every minute, every %s hours" % step_h.group(1)
+        return "Every minute, every %d hours" % step_h
     if minutes is not None and hours is None and mi.isdigit():
         return "Every hour at :%s" % pad2(int(mi))
     if step_h_ok and mi.isdigit():
         assert step_h is not None
-        return "At :%s every %s hours" % (pad2(int(mi)), step_h.group(1))
+        return "At :%s every %d hours" % (pad2(int(mi)), step_h)
     if mi.isdigit() and hr.isdigit():
         return "At %s:%s" % (pad2(int(hr)), pad2(int(mi)))
     mp = (
@@ -468,14 +465,14 @@ def _describe_seconds(
     merely sub-select within the matched minutes, so they append as a
     qualifying clause instead of overstating the frequency.
     """
-    step_s = _STAR_STEP.match(sec_spec)
-    step_s_ok = step_s is not None and 60 % int(step_s.group(1)) == 0
+    step_s = _star_step(sec_spec)
+    step_s_ok = step_s is not None and 60 % step_s == 0
     if top_free:
         if seconds is None:
             return "Every second"
         if step_s_ok:
             assert step_s is not None
-            return "Every %s seconds" % step_s.group(1)
+            return "Every %d seconds" % step_s
         return "At second%s %s" % (
             "s" if len(seconds) > 1 else "",
             ", ".join(pad2(x) for x in seconds),

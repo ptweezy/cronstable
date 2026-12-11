@@ -51,6 +51,28 @@ _KEY_KEYWORDS: tuple[str, ...] = (
     "rediscli[_-]?auth",
 )
 
+#: How many characters before a ``://`` :func:`_redact_url_password` reads
+#: to find the end of a URL scheme.
+_SCHEME_END_WINDOW = 32
+
+
+def _redact_url_password(match: re.Match[str]) -> str:
+    """Redact the password in a ``://user:password@`` match that follows a
+    URL scheme.
+
+    A scheme ends in a letter, or in a letter and then digits, ``+``, ``.``
+    or ``-``, as ``https`` and ``socks5`` do. The check reads only that
+    end, within :data:`_SCHEME_END_WINDOW` characters, so text joined to
+    the front of the scheme cannot hide the URL. Without a scheme, the
+    function returns the match unchanged.
+    """
+    start = match.start()
+    before = match.string[max(start - _SCHEME_END_WINDOW, 0) : start]
+    last_letter = before.rstrip("0123456789+.-")[-1:]
+    if not (last_letter.isascii() and last_letter.isalpha()):
+        return match.group(0)
+    return f"{match.group(1)}{REDACTED}{match.group(3)}"
+
 
 # (compiled pattern, replacement) applied in order.  Replacements that need to
 # keep surrounding context (a key name, a URL host) use a callable; the rest
@@ -92,9 +114,10 @@ _PATTERNS: list[tuple[re.Pattern, _Repl]] = [
     # shell metacharacter follows it. The shell joins "part1"part2 into one
     # word, so any other character after the quote sends the value to the
     # bare forms below, which redact the rest of it. A value that is
-    # already REDACTED, followed by the same kind of boundary, matches
-    # alongside the quoted forms and is replaced by itself, so a second pass
-    # over redacted output changes nothing.
+    # already REDACTED matches when the same kind of boundary or an "@"
+    # follows it, and is replaced by itself, so a second pass over redacted
+    # output changes nothing. The URL pattern below leaves the "@" form when
+    # the URL's user name ends in a keyword (scheme://token:REDACTED@host).
     # Bare values: a value ending at a JSON/`key=value`-list delimiter
     # (comma, closing brace/bracket) is redacted only up to it, preserving
     # the surrounding structure; anything else redacts to end of line (a
@@ -104,9 +127,8 @@ _PATTERNS: list[tuple[re.Pattern, _Repl]] = [
             r"(?i)(?=[pstacr])("
             + "|".join(_KEY_KEYWORDS)
             + r")(s?)([\"']?\s*[=:]\s*)"
-            r"((?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|"
-            + re.escape(REDACTED)
-            + r")(?=[\s,;|&)<>}\]]|$)"
+            r"((?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')(?=[\s,;|&)<>}\]]|$)"
+            r"|" + re.escape(REDACTED) + r"(?=[\s,;|&)<>}\]@]|$)"
             r"|[^\s,}\]]+(?=\s*[,}\]])|[^\r\n]+)"
         ),
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}",
@@ -117,20 +139,20 @@ _PATTERNS: list[tuple[re.Pattern, _Repl]] = [
     # carry a password with no user -- has an empty username, and requiring a
     # username here leaked those passwords verbatim.  The ``@`` anchor keeps a
     # plain ``host:port`` URL (no userinfo) from matching.
-    # The scheme is ANCHORED (the lookbehind) and BOUNDED ({0,31}): without
-    # the anchor, a long run of scheme characters followed by ``://`` and a
-    # long ``@``-less tail restarts the failing tail scan at every offset in
-    # the run -- O(run) x O(tail) backtracking, a job-controlled ReDoS that
-    # measured a clean 4x per input doubling and blocks the event loop for
-    # the whole archive pass.  With one viable start per run the scan is
-    # amortised linear; the bound is belt-and-braces (real schemes are
-    # < 12 chars) so a pathological run also fails in O(32).
+    # The match starts at the literal "://", which lets sre jump between its
+    # occurrences, and each occurrence starts one scan. Neither the user
+    # name nor the password can contain "/", so a scan stops before the
+    # next "://" and a long line costs linear time, whatever run of scheme
+    # characters comes before a "://".
+    # _redact_url_password checks for the scheme and reads only its end, so
+    # text joined to the front of a scheme cannot hide the URL. The pattern
+    # redacts the password in "-xhttp://user:PASSWORD@proxy", and one whose
+    # scheme follows an access key ID that a later pattern replaces. REDACTED
+    # ends in "*", which cannot end a scheme, so a second pass over the
+    # result finds no new URL and changes nothing.
     (
-        re.compile(
-            r"(?<![a-zA-Z0-9+.\-])"
-            r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^:/\s@]*:)([^@/\s]+)(@)"
-        ),
-        lambda m: f"{m.group(1)}{REDACTED}{m.group(3)}",
+        re.compile(r"(://[^:/\s@]*:)([^@/\s]+)(@)"),
+        _redact_url_password,
     ),
     # Authorization: Bearer <token> / Basic <base64 user:pass>.  The Basic
     # form is anchored to the header name: "basic" is an ordinary English
@@ -297,6 +319,30 @@ _STEPS: tuple[
     else ("", gate, pattern.sub, repl)
     for (pattern, repl), gate in zip(_PATTERNS, _PATTERN_GATES, strict=True)
 )
+
+#: A name that ends with a :data:`_KEY_KEYWORDS` entry or with its plural.
+#: ``token`` has no plural here, because a name that ends with ``tokens``
+#: usually counts them, as ``max_tokens`` does. ``auth_tokens`` still
+#: matches, as the plural of its own entry.
+_SECRET_NAME = re.compile(
+    "(?i)(?:token|(?:"
+    + "|".join(keyword for keyword in _KEY_KEYWORDS if keyword != "token")
+    + r")s?)\Z"
+)
+
+
+def is_secret_name(name: str) -> bool:
+    """Whether ``name`` ends with a keyword the key=value pattern redacts
+    under, or with the plural of one.
+
+    Decides which names a configuration may not use for a value every
+    reader sees, such as a run parameter. A keyword earlier in the name
+    describes the value, as in ``secret_name`` and ``password_policy``, so
+    it passes. So does a name that ends with ``tokens`` alone, as
+    ``max_tokens`` does.
+    """
+    return _SECRET_NAME.search(name) is not None
+
 
 _PEM_BEGIN = re.compile(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _PEM_END = re.compile(r"(?i)-----END [A-Z0-9 ]*PRIVATE KEY-----")

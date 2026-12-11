@@ -1037,6 +1037,67 @@ async def test_reboot_marker_dedupes_daemon_restart(
     assert calls3 == ["r"]
 
 
+@pytest.mark.parametrize("spelling", ["@REBOOT", " @Reboot "])
+async def test_reboot_marker_dedupes_a_job_in_another_spelling(
+    monkeypatch, stateful_cron, spelling
+):
+    # the once-per-boot gate tells a reboot job by its parsed schedule, so
+    # the nickname's letter case and spacing make no difference to it
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    monkeypatch.setattr(platform_mod, "os_boot_time", lambda: None)
+    yaml = _REBOOT_JOB.replace('"@reboot"', json.dumps(spelling))
+    assert yaml != _REBOOT_JOB
+
+    cron = await stateful_cron(yaml)
+    calls, fake = _count_launcher()
+    cron.maybe_launch_job = fake  # type: ignore[method-assign]
+    await cron._spawn_reboot_jobs()
+    assert calls == ["r"]
+    rec = await _newest(cron, "reboot/r")
+    assert rec["bootId"] == "boot-A"
+    assert rec["jobDigest"] == job_digest(cron.cron_jobs["r"])
+
+    # a daemon restart within the same boot skips the run
+    cron2 = await stateful_cron(yaml)
+    calls2, fake2 = _count_launcher()
+    cron2.maybe_launch_job = fake2  # type: ignore[method-assign]
+    await cron2._spawn_reboot_jobs()
+    assert calls2 == []
+
+
+async def test_reboot_marker_follows_the_identity_of_a_respelled_nickname(
+    monkeypatch, stateful_cron
+):
+    # The marker is keyed by the job digest, which reads the schedule as
+    # written with its whitespace collapsed.  Spacing added around the
+    # nickname is the same job, so the boot run stays done.  Another
+    # letter case is a redefined job, like any edit to a fingerprinted
+    # setting, and it runs again.
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    monkeypatch.setattr(platform_mod, "os_boot_time", lambda: None)
+
+    cron = await stateful_cron(_REBOOT_JOB)
+    calls, fake = _count_launcher()
+    cron.maybe_launch_job = fake  # type: ignore[method-assign]
+    await cron._spawn_reboot_jobs()
+    assert calls == ["r"]
+    await _stop_state(cron)
+
+    spaced = await stateful_cron(_REBOOT_JOB.replace("@reboot", " @reboot "))
+    assert spaced.cron_jobs["r"].schedule_unparsed == " @reboot "
+    calls2, fake2 = _count_launcher()
+    spaced.maybe_launch_job = fake2  # type: ignore[method-assign]
+    await spaced._spawn_reboot_jobs()
+    assert calls2 == []
+    await _stop_state(spaced)
+
+    recased = await stateful_cron(_REBOOT_JOB.replace("@reboot", "@REBOOT"))
+    calls3, fake3 = _count_launcher()
+    recased.maybe_launch_job = fake3  # type: ignore[method-assign]
+    await recased._spawn_reboot_jobs()
+    assert calls3 == ["r"]
+
+
 async def test_reboot_redefined_job_runs_again(monkeypatch, stateful_cron):
     monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
     cron = await stateful_cron(_REBOOT_JOB)
@@ -2216,6 +2277,25 @@ async def _seed_real_run(cron, when):
     )
 
 
+async def _seed_supplied_run(cron, when):
+    # the row of a manual start that supplied run parameter values: the run
+    # is outside the retry ladder, so its instant is under `suppliedRanAt`
+    # and never under `ranAt` (JobRunInfo.to_dict).
+    await cron.state_backend.append_record(
+        "runs/p",
+        {
+            "outcome": "success",
+            "exit_code": 0,
+            "started_at": None,
+            "finished_at": when,
+            "duration": None,
+            "fail_reason": None,
+            "suppliedParams": True,
+            "suppliedRanAt": when,
+        },
+    )
+
+
 async def _seed_held_slot(cron, when):
     # the synthetic row launch_scheduled_job writes for a slot held by a live
     # pause: no `ranAt`, but a `finished_at` that advances durable_last_run_at.
@@ -2370,6 +2450,26 @@ async def test_catch_up_pins_partial_window_backlog_against_held_rows(
     assert backfills == [("p", 5)]
 
 
+async def test_catch_up_pins_backlog_at_a_run_with_supplied_values(
+    stateful_cron,
+):
+    # The pre-pause pin opens at the last run of any kind. The ledger row of
+    # a manual start that supplied run parameter values carries no `ranAt`,
+    # which keeps it out of the retry ladder's superseded-by-run guards, and
+    # catch-up still counts the run. The slots before it are covered, so the
+    # pin opens at 10:03.
+    cron = await stateful_cron(_PAUSE_CATCHUP_JOB)
+    await _seed_real_run(cron, "2026-07-01T10:00:00+00:00")
+    await _seed_supplied_run(cron, "2026-07-01T10:03:00+00:00")
+    _make_pause_live(cron)
+    await cron._catch_up(datetime.datetime(2026, 7, 1, 10, 10, 0, tzinfo=_UTC))
+    assert cron._caught_up is False
+    assert (
+        await cron._pending_catchup_watermark("p")
+        == "2026-07-01T10:03:00+00:00"
+    )
+
+
 @pytest.mark.parametrize("n_held", [0, 1, 5])
 async def test_missed_occurrences_backstops_an_unpinned_pause_window(
     n_held, stateful_cron
@@ -2408,6 +2508,37 @@ async def test_missed_occurrences_backstops_an_unpinned_pause_window(
     )
     assert count == 11  # 5 pre-pause + 6 post-window: backlog preserved
     assert watermark == "2026-07-01T10:00:00+00:00"
+
+
+async def test_missed_occurrences_backstop_counts_a_run_with_supplied_values(
+    stateful_cron,
+):
+    # The backstop falls back to the last run of any kind. A manual start
+    # that supplied run parameter values is a run like any other to catch-up
+    # (only the retry ladder's guards leave it out), so the fallback
+    # watermark is its instant, and catch-up owes none of the slots before
+    # it.
+    cron = await stateful_cron(_PAUSE_CATCHUP_JOB)
+    await _seed_real_run(cron, "2026-07-01T10:00:00+00:00")
+    await _seed_supplied_run(cron, "2026-07-01T10:03:00+00:00")
+    # window [10:05:30, 10:20): 10:04 and 10:05 predate it (owed),
+    # 10:06..10:19 fall inside (excused), 10:20..10:25 follow it (owed).
+    await _seed_pause_window(
+        cron, "2026-07-01T10:05:30+00:00", "2026-07-01T10:20:00+00:00"
+    )
+    for i in range(5):
+        await _seed_held_slot(
+            cron,
+            datetime.datetime(
+                2026, 7, 1, 10, 6 + i, 0, tzinfo=_UTC
+            ).isoformat(),
+        )
+    ref = datetime.datetime(2026, 7, 1, 10, 25, 0, tzinfo=_UTC)
+    count, watermark, _ = await cron._missed_occurrences(
+        cron.cron_jobs["p"], ref
+    )
+    assert count == 8  # 2 pre-pause + 6 post-window
+    assert watermark == "2026-07-01T10:03:00+00:00"
 
 
 _HOURLY_CATCHUP_JOB = """

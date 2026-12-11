@@ -120,9 +120,6 @@ describes:
 - Describe what cronstable does, as if it had always worked that way. Don't
   write documentation as a change log, such as "now supports" or "no longer
   requires".
-- Leave `HISTORY.md` to the maintainer, who writes the release notes there.
-  If your change affects users, describe the effect in the pull request
-  description.
 
 ### Editing the wiki
 
@@ -217,6 +214,24 @@ Commit the generated files with their inputs. CI runs the same verification
 before its static checks. Builds use the checked-in files directly and never
 run the generator.
 
+Base image digests are the one part of a generated file that has no separate
+input. `docker/images.toml` names each base image by repository and tag, and
+the `FROM` lines of the generated Dockerfile pin that tag to a digest. The
+generator reads the digests from the Dockerfile and writes them into each new
+render, so a Dependabot pull request that updates a digest leaves the file
+current. When Dependabot proposes a different tag, the verification fails
+until `docker/images.toml` names that tag.
+
+To build from a tag that the Dockerfile doesn't pin yet, name the tag in
+`docker/images.toml`, then give the generator its digest. The `Digest` line
+that `docker buildx imagetools inspect` prints is the digest of the tag's
+multi-arch index:
+
+```sh
+docker buildx imagetools inspect fedora:45
+python scripts/generate_build_files.py --pin fedora:45@sha256:<digest>
+```
+
 `requirements/min.txt` pins the minimum runtime and test dependency versions
 for `tox -e mindeps`. Each file in `pyinstaller/requirements/` holds one
 optional dependency's minimum version, and the binary build jobs choose which
@@ -227,11 +242,9 @@ which does not support free-threaded Python. With Python 3.14t or 3.15t
 installed, run `tox -e py314t-posix` or `tox -e py315t-posix` to test the
 standard-library JSON fallback with the same test suite and coverage floor.
 
-On Python 3.15, the `dev` extra skips `isal`, which has no wheel for that
-version, so the `isal` half of `tests/test_gzip.py` doesn't run there. The
-`orjson` wheels for Python 3.15 on glibc Linux require glibc 2.39 or later.
-On an older glibc, installing the `dev` extra builds `orjson` from source,
-which requires a Rust toolchain.
+The `orjson` wheels for Python 3.15 on glibc Linux require glibc 2.39 or
+later. On an older glibc, installing the `dev` extra builds `orjson` from
+source, which requires a Rust toolchain.
 
 ### Dependency floors
 

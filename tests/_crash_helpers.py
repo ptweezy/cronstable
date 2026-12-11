@@ -32,6 +32,10 @@ ROOT = Path(__file__).resolve().parents[1]
 #: runners slower, and a coverage run slows both again.
 WAIT = 90.0
 
+#: Deadline for a GET, which only reads: a stalled one fails fast, and its
+#: error shows the daemon log.
+READ_TIMEOUT = 10.0
+
 #: A schedule that never comes due inside a test: the job runs only when
 #: the test starts it through the API.
 NEVER = 'schedule:\n      year: "2099"\n'
@@ -391,7 +395,7 @@ class CrashDaemon:
 
     # --- HTTP ----------------------------------------------------------------
 
-    def _open(self, method, port, path, body=None):
+    def _open(self, method, port, path, body=None, timeout=READ_TIMEOUT):
         headers = {
             "Accept": "application/json",
             "Authorization": "Bearer " + self.token,
@@ -406,12 +410,27 @@ class CrashDaemon:
             headers=headers,
             method=method,
         )
-        with self._http.open(req, timeout=10) as response:
+        with self._http.open(req, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
     def request(self, path, *, method="GET", body=None):
+        """Send one API request and return the decoded JSON reply.
+
+        A GET gets ``READ_TIMEOUT``. Other methods get ``WAIT``: the daemon
+        answers them only after their state-store writes finish, and it
+        allows each store operation up to 10 seconds. A DAG trigger, for
+        example, creates the run, takes the run's lease, and starts the
+        first task before it replies.
+
+        If the request fails, the error includes the tail of the daemon log.
+        """
         assert self.port is not None, "daemon is not up"
-        return self._open(method, self.port, path, body)
+        timeout = READ_TIMEOUT if method == "GET" else WAIT
+        try:
+            return self._open(method, self.port, path, body, timeout)
+        except OSError as ex:
+            ex.add_note("--- daemon log ---\n" + self.log_tail())
+            raise
 
     def runs(self, job):
         return self.request("/jobs/{}/runs".format(job))["runs"]

@@ -1,5 +1,5 @@
 {
- "_comment": "Golden vectors recorded from the legacy `crontab` (parse-crontab) package, except aware_next, which pins the in-house engine's real-instant DST policy (the legacy library can answer a negative delay at a DST edge), and except entries flagged 'extension': true, whose expressions the legacy library rejected and whose vectors are recorded from the in-house engine (the L-n, nW/LW and d#n day forms). Regenerate with tests/gen_cron_golden.py; do not edit by hand.",
+ "_comment": "Golden vectors recorded from the legacy `crontab` (parse-crontab) package, except aware_next, which pins the in-house engine's real-instant DST policy (the legacy library can answer a negative delay at a DST edge), and except entries flagged 'extension': true, whose expressions the legacy library rejected and whose vectors are recorded from the in-house engine (the L-n, nW/LW and d#n day forms and the @midnight nickname). Regenerate with tests/gen_cron_golden.py; do not edit by hand.",
  "aware_next_nows": [
   {
    "dt": "2026-01-07T12:00:30",
@@ -11530,7 +11530,78 @@
    ]
   },
   "@midnight": {
-   "ok": false
+   "aware_next": [
+    43170.0,
+    43200.0,
+    79200.0,
+    75660.0,
+    90000.0,
+    83700.0,
+    80100.0,
+    75660.0,
+    81000.0,
+    77400.0
+   ],
+   "extension": true,
+   "next": [
+    43200.0,
+    43170.0,
+    43169.5,
+    43199.999999,
+    43201.0,
+    86400.0,
+    60.0,
+    30.0,
+    43200.0,
+    60.0,
+    79260.0,
+    84600.0,
+    86400.0,
+    null,
+    null,
+    86400.0
+   ],
+   "ok": true,
+   "test": [
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ]
   },
   "@minutely": {
    "ok": false
