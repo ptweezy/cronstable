@@ -157,7 +157,7 @@ speedups = [
 # use a 64-bit Python.
 push = [
     "pynacl>=1.6.2",
-    "cryptography>=50.0.2,<51; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    "cryptography>=50.0.2,<52; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
 ]
 # Zero-config LAN discovery (the opt-in `web.bonjour` mDNS advert; see
 # cronstable.discovery). Same fail-closed contract: web.bonjour without this
@@ -171,7 +171,7 @@ dev = [
     # requirements/dev-freethreaded.txt from it. Edit dependencies here.
     # cryptography (mTLS and X-Wing tests) reuses the push marker and its
     # linux32 caveat; those tests skip where it is absent.
-    "cryptography>=50.0.2,<51; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    "cryptography>=50.0.2,<52; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
     # orjson is wheel-only here: the marker skips targets that would need a
     # Rust source build. The exception is Python 3.15 on a glibc older than
     # 2.39, which a marker cannot see (see the speedups extra). py314t and
