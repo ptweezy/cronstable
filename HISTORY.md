@@ -2,6 +2,22 @@
 
 ## 1.2.78
 
+- The web dashboard follows the system's light or dark setting until you
+  pick a theme. With no saved theme, it uses `standard-light` when the
+  browser reports a light color scheme and `standard` otherwise, and it
+  follows a change of that setting while the page is open. A theme that
+  you pick in the settings panel, with `t` or `T`, or from the command
+  palette is saved and takes precedence over the system setting. To follow
+  the system again, choose **match system** in the settings panel's theme
+  list.
+- A wallboard follows the same rule. A wall display whose browser reports
+  a light color scheme opens in `standard-light` until you pick a theme on
+  it, for example with the command palette's **Toggle light / dark**
+  command, which works while the wallboard is up.
+- The dashboard applies the theme before its first paint, so the boot
+  self-test, the access token prompt, the wallboard, the zen screensaver,
+  and the Pair a device panel all open in that theme. The page's
+  `color-scheme` metadata names the variant in use, light or dark.
 - A job's `schedule` reads the `@reboot` nickname in any letter case and
   with whitespace around it, as `GET /schedule/preview` and the schedule
   preview in the web and terminal dashboards do. For example,
@@ -18,6 +34,21 @@
   case, so `" @reboot "` and `"@reboot"` share an ID, and `"@REBOOT"` has
   its own. In a classic crontab, the letter case of a nickname leaves the
   ID unchanged.
+- `cronstable explain EXPR` explains a cron expression with no daemon
+  running and no configuration file. It prints what the expression means,
+  the schedule linter's findings with their level, code, and message, and
+  the next run times. The command takes everything that a job's `schedule`
+  string takes: five, six, and seven fields, nicknames, `@reboot`, `H`, and
+  the business-day forms.
+- `--tz ZONE` sets the IANA time zone of the run times and of the daylight
+  saving time checks, and the default is UTC, as it is for a job. `-n N`
+  sets how many runs to list, from `1` to `60`, and the default is `12`.
+  `--seed NAME` gives the job name that an `H` expression hashes, so the
+  output shows the slot that the job gets. `--json` prints the payload that
+  `GET /schedule/preview` returns.
+- `cronstable explain` exits `1` for an expression that cronstable rejects
+  and for an unknown time zone, with the reason on stderr. Lint findings
+  leave the exit status at `0`.
 
 ## 1.2.77
 

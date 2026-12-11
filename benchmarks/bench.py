@@ -6697,7 +6697,7 @@ def _web_page():
                 channel=os.environ.get("CRONSTABLE_TEST_BROWSER_CHANNEL")
                 or None
             )
-            page = browser.new_page()
+            page = browser.new_page(color_scheme=_WEB_SCHEME)
             page.add_init_script(_WEB_NO_BOOT)
             page.goto(_web_file_url(page_path) + "?perf=1")
             page.wait_for_timeout(300)
@@ -7033,6 +7033,11 @@ _WEB_NO_BOOT = (
     "try { localStorage.setItem('cronstable.boot', 'false'); } catch (_) {}"
 )
 
+# With no saved theme the page follows the system color scheme, and a
+# headless browser reports a light one.  Dark keeps each run on the dark
+# default theme, which earlier releases paint under either scheme.
+_WEB_SCHEME = "dark"
+
 
 def _web_file_url(path):
     return "file://" + path.replace("\\", "/")
@@ -7328,7 +7333,7 @@ def bench_web_boot_rows():
     shared = _web_page()
     n = _n(500)
     script = _web_boot_script(n)
-    context = shared.context.browser.new_context()
+    context = shared.context.browser.new_context(color_scheme=_WEB_SCHEME)
     try:
         context.add_init_script(script)
         page = context.new_page()

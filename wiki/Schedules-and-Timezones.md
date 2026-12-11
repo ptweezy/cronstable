@@ -43,6 +43,22 @@ Expressions in **other dialects** fail with a hint instead of a bare field error
 - Quartz's trailing-L (`5L`): the hint points at this dialect's `L5` spelling.
 - A six-field seconds-first Quartz layout (`0 */5 * * * ?`): the hint explains that cronstable's sixth field is a year, and how to convert it (append a trailing `*`).
 
+A seconds-first expression whose sixth field is `*` parses with no error, because `*` is a valid year, and its fields then mean something else. A seconds-first scheduler reads `0 15 10 * * *` as 10:15:00 every day, and cronstable reads it as 15:00 on the 10th of each month. To check an expression that comes from another system, run [`cronstable explain`](CLI-Reference#the-explain-subcommand). With no daemon running, it prints how the engine reads the expression, the [linter's](Schedule-Linting) findings, and the next run times:
+
+```shell
+$ cronstable explain '0 15 10 * * *' -n 2
+Expression:  0 15 10 * * *
+Description: At 15:00, on the 10th of the month
+
+Lint: no findings
+
+Next runs (UTC):
+  2027-01-10T15:00:00+00:00  Sun
+  2027-02-10T15:00:00+00:00  Wed
+```
+
+`GET /schedule/preview` on the [HTTP control API](HTTP-API) returns the same answer from a running daemon.
+
 Schedules do not have to live in YAML at all: cronstable also loads whole
 classic crontab files (`*.crontab`, `*.cron`, or a file named `crontab`),
 whose entries use this same field dialect plus the `@` nicknames and default
@@ -222,5 +238,14 @@ Implications:
 ## Inspecting the next run
 
 The [HTTP control API](HTTP-API) `/status` endpoint reports, per job, either `running`, `disabled`, or `scheduled` with a `scheduled_in` value. For `CronTab` jobs that value is the engine's next occurrence evaluated in the job's frame: its `timezone`, UTC, or `LOCAL_ZONE` for the host clock. For `@reboot` jobs it is the literal string `@reboot`. This is the recommended way to verify that a schedule resolves to the instant you expect.
+
+To see the next runs of an expression before it becomes a job, run `cronstable explain` with the job's time zone, and with the job's name as the seed if the expression uses `H`:
+
+```shell
+cronstable explain '0 9 * * 1-5' --tz America/New_York
+cronstable explain 'H H * * *' --seed nightly-backup
+```
+
+The command prints the description, the [linter's](Schedule-Linting) findings, and the next run times, and it needs no running daemon. See the [`explain` subcommand](CLI-Reference#the-explain-subcommand).
 
 See also: [Commands and Environment](Commands-and-Environment), [Concurrency and Timeouts](Concurrency-and-Timeouts), [Troubleshooting and FAQ](Troubleshooting).

@@ -2,7 +2,7 @@
 
 cronstable lints every cron schedule at load time. After the parser accepts an expression, the linter flags likely mistakes and behavior to check, including schedules that can never run again.
 
-Config loading, the HTTP API, and the [terminal dashboard](Terminal-Dashboard) share the rules in `cronstable/croninfo.py` (`lint_schedule`).
+Config loading, the HTTP API, the [terminal dashboard](Terminal-Dashboard), and the `cronstable explain` command share the rules in `cronstable/croninfo.py` (`lint_schedule`).
 
 ## Findings
 
@@ -32,6 +32,7 @@ The DST rules run in the job's frame: its explicit `timezone:`, or the host's lo
 
 - **The HTTP API.** `GET /jobs` carries each job's findings verbatim (`schedule_findings`, a list of `{code, level, message}`) plus a computed `never_fires` boolean. `GET /status` marks dead schedules with `never_fires: true` (and says `no future runs (check the schedule)` in the plain-text form). `GET /schedule/preview` lints arbitrary expressions before they become jobs. See [HTTP API](HTTP-API).
 - **The terminal dashboard.** The schedule preview (`x`) lints as you type, and a job's schedule drawer shows findings in the job's own time zone, so DST notes carry real dates. See the [terminal dashboard](Terminal-Dashboard).
+- **The command line.** `cronstable explain` prints the findings for one expression, with no daemon running. See the [`explain` subcommand](CLI-Reference#the-explain-subcommand).
 
 ## Schedules that never run
 
@@ -45,7 +46,24 @@ Status responses report `never_fires` until the schedule changes. To disable a j
 
 ## Linting expressions before they become jobs
 
-`GET /schedule/preview?expr=<expression>&tz=<zone>&count=<n>` parses, describes, previews, and lints any expression with the daemon's own engine, the same engine the sandboxes use. See [HTTP API](HTTP-API) for the full response shape. AI agents get the same payload through the `cron_validate_schedule` and `cron_explain_schedule` [MCP tools](MCP).
+`cronstable explain` parses, describes, previews, and lints any expression from a shell. It runs the scheduler's engine itself, so it needs no running daemon and no configuration file:
+
+```shell
+$ cronstable explain '30 2 * * *' --tz America/New_York -n 2
+Expression:  30 2 * * *
+Description: At 02:30, every day
+
+Lint:
+  note    [dst-skipped-time] on 2027-03-14, clocks move forward past 02:30 in America/New_York. Cronstable moves this run forward by the clock change instead of skipping it
+
+Next runs (America/New_York):
+  2026-12-11T02:30:00-05:00  Fri
+  2026-12-12T02:30:00-05:00  Sat
+```
+
+Findings leave the command's exit status at `0`. The status is `1` when cronstable rejects the expression. See the [`explain` subcommand](CLI-Reference#the-explain-subcommand) for every option.
+
+Against a running daemon, `GET /schedule/preview?expr=<expression>&tz=<zone>&count=<n>` does the same with the daemon's own engine, the same engine the sandboxes use. See [HTTP API](HTTP-API) for the full response shape, which `cronstable explain --json` prints too. AI agents get the same payload through the `cron_validate_schedule` and `cron_explain_schedule` [MCP tools](MCP).
 
 ## Explaining one instant instead of a whole schedule
 
