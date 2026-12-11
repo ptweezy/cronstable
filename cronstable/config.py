@@ -2270,14 +2270,11 @@ class JobConfig:
     ) -> CronTab | str:
         """Resolve the ``schedule:`` value to a CronTab (or ``@reboot``).
 
-        The reboot nickname reads the way the cron engine reads its own
-        nicknames and the way the schedule preview reads this one
-        (:func:`cronstable.croninfo.describe_cron`, ``GET
-        /schedule/preview``): in any letter case, with surrounding
-        whitespace ignored.  The value returned for it is always the
-        lowercase ``"@reboot"``, because the scheduler recognizes a reboot
-        job by comparing ``schedule`` with that exact string;
-        ``schedule_unparsed`` keeps the text as the config wrote it.
+        The reboot nickname reads in any letter case, with surrounding
+        whitespace ignored, as the schedule preview reads it.  The value
+        returned is always the lowercase ``"@reboot"``, because the
+        scheduler compares ``schedule`` with that exact string;
+        ``schedule_unparsed`` keeps the text as written.
 
         ``prebuilt`` is the CronTab the classic-crontab front end already
         parsed from this very ``(expression, job name)`` pair; see
