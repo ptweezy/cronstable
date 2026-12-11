@@ -633,6 +633,32 @@ async def test_web_metrics_handler_reports_job_state():
     assert _cluster_enabled(text) == 0
 
 
+async def test_job_info_schedule_label_keeps_the_configured_spelling():
+    # the label is the schedule string as the configuration spells it; a
+    # nickname in another letter case, the reboot one included, stays as
+    # written
+    cron = _cron(
+        "jobs:\n"
+        "  - name: boot\n"
+        "    command: echo hi\n"
+        '    schedule: "@REBOOT"\n'
+        "  - name: nightly\n"
+        "    command: echo hi\n"
+        '    schedule: "@DAILY"\n'
+    )
+    resp = await cron._web_metrics(Req())
+    text = resp.body.decode("utf-8")
+    assert _job_info(
+        text, job_name="boot", schedule="@REBOOT", cluster_policy="Leader"
+    ) == 1
+    assert _job_info(
+        text, job_name="nightly", schedule="@DAILY", cluster_policy="Leader"
+    ) == 1
+    # a reboot job has no next run, however its nickname is spelled
+    assert _next_run_ts(text, job_name="boot") is None
+    assert _next_run_ts(text, job_name="nightly") is not None
+
+
 _NEXT_RUN_GATE = """
 jobs:
   - name: cron-on
