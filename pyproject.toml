@@ -144,8 +144,9 @@ speedups = [
 # cryptography seals the post-quantum `xwing` and `mlkem1024` suites. Its
 # marker lists only targets with a wheel, so pip never tries the sdist (which
 # needs Rust and OpenSSL headers); elsewhere the daemon seals `x25519`,
-# refuses pairings under the other two and says so at startup. Linux stops at x86_64 and aarch64, the
-# only arches with wheels under both libcs (a marker cannot see the libc).
+# refuses pairings under the other two and says so at startup. Linux stops at
+# x86_64 and aarch64, the only arches with wheels under both libcs (a marker
+# cannot see the libc).
 # The release binaries (`pq`/`pq_src` in release.yml) and container images
 # (docker/extract_deps.py) build xwing for more targets.
 # The floor is the patched release (GHSA-537c-gmf6-5ccf, GHSA-g6cj-pr64-35w5,

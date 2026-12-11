@@ -5120,10 +5120,8 @@ def _validate_crypto_config(config: "CronstableConfig") -> None:
     """Refuse a restricted cryptographic profile that cannot be enforced.
 
     Runs at the top-level parse (from :func:`_validate_cross_sections`).
-    A restricted profile is a promise about every connection the process
-    makes, so each check refuses the configuration: a daemon that starts
-    under ``cnsa2`` and then negotiates something else has broken the one
-    thing the setting is for.
+    A restricted profile covers every connection the process makes, so
+    each check refuses the configuration instead of warning.
     """
     name = crypto_profile(config)
     if not cryptoprofile.restricted(name):
