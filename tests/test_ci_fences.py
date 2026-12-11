@@ -17,6 +17,7 @@ from strictyaml.ruamel import YAML
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "release.yml")
+WIKI_WORKFLOW = os.path.join(ROOT, ".github", "workflows", "wiki.yml")
 INSTALL_STEP = "Install Chromium for the web engine differential"
 ENFORCE_STEP = "Enforce the web engine differential ran (no silent skip)"
 
@@ -205,11 +206,15 @@ def test_a_same_repository_pull_request_run_keeps_only_the_dco_check():
     # A job with no `needs` starts on its own, so each one either carries
     # the condition or is a job that the pull_request run keeps.
     roots = {name for name, job in jobs.items() if not _needs(job)}
-    assert roots == {"version", "tox-static", "dco", "wiki"}, roots
+    assert roots == {"version", "tox-static", "dco"}, roots
     for name in ("version", "tox-static"):
         assert jobs[name]["if"] == SAME_REPO_PR, name
     assert jobs["dco"]["if"] == "github.event_name == 'pull_request'"
-    assert "github.event_name == 'push'" in jobs["wiki"]["if"]
+    # The wiki publishes from its own workflow, which no pull request starts.
+    with open(WIKI_WORKFLOW, encoding="utf-8") as fobj:
+        wiki = _yaml_load(fobj.read())
+    triggers = wiki.get("on") or wiki.get(True)
+    assert set(triggers) == {"push", "workflow_dispatch"}, triggers
     for name, job in jobs.items():
         if name in roots:
             continue
