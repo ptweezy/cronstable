@@ -6651,8 +6651,7 @@ def _web_page():
     (``msedge``, ``chrome``), the variable the browser tests read; unset, the
     bundled Chromium launches.  An init script turns the page's startup
     self-test off, so the app starts at load and its keyboard handlers
-    answer from the first benchmark on.  The page reports a dark system
-    color scheme (``_WEB_COLOR_SCHEME``).  The Skip reason is the first line
+    answer from the first benchmark on.  The Skip reason is the first line
     of the launch error, which is plain ASCII on every console.
     """
 
@@ -6698,7 +6697,7 @@ def _web_page():
                 channel=os.environ.get("CRONSTABLE_TEST_BROWSER_CHANNEL")
                 or None
             )
-            page = browser.new_page(color_scheme=_WEB_COLOR_SCHEME)
+            page = browser.new_page(color_scheme=_WEB_SCHEME)
             page.add_init_script(_WEB_NO_BOOT)
             page.goto(_web_file_url(page_path) + "?perf=1")
             page.wait_for_timeout(300)
@@ -7035,10 +7034,9 @@ _WEB_NO_BOOT = (
 )
 
 # With no saved theme the page follows the system color scheme, and a
-# headless browser reports a light one.  The CI pairing also times releases
-# whose page ignores the scheme and paints its dark default, so the dark
-# scheme keeps both sides on the same theme.
-_WEB_COLOR_SCHEME = "dark"
+# headless browser reports a light one.  Dark keeps each run on the dark
+# default theme, which earlier releases paint under either scheme.
+_WEB_SCHEME = "dark"
 
 
 def _web_file_url(path):
@@ -7335,9 +7333,7 @@ def bench_web_boot_rows():
     shared = _web_page()
     n = _n(500)
     script = _web_boot_script(n)
-    context = shared.context.browser.new_context(
-        color_scheme=_WEB_COLOR_SCHEME
-    )
+    context = shared.context.browser.new_context(color_scheme=_WEB_SCHEME)
     try:
         context.add_init_script(script)
         page = context.new_page()

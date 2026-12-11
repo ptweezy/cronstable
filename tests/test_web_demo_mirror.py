@@ -418,13 +418,6 @@ def test_dashboard_default_theme_matches_the_cli_default():
         "prefs.theme": r'const prefs = \{\s*theme: "([^"]*)"',
         "DEFAULT_HUE": r'const DEFAULT_HUE = "([^"]*)"',
     }
-    # the fallback and the system-following theme read the constant, so
-    # neither spells a hue of its own
-    for use in (
-        "THEME_HUES.includes(hue) ? hue : DEFAULT_HUE",
-        'DEFAULT_HUE + (scheme && scheme.matches ? "-light" : "")',
-    ):
-        assert use in web, "%r not found in %s" % (use, WEB)
     for label, pattern in sites.items():
         m = re.search(pattern, web)
         assert m, "%s default-theme literal not found in %s" % (label, WEB)

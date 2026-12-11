@@ -297,10 +297,7 @@ only under the `?perf=1` query string, and defines no global otherwise. The
 hook gives the harness seed helpers and the real render functions. `bench.py`
 seeds synthetic jobs, fleet, and log data, and times each operation with the
 page's own `performance.now()`, in batches, because Chromium clamps that
-clock to about 100 microseconds. The harness asks the browser for a dark color
-scheme, because a headless browser reports a light one and the page follows
-that preference when no theme is saved. Each run then measures the dark
-`standard` theme.
+clock to about 100 microseconds.
 
 The group follows what the page does on each trigger:
 

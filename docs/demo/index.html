@@ -9,26 +9,16 @@
 <link rel="icon" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAEMUlEQVR42r2XTWhcVRTHf+feN29m8jVN2kkz/dCmtcEP2i4qiqBFRAWRhC7qRqRIpVCQKoJi0YWKKBTUjR8ILnQhXRQX0a7EXUVrRcW2SotNLI3NR8O0k3aaZPI+7nUxd0xMMyVvkvbu3sx97/zP//7Puecv2m8G0EAMrAP2A73AHYAHCEtbFoiAAeAI8CFwoRZTtN9cC74T+BhYw81dI8DzQD+gxTHQC3zjNkQOnSxzYOsS9dxzH3BEtN9cAE4Cq9wGvfhvivtuolWLUQS2aqX9N4BHkwZXSmNMjFIKkURkKRerBbCi/eazwCaXilps5nFwDS/dQjRTAaXQKR/sotkwjr5BBWx0D2pxmSvicJrHd+3m8LFfee9QPx35TmwcJWFCuZgbtdL+W4s+cRHiKKIl184Hh74m37Werff1cLU0wy9Hv8VLZ7HGJDkOUUkVJEoRBTNcLo6TTsPUREhxfHRW50m/p/3mRK8ppYjCCt09d7H/4EcE2U5ef/JejI0R0YlRJGbAGIPnN/H36ZO8c+AA522OlnwXmBhpoHOoRjqKMTE61cTU8AAmDFixaRsmDhClbw0ArEW0ZurKONniAPteeoH2fAETBUl7QmMAlFJEM1Pc3rOFvoe2s7N3By++/T5xOI1KyIJqjACLKM3U5DVKpRJBCKP/DLlCSCZCrbT/ZiMgdCpN+fIYdsN2zg5d5JNXnsPzm5P2gQY14ISIKPzCJo59/wPWxLdQhCLYOMZvytGW72JyZBAkOf0NAxAEEwW05At4mSYuDQ2AlSSX0dIZgJgVa7oxcUR57AKiUssL4Eb1rLSH0h4dGzZTuVKiUp5A+xlsHQA3/Fa9P6IgwNqFFR1MljBxRH7j3UwMnyMOJokqV+uUrCEKgmRlKCK0dRYwcYyJo+qlKVLNxBrueeJpNj/cx9qtD6B9n7bV68kVuikO/oGo6t7qMVlS6SytqzoJp6cWcRs6dacyGZ45+AXfffouQ6eOo1NZrLWYKCLTmmPvVydoXb2W6YlLIEI210H54jCf7dpGpXwF5XnV2SGc5rYt9/PYvtf48tVnCSsVROv/acWrR43np/Fb20m1tONlXIOxIFpx/vcfWdV9J3EUVmm8OEzx3BkknSXjpUHc3FCZxG9tx/PTdY/Ac/OZmj9Al4tjrNz2IKbQQyqVqgpMwBrLn8ePon/76T/RVbMNWPfIU4iSKlARwjBkZWcn5eJYvTHB1B1KU+kMxtrrK0uqfWC+4kWk2ojs9RWrRAhnKgsOpZ5zKC+7H2eVXhNNbfSXOfbCgZiNNif4vH21LaLUfJOigP76xkTEvWxZ2hIHxC5oTBQwCuyplaWzZo77pQZ3CVg716TWbqw9wKhW2tfAGeAEsAPI3QRfyBzvMQLsdl5Ua6V961CdBg47lB3AijkGYjns+V/A58Be4OeaPf8XiHKXj2H2wl0AAAAASUVORK5CYII=" />
 <script>
 /* =====================================================================
- *  theme boot
- *
- *  Runs in <head>, before the body exists, so the first paint carries
- *  the viewer's theme. A saved choice wins. With none saved, the page
- *  follows the system: the default hue's light variant for a light
- *  preference, and its dark variant for a dark preference or for no
- *  signal. The app script reads the choice through the same functions,
- *  so the first paint and the running app pick the same theme.
+ *  theme boot: runs in <head>, so the first paint carries the theme.
+ *  A saved choice wins; with none saved, the page follows the system.
  * ===================================================================== */
 "use strict";
 (function () {
   // every theme is a hue x variant pair: "green" (dark) / "green-light" (paper)
   const THEME_HUES = ["standard", "carolina", "amber", "green", "modern"];
-  // the hue the system-following theme uses, and the one a stored theme
-  // with an unknown hue heals to
   const DEFAULT_HUE = "standard";
   const STORE_KEY = "cronstable.theme";   // where the app script saves the choice
-  // the settings select's entry for following the system; the page never
-  // stores it, and a stored copy counts as no saved choice
-  const SYSTEM = "system";
+  const SYSTEM = "system";   // the settings entry that follows the system; never stored
   function themeParts(t) {
     const light = /-light$/.test(t);
     const hue = light ? t.slice(0, -6) : t;
@@ -38,10 +28,7 @@
   // the system's light or dark preference; null in a browser without matchMedia
   const scheme = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
   const CronstableTheme = {
-    HUES: THEME_HUES,
-    SYSTEM: SYSTEM,
-    parts: themeParts,
-    scheme: scheme,
+    HUES: THEME_HUES, SYSTEM, parts: themeParts, scheme,
     // the saved choice, or null while the viewer has picked no theme
     saved() {
       try {
@@ -49,9 +36,7 @@
         return typeof v === "string" && v !== SYSTEM ? v : null;
       } catch (_) { return null; }
     },
-    // the theme that follows the system
     system() { return DEFAULT_HUE + (scheme && scheme.matches ? "-light" : ""); },
-    // back to following the system: forget the saved choice
     forget() { try { localStorage.removeItem(STORE_KEY); } catch (_) {} },
     // stamp a theme on the document; the color-scheme metadata follows it
     apply(t) {
@@ -11082,27 +11067,16 @@ var qrcode = function() {
   //  settings / theme / prefs application
   // ===================================================================
   // The theme boot script in <head> owns the hue list, the self-healing
-  // parser (themeParts there), and the step that stamps a theme on the
-  // document, because it paints the theme before the body exists.
+  // parser, and the step that stamps a theme on the document.
   const Theme = window.CronstableTheme;
-  // True while the viewer has picked no theme. The page then follows the
-  // system's light or dark preference, and prefs.theme holds the theme that
-  // preference selects, so the cyclers below start from what is on screen.
+  // True while the viewer has picked no theme: the page follows the system,
+  // and prefs.theme holds the theme that the system selects.
   let themeAuto = false;
-  // the settings select's entry for following the system; never stored
-  const THEME_SYSTEM = Theme.SYSTEM;
   function applyTheme() { Theme.apply(prefs.theme); }
-  // an explicit choice: it is saved, and the page stops following the system
   function setTheme(v) { themeAuto = false; prefs.theme = v; savePref("theme"); applyTheme(); syncSettings(); }
-  // Follow the system from here on. Also runs on each live change of the
-  // system preference while the page follows it.
   function followSystemTheme() { themeAuto = true; prefs.theme = Theme.system(); applyTheme(); syncSettings(); }
-  // the settings select: a theme, or the entry that matches the system
-  function pickTheme(v) {
-    if (v !== THEME_SYSTEM) { setTheme(v); return; }
-    Theme.forget();   // following the system means that no choice is saved
-    followSystemTheme();
-  }
+  // the settings select: a theme, or the entry that follows the system again
+  function pickTheme(v) { if (v === Theme.SYSTEM) { Theme.forget(); followSystemTheme(); } else setTheme(v); }
   function cycleTheme() {
     const p = Theme.parts(prefs.theme);
     const hue = Theme.HUES[(Theme.HUES.indexOf(p.hue) + 1) % Theme.HUES.length];
@@ -11175,7 +11149,7 @@ var qrcode = function() {
   // the change listeners are loops over this table; the named setters stay
   // standalone because the command palette and hotkeys call them directly.
   const PREFS = [
-    ["setTheme", () => (themeAuto ? THEME_SYSTEM : prefs.theme), (e) => pickTheme(e.target.value)],
+    ["setTheme", () => (themeAuto ? Theme.SYSTEM : prefs.theme), (e) => pickTheme(e.target.value)],
     ["setDensity", () => prefs.density, (e) => setDensity(e.target.checked)],
     ["setFont", fontPref, (e) => setFont(e.target.value)],
     ["setScale", () => String(scalePref()), (e) => setScale(parseInt(e.target.value, 10))],
@@ -13103,10 +13077,8 @@ var qrcode = function() {
       const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
       if (mq.addEventListener) mq.addEventListener("change", () => { applyA11y(); kickMark(); });
     }
-    // follow a live change of the system preference while the viewer has picked no theme
-    if (Theme.scheme && Theme.scheme.addEventListener) {
-      Theme.scheme.addEventListener("change", () => { if (themeAuto) followSystemTheme(); });
-    }
+    // follow a live change of the system preference while no theme is saved
+    if (Theme.scheme && Theme.scheme.addEventListener) Theme.scheme.addEventListener("change", () => { if (themeAuto) followSystemTheme(); });
     // header text is unselectable; these chips hand out their value on click
     $("ver").addEventListener("click", () => { const v = $("ver").textContent; if (v) copyText(v, "version"); });
     $("jobset").addEventListener("click", () => { const id = $("jobset").dataset.full; if (id) copyText(id, "job-set ID"); });
@@ -14641,9 +14613,7 @@ var qrcode = function() {
   //  boot
   // ===================================================================
   loadPrefs();
-  // With no theme saved, the page follows the system until the viewer picks
-  // one. The theme boot script in <head> made the same choice before the
-  // first paint.
+  // with no theme saved, follow the system, as the theme boot script did
   themeAuto = Theme.saved() === null;
   if (themeAuto) prefs.theme = Theme.system();
   applyTheme();

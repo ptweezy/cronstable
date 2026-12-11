@@ -636,16 +636,6 @@ It also respects `prefers-reduced-motion`. The
 `example/zen-demo/docker-compose.yml` demo boots a single calm node to
 demonstrate it.
 
-The wallboard and the screensaver use the dashboard's
-[theme](#settings-themes-and-notifications). A wall display with no saved theme
-follows its browser's color scheme, and a browser that finds no dark appearance
-setting, such as Chromium in a bare kiosk session, reports a light one. To keep
-a display on one theme, pick the theme once on that display: open the
-[command palette](#command-palette) and choose *Toggle light / dark* or
-*Cycle theme*. The palette opens over the wallboard, where the `t` and `T`
-shortcuts are off. A browser that starts from a fresh profile on every boot
-keeps no saved theme, so that display always follows its color scheme.
-
 ## Upcoming runs
 
 The **`⌁ upcoming`** toolbar button (or *Toggle upcoming runs* in the palette)

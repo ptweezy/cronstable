@@ -134,9 +134,7 @@ PARK_HOOK = (
 )
 
 # With no theme saved the page follows the system color scheme, and headless
-# Chromium reports a light one. The stills start on the standard dark theme,
-# so the web targets save it before the page's first script runs. A theme a
-# shot saves afterwards (fresh(), the settings picker) stays in place.
+# Chromium reports a light one. The stills start on the standard dark theme.
 PIN_THEME = (
     "try{if(!localStorage.getItem('cronstable.theme'))"
     "localStorage.setItem('cronstable.theme','\"standard\"');}catch(e){}"
