@@ -1037,6 +1037,67 @@ async def test_reboot_marker_dedupes_daemon_restart(
     assert calls3 == ["r"]
 
 
+@pytest.mark.parametrize("spelling", ["@REBOOT", " @Reboot "])
+async def test_reboot_marker_dedupes_a_job_in_another_spelling(
+    monkeypatch, stateful_cron, spelling
+):
+    # the once-per-boot gate tells a reboot job by its parsed schedule, so
+    # the nickname's letter case and spacing make no difference to it
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    monkeypatch.setattr(platform_mod, "os_boot_time", lambda: None)
+    yaml = _REBOOT_JOB.replace('"@reboot"', json.dumps(spelling))
+    assert yaml != _REBOOT_JOB
+
+    cron = await stateful_cron(yaml)
+    calls, fake = _count_launcher()
+    cron.maybe_launch_job = fake  # type: ignore[method-assign]
+    await cron._spawn_reboot_jobs()
+    assert calls == ["r"]
+    rec = await _newest(cron, "reboot/r")
+    assert rec["bootId"] == "boot-A"
+    assert rec["jobDigest"] == job_digest(cron.cron_jobs["r"])
+
+    # a daemon restart within the same boot skips the run
+    cron2 = await stateful_cron(yaml)
+    calls2, fake2 = _count_launcher()
+    cron2.maybe_launch_job = fake2  # type: ignore[method-assign]
+    await cron2._spawn_reboot_jobs()
+    assert calls2 == []
+
+
+async def test_reboot_marker_follows_the_identity_of_a_respelled_nickname(
+    monkeypatch, stateful_cron
+):
+    # The marker is keyed by the job digest, which reads the schedule as
+    # written with its whitespace collapsed.  Spacing added around the
+    # nickname is the same job, so the boot run stays done.  Another
+    # letter case is a redefined job, like any edit to a fingerprinted
+    # setting, and it runs again.
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    monkeypatch.setattr(platform_mod, "os_boot_time", lambda: None)
+
+    cron = await stateful_cron(_REBOOT_JOB)
+    calls, fake = _count_launcher()
+    cron.maybe_launch_job = fake  # type: ignore[method-assign]
+    await cron._spawn_reboot_jobs()
+    assert calls == ["r"]
+    await _stop_state(cron)
+
+    spaced = await stateful_cron(_REBOOT_JOB.replace("@reboot", " @reboot "))
+    assert spaced.cron_jobs["r"].schedule_unparsed == " @reboot "
+    calls2, fake2 = _count_launcher()
+    spaced.maybe_launch_job = fake2  # type: ignore[method-assign]
+    await spaced._spawn_reboot_jobs()
+    assert calls2 == []
+    await _stop_state(spaced)
+
+    recased = await stateful_cron(_REBOOT_JOB.replace("@reboot", "@REBOOT"))
+    calls3, fake3 = _count_launcher()
+    recased.maybe_launch_job = fake3  # type: ignore[method-assign]
+    await recased._spawn_reboot_jobs()
+    assert calls3 == ["r"]
+
+
 async def test_reboot_redefined_job_runs_again(monkeypatch, stateful_cron):
     monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
     cron = await stateful_cron(_REBOOT_JOB)

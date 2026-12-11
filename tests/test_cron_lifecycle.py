@@ -144,6 +144,12 @@ JOB_THAT_FAILS = (
             ["create", "start", "started", "wait", "waited", "report_success"],
         ),
         (
+            # the reboot nickname in another letter case, with spaces
+            # around it, starts the job the same way
+            JOB_THAT_SUCCEEDS.replace('"@reboot"', '" @REBOOT "'),
+            ["create", "start", "started", "wait", "waited", "report_success"],
+        ),
+        (
             JOB_THAT_FAILS,
             [
                 "create",

@@ -22,7 +22,7 @@ Every job's `schedule` determines *when* it runs; `utc` and `timezone` determine
 so `schedule` is either a string or an object. `JobConfig._parse_schedule` turns that raw value into one of:
 
 - a `cronstable.cronexpr.CronTab` instance (a parsed crontab expression), or
-- the literal string `"@reboot"`.
+- the string `"@reboot"`, for the `@reboot` nickname in any letter case.
 
 Any other value raises `ConfigError("invalid schedule: ...")`.
 
@@ -108,7 +108,7 @@ The `second` field takes the same syntax as any other (`*`, `*/5`, `0,30`, `10-2
 
 ## Form 2: `@reboot`
 
-The exact string `"@reboot"` is stored as-is (not parsed into a `CronTab`). A `@reboot` job runs **only once, at daemon startup**, and never on a recurring schedule. With a `state` section it runs once per host boot: restarting the daemon without rebooting the host does not rerun it. See [durable state](Durable-State).
+The `@reboot` nickname is not parsed into a `CronTab`: `_parse_schedule` stores the string `"@reboot"` as the job's schedule. The nickname is case-insensitive, and whitespace around it is ignored, so `"@REBOOT"` and `" @reboot "` are this same schedule. A `@reboot` job runs **only once, at daemon startup**, and never on a recurring schedule. With a `state` section it runs once per host boot: restarting the daemon without rebooting the host does not rerun it. See [durable state](Durable-State).
 
 ```yaml
 jobs:
@@ -122,6 +122,8 @@ Behavior comes from `Cron.job_should_run` (`cronstable/cron.py`). On the first s
 To keep a long-running process alive, `README.md` recommends a `@reboot` schedule combined with `onFailure.retry.maximumRetries: -1` (retry forever), so cronstable relaunches the process whenever it exits or fails.
 
 `"@reboot"` is the only `@`-keyword recognized by cronstable itself. `_parse_schedule` does *not* intercept other shorthands. The cron engine accepts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly` (their classic five-field expansions). `@midnight` is a synonym of `@daily`: both run at 00:00 every day, and a job has the same [job-set ID](Job-Set-ID) with either one.
+
+Every nickname is case-insensitive, and whitespace around it is ignored: `"@Daily"` is `@daily`, and `" @REBOOT "` is `@reboot`. `GET /schedule/preview` and the dashboard's schedule sandbox read a nickname the same way, so a nickname that the preview accepts also loads as a job's `schedule`. A job reports a string schedule as its configuration spells it: for a job written `"@REBOOT"`, `GET /jobs`, `CRONSTABLE_JOB_SCHEDULE`, and the `schedule` label of `cronstable_job_info` all say `@REBOOT`. `GET /status` and `GET /schedule/why` name the reboot schedule in lowercase, as `@reboot`. The [job-set ID](Job-Set-ID) ignores the whitespace and keeps the letter case.
 
 ## Form 3: schedule object
 
