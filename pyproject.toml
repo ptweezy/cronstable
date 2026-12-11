@@ -118,8 +118,14 @@ kubernetes = ["kubernetes>=27.2.0"]
 # it. Windows has no uvloop build (and needs the Proactor loop for
 # subprocesses), so the marker skips it there. cronstable calls only
 # uvloop.new_event_loop(); 0.19.0 is the oldest release tested with it.
+# The cap excludes uvloop 0.24. Under a daemon that runs as root, 0.24.0
+# cannot start a job that sets `user`, and its manylinux wheels fail every
+# job launch on glibc older than 2.26. See
+# https://github.com/MagicStack/uvloop/issues/799 for the first failure.
+# scripts/generate_build_files.py carries the cap to the binary lanes. Raise
+# it when a uvloop release fixes both failures.
 speedups = [
-    "uvloop>=0.19.0; sys_platform != 'win32'",
+    "uvloop>=0.19.0,<0.24; sys_platform != 'win32'",
     # orjson speeds the state-persistence and cluster-gossip JSON paths
     # (cronstable._json falls back to stdlib json). Optional because some
     # targets have no wheel: riscv64, armv6, ppc64le, s390x, musl armv7,

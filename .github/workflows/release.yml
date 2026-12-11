@@ -1249,8 +1249,12 @@ jobs:
               $PIP install -r pyinstaller/build-requirements.txt
               $PIP install .                    # bakes the pinned version into cronstable/version.py
               # Bundle uvloop (the `speedups` extra): a wheel on amd64/arm64,
-              # else a source build. verify_extra.py uninstalls a build that
-              # cannot run a loop (QEMU can miscompile), leaving asyncio.
+              # else a source build. "@" is the requirement generated from
+              # pyproject.toml, with the cap that the extra sets and explains
+              # there. verify_extra.py launches a subprocess on the loop as
+              # the job launcher does, and the soft policy uninstalls a build
+              # that fails, leaving asyncio. QEMU can miscompile a source
+              # build, and a wheel can need a newer glibc than this image has.
               sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
               # Bundle orjson (the `speedups` extra): a Rust build via
               # RUST_SETUP, because the cp315 orjson wheels for glibc need
@@ -2652,7 +2656,8 @@ jobs:
             $PIP install -r pyinstaller/build-requirements.txt
             $PIP install .                    # bakes the pinned version into cronstable/version.py
 
-            # Bundle uvloop: the pkg_add py3-uvloop already meets the floor.
+            # Bundle uvloop: the pkg_add py3-uvloop already meets the floor
+            # and the cap.
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             # No orjson: port rust 1.94.1 is below its MSRV and py3-orjson is
             # below the pyproject floor. stdlib json is byte-compatible.
@@ -2767,8 +2772,8 @@ jobs:
             $PIP install -r pyinstaller/build-requirements.txt
             $PIP install .                    # bakes the pinned version into cronstable/version.py
 
-            # pkgsrc provides uvloop and orjson above the floors, so neither
-            # is a source build.
+            # pkgsrc provides uvloop and orjson above the floors, and uvloop
+            # below its cap, so neither is a source build.
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             sh pyinstaller/install_orjson.sh
             # Bundle pynacl against the pkgsrc libsodium.

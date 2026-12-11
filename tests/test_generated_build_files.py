@@ -133,6 +133,18 @@ def test_dependency_bump_reaches_min_pins_binary_and_every_image(
         assert 'install_orjson.sh "orjson>=99.0"' in files[row["dockerfile"]]
 
 
+def test_binary_lanes_share_the_uvloop_cap_and_no_other(generator):
+    # cryptography's cap belongs to the pip extra alone.
+    extras = {
+        "speedups": ["uvloop>=0.19.0, <0.24; sys_platform != 'win32'"],
+        "push": ["cryptography>=50.0.2,<51; sys_platform == 'linux'"],
+    }
+    assert generator.extra_floors({"optional-dependencies": extras}) == {
+        "uvloop": "uvloop>=0.19.0,<0.24",
+        "cryptography": "cryptography>=50.0.2",
+    }
+
+
 def test_check_reports_stale_files_without_writing(
     generator, tmp_path, monkeypatch
 ):
@@ -336,6 +348,24 @@ def test_main_rejects_an_unusable_pin_request(generator, arguments):
     assert exit_info.value.code == 2
 
 
+# Stands in for pip, uv and python: logs its call, then exits as the test
+# asks. A probe is a python or probe-stub call, and an install is a call
+# whose first or second argument is `install`.
+TOOL_STUB = (
+    f"#!{sys.executable}\n"
+    + """import json, os, sys
+from pathlib import Path
+kind = Path(sys.argv[0]).name
+with open(os.environ["CRONSTABLE_INSTALL_LOG"], "a") as out:
+    out.write(json.dumps([kind, *sys.argv[1:]]) + "\\n")
+if kind in ("probe-stub", "python"):
+    raise SystemExit(int(os.environ.get("PROBE_STATUS", "0")))
+if "install" in sys.argv[1:3]:
+    raise SystemExit(int(os.environ.get("INSTALL_STATUS", "0")))
+"""
+)
+
+
 @pytest.fixture
 def installer(tmp_path, monkeypatch):
     if os.name == "nt" or shutil.which("sh") is None:
@@ -348,22 +378,9 @@ def installer(tmp_path, monkeypatch):
     for name in ("cryptography", "orjson", "isal"):
         (requirements / f"{name}.txt").write_text(f"{name}>=42.0\n")
     log = tmp_path / "calls.jsonl"
-    stub = (
-        f"#!{sys.executable}\n"
-        + """import json, os, sys
-from pathlib import Path
-kind = Path(sys.argv[0]).name
-with open(os.environ["CRONSTABLE_INSTALL_LOG"], "a") as out:
-    out.write(json.dumps([kind, *sys.argv[1:]]) + "\\n")
-if kind == "probe-stub":
-    raise SystemExit(int(os.environ.get("PROBE_STATUS", "0")))
-if sys.argv[1] == "install":
-    raise SystemExit(int(os.environ.get("INSTALL_STATUS", "0")))
-"""
-    )
     for name in ("pip-stub", "probe-stub"):
         path = tmp_path / name
-        path.write_text(stub)
+        path.write_text(TOOL_STUB)
         path.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("PIP", "pip-stub")
@@ -442,3 +459,83 @@ def test_binary_orjson_uses_generated_floor(installer):
     assert result.returncode == 0, result.stderr
     assert calls[0] == ["pip-stub", "install", "orjson>=42.0"]
     assert calls[1][-1] == "orjson"
+
+
+def local_build_commands():
+    """The command of each RUN instruction in pyinstaller/Dockerfile."""
+    text = (ROOT / "pyinstaller/Dockerfile").read_text()
+    lines = re.sub(r"\\\n\s*", "", text).splitlines()
+    return [line[4:] for line in lines if line.startswith("RUN ")]
+
+
+@pytest.mark.parametrize(
+    "install_status,probe_status,note",
+    [
+        (0, 0, None),
+        (1, 0, "uvloop unavailable; using asyncio"),
+        (0, 1, "uvloop: verification failed; uninstalling, using asyncio"),
+    ],
+)
+def test_local_binary_build_verifies_uvloop_before_it_freezes(
+    tmp_path, install_status, probe_status, note
+):
+    if os.name == "nt" or shutil.which("sh") is None:
+        pytest.skip("POSIX build installer")
+    commands = local_build_commands()
+    (command,) = (c for c in commands if "uvloop" in c)
+    # "@" is the generated requirement, as on the CI lanes, so the local
+    # build bundles no release that the speedups extra excludes.
+    install = 'uvloop "@" wheel "using asyncio"'
+    assert command.endswith("sh pyinstaller/install_extra.sh " + install)
+    # The project comes first, because the probe imports cronstable. The
+    # freeze comes last, because the spec bundles uvloop only when the
+    # build environment still holds it.
+    order = [
+        commands.index("uv pip install ."),
+        commands.index(command),
+        commands.index("pyinstaller pyinstaller/cronstable.spec"),
+    ]
+    assert order == sorted(order)
+    # Run the Dockerfile's own command, substituting only uv and python.
+    build = tmp_path / "pyinstaller"
+    (build / "requirements").mkdir(parents=True)
+    shutil.copyfile(
+        ROOT / "pyinstaller/install_extra.sh", build / "install_extra.sh"
+    )
+    (build / "requirements/uvloop.txt").write_text("uvloop>=0.1,<0.2\n")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("uv", "python"):
+        (tools / name).write_text(TOOL_STUB)
+        (tools / name).chmod(0o755)
+    log = tmp_path / "calls.jsonl"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("PIP", "PIPUNINST", "PY")
+    }
+    env.update(
+        PATH=str(tools) + os.pathsep + os.environ["PATH"],
+        CRONSTABLE_INSTALL_LOG=str(log),
+        INSTALL_STATUS=str(install_status),
+        PROBE_STATUS=str(probe_status),
+    )
+    result = subprocess.run(
+        ["sh", "-c", command],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    # A wheel between the generated floor and cap, then the probe, and no
+    # source build.
+    wheel = ["--only-binary", "uvloop", "uvloop>=0.1,<0.2"]
+    assert calls[:2] == [
+        ["uv", "pip", "install", *wheel],
+        ["python", "pyinstaller/verify_extra.py", "uvloop"],
+    ]
+    uninstall = [["uv", "pip", "uninstall", "uvloop"]] if probe_status else []
+    assert calls[2:] == uninstall
+    assert result.stdout.splitlines() == ([note] if note else [])

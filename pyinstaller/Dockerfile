@@ -38,9 +38,11 @@ WORKDIR /root/cronstable
 RUN git status
 RUN uv pip install .
 # Best-effort, wheel-only: bundle uvloop so this (x86_64 glibc) local build gets
-# the faster event loop too, mirroring the CI binary jobs. Falls back to asyncio
-# if no wheel is available (cronstable/__main__._new_event_loop).
-RUN uv pip install --only-binary=:all: "uvloop>=0.19" || echo "no uvloop wheel; using asyncio"
+# the faster event loop too. The installer is the one the CI binary jobs use,
+# with the same floor and cap. It uninstalls a wheel that fails verify_extra.py,
+# and the binary then runs on asyncio (cronstable/__main__._new_event_loop).
+RUN PIP="uv pip" PIPUNINST="uv pip uninstall" \
+	sh pyinstaller/install_extra.sh uvloop "@" wheel "using asyncio"
 RUN python pyinstaller/cronstable --version
 RUN pyinstaller pyinstaller/cronstable.spec
 RUN ls -sFh dist/cronstable

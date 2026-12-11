@@ -49,6 +49,17 @@
 - `cronstable explain` exits `1` for an expression that cronstable rejects
   and for an unknown time zone, with the reason on stderr. Lint findings
   leave the exit status at `0`.
+- The `speedups` extra requires `uvloop` 0.19.0 or newer and below 0.24.
+  Under a daemon that runs as root, uvloop 0.24.0 can't start a job that
+  sets `user`, and its manylinux wheels fail every job launch on a host
+  with glibc older than 2.26. The container images and the release binaries
+  that include uvloop take it under the same limit. An existing
+  installation keeps uvloop 0.24.0 until you install the extra again, for
+  example with `pip install --upgrade "cronstable[speedups]"`.
+- Before a release binary bundles uvloop, its build launches a subprocess
+  on a uvloop event loop the way the job launcher does, in a new session
+  and with pipes for stdout and stderr. A build where that launch fails
+  leaves uvloop out, and its binary runs on stock asyncio.
 
 ## 1.2.77
 
