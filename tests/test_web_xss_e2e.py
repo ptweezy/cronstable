@@ -87,7 +87,7 @@ _PROBE = """
     }
   }
   const scripts = document.querySelectorAll("script").length;
-  if (scripts !== 3) bad.push("script count " + scripts);
+  if (scripts !== 4) bad.push("script count " + scripts);
   return { xss: window.__xss === undefined ? null : window.__xss, bad };
 }
 """

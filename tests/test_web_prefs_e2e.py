@@ -5,6 +5,9 @@ Use the dashboard served by ``tests/_web_e2e.py`` to check these behaviors:
 * All ten themes use their stylesheet colors in rendered elements, and
   each palette is distinct. Read expected colors from the stylesheet to
   avoid maintaining a second copy.
+* With no saved theme, the page follows the system color scheme, live and
+  before the body is parsed. A saved theme wins, and the settings entry
+  that matches the system forgets it.
 * Text meets the configured contrast thresholds in every theme and color
   vision mode. The measurement composites translucent fills and opacity.
 * ``prefers-reduced-motion`` and the app setting stop animations and skip
@@ -95,7 +98,7 @@ def test_every_theme_applies_its_tokens_to_the_page(browser, tmp_path):
                     "[...document.querySelectorAll('#setTheme option')]"
                     ".map((o) => o.value)"
                 )
-            ) == sorted(THEMES)
+            ) == sorted(THEMES + ["system"])
             seen = {}
             for theme in THEMES:
                 page.select_option("#setTheme", theme)
@@ -144,6 +147,212 @@ def test_every_theme_applies_its_tokens_to_the_page(browser, tmp_path):
                 )
                 == THEMES[-1]
             )
+
+
+# --------------------------------------------------------------------------
+# the system color scheme
+# --------------------------------------------------------------------------
+
+_THEME_STATE = """
+() => {
+  const root = document.documentElement;
+  return {
+    theme: root.getAttribute('data-theme'),
+    meta: document.querySelector('meta[name="color-scheme"]').content,
+    scheme: getComputedStyle(root).colorScheme,
+    bg: getComputedStyle(document.body).backgroundColor,
+    picker: document.getElementById('setTheme').value,
+    saved: localStorage.getItem('cronstable.theme'),
+  };
+}
+"""
+
+
+def _theme(page):
+    return page.evaluate("document.documentElement.getAttribute('data-theme')")
+
+
+def _wait_theme(page, theme):
+    page.wait_for_function(
+        "(t) => document.documentElement.getAttribute('data-theme') === t",
+        arg=theme,
+    )
+
+
+def _following(theme):
+    """The state of a page that follows the system onto ``theme``."""
+    scheme = "light" if theme.endswith("-light") else "dark"
+    return {
+        "theme": theme,
+        "meta": scheme,
+        "scheme": scheme,
+        "bg": _hex_to_rgb(_stylesheet_tokens()[theme]["--bg"]),
+        "picker": "system",
+        "saved": None,
+    }
+
+
+def _set_system_scheme(page, scheme):
+    """Change the emulated system color scheme and wait until the page's
+    own listener has run. The probe's media query list is newer than the
+    page's, so the browser calls the probe's listener last.
+    """
+    page.evaluate(
+        """() => {
+          window.__schemeChanges = 0;
+          window.__schemeProbe = matchMedia('(prefers-color-scheme: light)');
+          window.__schemeProbe.addEventListener(
+            'change', () => { window.__schemeChanges += 1; }, { once: true });
+        }"""
+    )
+    page.emulate_media(color_scheme=scheme)
+    page.wait_for_function("window.__schemeChanges === 1")
+
+
+def _reload(page):
+    page.reload()
+    page.wait_for_selector("#rows tr[data-job]")
+
+
+@pytest.mark.parametrize(
+    "scheme,theme", [("light", "standard-light"), ("dark", "standard")]
+)
+def test_unsaved_theme_follows_the_system_color_scheme(
+    browser, tmp_path, scheme, theme
+):
+    with e2e.Daemon(tmp_path) as daemon:
+        with e2e.open_page(browser, daemon.url, color_scheme=scheme) as page:
+            # Following the system saves nothing.
+            assert page.evaluate(_THEME_STATE) == _following(theme)
+            _reload(page)
+            assert page.evaluate(_THEME_STATE) == _following(theme)
+
+
+def test_browser_without_match_media_keeps_the_dark_default(browser, tmp_path):
+    with e2e.Daemon(tmp_path) as daemon:
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            color_scheme="light",
+            init_scripts=["window.matchMedia = undefined;"],
+        ) as page:
+            assert page.evaluate(_THEME_STATE) == _following("standard")
+
+
+@pytest.mark.parametrize(
+    "scheme,saved", [("light", "standard"), ("dark", "standard-light")]
+)
+def test_saved_theme_wins_over_the_system_color_scheme(
+    browser, tmp_path, scheme, saved
+):
+    with e2e.Daemon(tmp_path) as daemon:
+        with e2e.open_page(
+            browser, daemon.url, prefs={"theme": saved}, color_scheme=scheme
+        ) as page:
+            state = page.evaluate(_THEME_STATE)
+            assert state["theme"] == saved
+            assert state["picker"] == saved
+            expected = "light" if saved.endswith("-light") else "dark"
+            assert state["meta"] == expected
+            assert state["scheme"] == expected
+            # A live change of the system setting, away and back, leaves
+            # the choice alone.
+            other = "dark" if scheme == "light" else "light"
+            for flip in (other, scheme):
+                _set_system_scheme(page, flip)
+                assert _theme(page) == saved
+                assert _pref(page, "theme") == saved
+
+
+def test_live_system_change_is_followed_until_a_theme_is_saved(
+    browser, tmp_path
+):
+    with e2e.Daemon(tmp_path) as daemon:
+        with e2e.open_page(browser, daemon.url, color_scheme="light") as page:
+            assert _theme(page) == "standard-light"
+            _set_system_scheme(page, "dark")
+            assert page.evaluate(_THEME_STATE) == _following("standard")
+            _set_system_scheme(page, "light")
+            assert page.evaluate(_THEME_STATE) == _following("standard-light")
+            # A picked theme stays through later changes and a reload.
+            page.keyboard.press("t")
+            _wait_theme(page, "carolina-light")
+            assert _pref(page, "theme") == "carolina-light"
+            _set_system_scheme(page, "dark")
+            assert _theme(page) == "carolina-light"
+            _reload(page)
+            assert _theme(page) == "carolina-light"
+            _set_system_scheme(page, "light")
+            assert _theme(page) == "carolina-light"
+
+
+def test_match_system_entry_returns_to_following_the_system(browser, tmp_path):
+    with e2e.Daemon(tmp_path) as daemon:
+        with e2e.open_page(browser, daemon.url, color_scheme="light") as page:
+            _open_settings(page)
+            assert page.input_value("#setTheme") == "system"
+            page.select_option("#setTheme", "amber")
+            assert _theme(page) == "amber"
+            assert _pref(page, "theme") == "amber"
+            # The entry forgets the saved theme.
+            page.select_option("#setTheme", "system")
+            assert page.evaluate(_THEME_STATE) == _following("standard-light")
+            _set_system_scheme(page, "dark")
+            assert page.evaluate(_THEME_STATE) == _following("standard")
+            _reload(page)
+            assert page.evaluate(_THEME_STATE) == _following("standard")
+            # The shortcuts start from the theme on screen.
+            page.keyboard.press("t")
+            _wait_theme(page, "carolina")
+            assert _pref(page, "theme") == "carolina"
+
+
+def test_stored_match_system_value_counts_as_no_saved_theme(browser, tmp_path):
+    """The page never stores the theme list's ``system`` entry. A copy that
+    something else stored reads as no saved theme."""
+    with e2e.Daemon(tmp_path) as daemon:
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            prefs={"theme": "system"},
+            color_scheme="light",
+        ) as page:
+            following = dict(_following("standard-light"), saved='"system"')
+            assert page.evaluate(_THEME_STATE) == following
+
+
+# Record each theme the document carries from the moment it has a body, so
+# a theme applied by a later script shows up as a second entry.
+_BODY_THEMES = """
+window.__bodyThemes = [];
+new MutationObserver(() => {
+  if (!document.body) return;
+  const theme = document.documentElement.getAttribute('data-theme');
+  const seen = window.__bodyThemes;
+  if (seen[seen.length - 1] !== theme) seen.push(theme);
+}).observe(document, { subtree: true, childList: true, attributes: true });
+"""
+
+
+@pytest.mark.parametrize(
+    "scheme,saved,theme",
+    [
+        ("light", None, "standard-light"),
+        ("dark", "green-light", "green-light"),
+    ],
+)
+def test_theme_is_in_place_before_the_body_is_parsed(
+    browser, tmp_path, scheme, saved, theme
+):
+    with e2e.Daemon(tmp_path) as daemon:
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            prefs={"theme": saved} if saved else None,
+            color_scheme=scheme,
+            init_scripts=[_BODY_THEMES],
+        ) as page:
+            assert page.evaluate("window.__bodyThemes") == [theme]
 
 
 # Compute the WCAG contrast of rendered text against the color painted
@@ -843,7 +1052,8 @@ def test_corrupt_stored_preferences_fall_back_to_defaults(browser, tmp_path):
                 page,
             )
             _open_settings(page)
-            assert page.input_value("#setTheme") == "standard"
+            # An unreadable theme counts as none saved.
+            assert page.input_value("#setTheme") == "system"
             assert page.input_value("#setPoll") == "3000"
             assert page.input_value("#setScale") == "100"
             assert not page.is_checked("#setDensity")
@@ -879,7 +1089,8 @@ def test_storage_that_refuses_writes_does_not_break_the_page(
         "throw new DOMException('quota', 'QuotaExceededError'); };"
     )
     with e2e.Daemon(tmp_path) as daemon:
-        context = browser.new_context()
+        # the cycle below starts from the dark default
+        context = browser.new_context(color_scheme="dark")
         try:
             context.add_init_script(script)
             page = context.new_page()

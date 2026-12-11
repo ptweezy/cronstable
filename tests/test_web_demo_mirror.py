@@ -404,20 +404,19 @@ def test_dashboard_theme_hues_match_the_cli_list():
 def test_dashboard_default_theme_matches_the_cli_default():
     """The dashboard's three default-hue literals equal DEFAULT_THEME_HUE.
 
-    The default hue is spelled out three times in the page (the <html>
-    attribute the browser paints before any script runs, the prefs object,
-    and themeParts()'s self-heal fallback) and once in Python. Nothing links
-    them, so a changed DEFAULT_THEME_HUE otherwise leaves first paint, a
-    fresh profile, and a garbage stored pref on the old hue. The demo page
-    inherits all three through the mirror rebuild.
+    The default hue is spelled out three times in the page and once in
+    Python: in the <html> attribute, which the document carries until the
+    theme boot script runs; in the prefs object, until boot replaces it; and
+    in that script's DEFAULT_HUE, which a fresh profile and a garbage stored
+    pref get. Nothing links the three, so a changed DEFAULT_THEME_HUE
+    otherwise leaves each on the old hue. The demo page inherits all three
+    through the mirror rebuild.
     """
     web = _read(WEB)
     sites = {
         "<html data-theme>": r'<html[^>]*\sdata-theme="([^"]*)"',
         "prefs.theme": r'const prefs = \{\s*theme: "([^"]*)"',
-        "themeParts fallback": (
-            r'THEME_HUES\.includes\(hue\) \? hue : "([^"]*)"'
-        ),
+        "DEFAULT_HUE": r'const DEFAULT_HUE = "([^"]*)"',
     }
     for label, pattern in sites.items():
         m = re.search(pattern, web)
