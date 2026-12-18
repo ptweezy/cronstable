@@ -3,7 +3,7 @@
 # and docker/images.toml, then regenerate. The generator keeps the digest on
 # each FROM line, so Dependabot updates a base image in this file.
 
-FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS builder
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS builder
 WORKDIR /src
 # Expensive dependency layers precede VERSION and the source COPY.
 # CI refreshes them on releases; ordinary commits reuse them.
@@ -64,7 +64,7 @@ RUN set -eux; \
 RUN /opt/venv/bin/pip uninstall -y pip || true
 
 # Runtime packages must match the builder interpreter and shared libraries.
-FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
 LABEL org.opencontainers.image.title="cronstable" \
       org.opencontainers.image.description="A job scheduler with retries, alerts, saved run history, workflows, and dashboards for single machines and clusters." \
       org.opencontainers.image.source="https://github.com/ptweezy/cronstable" \
