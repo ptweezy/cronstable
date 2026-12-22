@@ -258,7 +258,7 @@ Optional extras install the dependencies of specific features: `push` for
 [push notifications](#push-notifications), `discovery` for
 [LAN discovery](https://github.com/ptweezy/cronstable/wiki/LAN-Discovery),
 `kubernetes` for the official Kubernetes client library, and `speedups` for
-uvloop, orjson, and isal. For example, run `pip install "cronstable[push]"`. On a
+uvloop and isal. For example, run `pip install "cronstable[push]"`. On a
 system with an older Python, use a
 [standalone binary](#install-a-standalone-binary).
 

@@ -60,22 +60,6 @@ def test_checked_in_build_files_are_current(generator):
     )
 
 
-def test_free_threaded_dependencies_omit_only_orjson(generator):
-    files = generator.generated_files()
-    project = generator.tomllib.loads((ROOT / "pyproject.toml").read_text())
-    regular = set(project["project"]["optional-dependencies"]["dev"])
-    free_threaded = {
-        line
-        for line in files["requirements/dev-freethreaded.txt"].splitlines()
-        if line and not line.startswith("#")
-    }
-    assert regular - free_threaded == {
-        line for line in regular if line.startswith("orjson>=")
-    }
-    assert not free_threaded - regular
-    assert any(line.startswith("orjson>=") for line in regular)
-
-
 @pytest.mark.parametrize("extra", ["push", "dev"])
 @pytest.mark.parametrize(
     "system,machine,has_crypto",
@@ -114,23 +98,17 @@ def test_push_dependencies_resolve_without_vulnerable_legacy_crypto(
             assert vulnerable not in spec
 
 
-def test_dependency_bump_reaches_min_pins_binary_and_every_image(
+def test_dependency_bump_reaches_min_pins_and_the_binary_floor(
     generator, tmp_path
 ):
-    matrix = copy_build_inputs(tmp_path)
+    copy_build_inputs(tmp_path)
     project = tmp_path / "pyproject.toml"
     data = generator.tomllib.loads(project.read_text())["project"]
-    original = generator.extra_floors(data)["orjson"]
-    project.write_text(project.read_text().replace(original, "orjson>=99.0"))
+    original = generator.extra_floors(data)["isal"]
+    project.write_text(project.read_text().replace(original, "isal>=99.0"))
     files = generator.generated_files(tmp_path)
-    assert "orjson==99.0;" in files["requirements/min.txt"]
-    assert not any(
-        line.startswith("orjson")
-        for line in files["requirements/dev-freethreaded.txt"].splitlines()
-    )
-    assert files["pyinstaller/requirements/orjson.txt"] == "orjson>=99.0\n"
-    for row in matrix:
-        assert 'install_orjson.sh "orjson>=99.0"' in files[row["dockerfile"]]
+    assert "isal==99.0;" in files["requirements/min.txt"]
+    assert files["pyinstaller/requirements/isal.txt"] == "isal>=99.0\n"
 
 
 def test_check_reports_stale_files_without_writing(
@@ -340,12 +318,12 @@ def test_main_rejects_an_unusable_pin_request(generator, arguments):
 def installer(tmp_path, monkeypatch):
     if os.name == "nt" or shutil.which("sh") is None:
         pytest.skip("POSIX build installer")
-    for script in ("install_extra.sh", "install_orjson.sh"):
-        shutil.copyfile(ROOT / "pyinstaller" / script, tmp_path / script)
+    script = "install_extra.sh"
+    shutil.copyfile(ROOT / "pyinstaller" / script, tmp_path / script)
     requirements = tmp_path / "requirements"
     requirements.mkdir()
     # A distinctive floor proves the shell reads the supplied file.
-    for name in ("cryptography", "orjson", "isal"):
+    for name in ("cryptography", "isal"):
         (requirements / f"{name}.txt").write_text(f"{name}>=42.0\n")
     log = tmp_path / "calls.jsonl"
     stub = (
@@ -369,7 +347,6 @@ if sys.argv[1] == "install":
     monkeypatch.setenv("PIP", "pip-stub")
     monkeypatch.setenv("PY", "probe-stub")
     monkeypatch.delenv("PIPUNINST", raising=False)
-    monkeypatch.delenv("RUST_SETUP", raising=False)
     monkeypatch.setenv("CRONSTABLE_INSTALL_LOG", str(log))
 
     def run(script, *args):
@@ -435,10 +412,3 @@ def test_wheel_policy_is_soft_and_never_builds_the_sdist(
         "isal>=42.0",
     ]
     assert any(call[1] == "uninstall" for call in calls) == uninstall
-
-
-def test_binary_orjson_uses_generated_floor(installer):
-    result, calls = installer("install_orjson.sh")
-    assert result.returncode == 0, result.stderr
-    assert calls[0] == ["pip-stub", "install", "orjson>=42.0"]
-    assert calls[1][-1] == "orjson"

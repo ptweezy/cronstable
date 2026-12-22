@@ -444,7 +444,7 @@ jobs:
         include:
           # Linux ARM64 on the oldest and newest Python. The newest is the
           # one the release binaries bundle: releases ship ARM64 artifacts,
-          # and cryptography and orjson use different wheels there.
+          # and cryptography uses different wheels there.
           - os: ubuntu-26.04-arm
             python: '3.11'
           - os: ubuntu-26.04-arm
@@ -487,16 +487,8 @@ jobs:
           retry 5 python -m playwright install --with-deps chromium
       # Both envs on every runner: the one for the other OS skips (the tox.ini
       # `platform` key), so each cell measures its own OS coverage profile.
-      - if: ${{ !endsWith(matrix.python, 't') }}
-        run: |-
+      - run: |-
           tox -e py-windows,py-posix
-      # The env name is the version without its dot: 3.15t runs py315t-posix.
-      - name: Test free-threaded Python with the stdlib JSON fallback
-        if: endsWith(matrix.python, 't')
-        shell: bash
-        env:
-          PYTHON_VERSION: ${{ matrix.python }}
-        run: tox -e "py${PYTHON_VERSION//./}-posix"
 
       # Opt-in by env var because it reads host tasks; one hosted Windows cell
       # runs it and fails if it skips.
@@ -1072,7 +1064,6 @@ jobs:
             nacl: hard
             # So does a cryptography wheel (post-quantum sealing).
             pq: hard
-            rust: '1'
             native: '1'
           - arch: amd64v3
             runner: ubuntu-26.04
@@ -1084,7 +1075,6 @@ jobs:
             archspec: elf:2:1:62
             nacl: hard
             pq: hard
-            rust: '1'
             native: '1'
           - arch: arm64
             runner: ubuntu-26.04-arm
@@ -1096,7 +1086,6 @@ jobs:
             archspec: elf:2:1:183   # 64-bit, little-endian, EM_AARCH64
             nacl: hard
             pq: hard   # manylinux2014_aarch64 wheel; see the amd64 row
-            rust: '1'
             native: '1'
           - arch: ppc64le
             runner: ubuntu-26.04
@@ -1111,7 +1100,6 @@ jobs:
             archspec: elf:2:1:21    # 64-bit, little-endian, EM_PPC64
             nacl: soft
             pq: hard   # manylinux_2_28_ppc64le wheel; see the image note above
-            rust: '1'
             native: '0'
           - arch: s390x
             runner: ubuntu-26.04
@@ -1128,7 +1116,6 @@ jobs:
             # ML-KEM needs 3.5). soft, like the other QEMU source builds.
             pq: soft
             pq_src: '1'
-            rust: '1'
             native: '0'
           - arch: armv7
             runner: ubuntu-26.04
@@ -1146,10 +1133,6 @@ jobs:
             # cryptography publishes a manylinux_2_31_armv7l wheel, which
             # matches this image, so pq is hard with no source build.
             pq: hard
-            # No Rust by choice (rustup does support this triple): an orjson
-            # build under QEMU costs more than orjson buys, and the stdlib
-            # fallback (cronstable/_json) is byte-compatible.
-            rust: '0'
             native: '0'
     runs-on: ${{ matrix.runner }}
     # The emulated rows source-build uvloop, pynacl and psutil under QEMU.
@@ -1193,14 +1176,13 @@ jobs:
       - name: Build binary (manylinux ${{ matrix.arch }})
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.version.outputs.new }}
-          # Passed via the environment: the single-quoted script admits no
-          # quotes. The command installs rustup Rust (the distro rustc
-          # predates the orjson MSRV) in a fresh sh -c, so it sources
-          # retry.sh itself. The installer goes to a file first, because sh
-          # would already be running a truncated download piped into it. No
-          # curl retry flags: CentOS 7 curl 7.29 rejects --retry-connrefused.
-          # It has both time limits, which make a stalled download fail, so
-          # the retry covers it.
+          # For the pq_src row. Passed via the environment: the single-quoted
+          # script admits no quotes. The command installs rustup Rust in a
+          # fresh sh -c, so it sources retry.sh itself. The installer goes to
+          # a file first, because sh would already be running a truncated
+          # download piped into it. No curl retry flags: CentOS 7 curl 7.29
+          # rejects --retry-connrefused. It has both time limits, which make
+          # a stalled download fail, so the retry covers it.
           RUST_SETUP_CMD: '. /src/.github/scripts/retry.sh && retry 3 curl --proto =https --tlsv1.2 --connect-timeout 30 --max-time 60 -sSfo /tmp/rustup.sh https://sh.rustup.rs && env CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup sh /tmp/rustup.sh -y --default-toolchain stable --profile minimal --no-modify-path'
         run: |
           set -euo pipefail
@@ -1240,8 +1222,8 @@ jobs:
               AR=ar
               LDSHARED="gcc -shared"
               export CC CXX AR LDSHARED
-              # install_extra.sh / install_orjson.sh read these; nothing on the
-              # image PATH is the right interpreter, so both are absolute.
+              # install_extra.sh reads these; nothing on the image PATH is
+              # the right interpreter, so both are absolute.
               PIP="/opt/pbs/bin/python3 -m pip"
               PY=/opt/pbs/bin/python3
               export PIP PY
@@ -1252,15 +1234,6 @@ jobs:
               # else a source build. verify_extra.py uninstalls a build that
               # cannot run a loop (QEMU can miscompile), leaving asyncio.
               sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-              # Bundle orjson (the `speedups` extra): a Rust build via
-              # RUST_SETUP, because the cp315 orjson wheels for glibc need
-              # glibc 2.39 or later. Without Rust, the binary uses the
-              # byte-compatible stdlib encoder in cronstable/_json.
-              RUST_SETUP=""
-              if [ "${{ matrix.rust }}" = "1" ]; then
-                RUST_SETUP="$RUST_SETUP_CMD"
-              fi
-              RUST_SETUP="$RUST_SETUP" sh pyinstaller/install_orjson.sh
               # Bundle isal (SIMD gzip, from the `speedups` extra) from a wheel
               # on amd64/arm64, never a source build (it needs nasm). Without
               # it, the binary gzips with the stdlib zlib in cronstable/_gzip.
@@ -1279,9 +1252,7 @@ jobs:
                 if [ -n "${{ matrix.pq_src }}" ]; then
                   # Best effort: a failed step skips post-quantum push.
                   {
-                    if [ ! -x /opt/cargo/bin/cargo ]; then
-                      sh -c "$RUST_SETUP_CMD"
-                    fi
+                    sh -c "$RUST_SETUP_CMD"
                     # OpenSSL needs perl IPC::Cmd and Time::Piece, which the
                     # image lacks. Do not add perl-bignum: bigint is in base
                     # perl here, and yum fails on that package name.
@@ -1401,15 +1372,12 @@ jobs:
           - {libc: glibc, arch: armv6}
         include:
           # per-libc. These commands are spliced into the single-quoted
-          # sh -euc script, so none may contain a quote character. The time
-          # limits on each rustup download make a stalled attempt fail, so
-          # curl and `retry` both retry it.
+          # sh -euc script, so none may contain a quote character.
           - libc: musl
             image: python:3.15-alpine3.23
             suffix: -musl
             toolchain: 'retry 5 apk add --no-cache build-base libffi-dev zlib-dev'
             nacl_tools: 'retry 3 apk add --no-cache libffi-dev make >/dev/null 2>&1 || true'
-            rust_setup: '. /src/.github/scripts/retry.sh && retry 5 apk add --no-cache curl && retry 3 curl --proto =https --tlsv1.2 --retry 5 --retry-connrefused --retry-delay 5 --connect-timeout 30 --max-time 60 -sSfo /tmp/rustup.sh https://sh.rustup.rs && env CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup sh /tmp/rustup.sh -y --default-toolchain stable --profile minimal --no-modify-path'
             # For pq_src rows: Alpine 3.23 ships Rust 1.91 (cryptography
             # needs 1.83) and OpenSSL 3.5 (ML-KEM needs 3.5) on every arch,
             # so no rustup or OpenSSL build.
@@ -1420,7 +1388,6 @@ jobs:
             suffix: ''
             toolchain: 'retry 5 apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update && retry 5 apt-get -o Acquire::Retries=5 install -y --no-install-recommends build-essential libffi-dev zlib1g-dev'
             nacl_tools: 'retry 3 apt-get -o Acquire::Retries=5 install -y --no-install-recommends libffi-dev make >/dev/null 2>&1 || true'
-            rust_setup: '. /src/.github/scripts/retry.sh && retry 5 apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update && retry 5 apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates && retry 3 curl --proto =https --tlsv1.2 --retry 5 --retry-connrefused --retry-delay 5 --connect-timeout 30 --max-time 60 -sSfo /tmp/rustup.sh https://sh.rustup.rs && env CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup sh /tmp/rustup.sh -y --default-toolchain stable --profile minimal --no-modify-path'
             # trixie ships rustc 1.85 and OpenSSL 3.5. Only riscv64 uses this;
             # the bookworm i686 row overrides it below.
             pq_tools: 'retry 5 apt-get -o Acquire::Retries=5 install -y --no-install-recommends rustc cargo libssl-dev pkg-config'
@@ -1464,6 +1431,8 @@ jobs:
             # and 1.83), so pq_openssl builds with rustup Rust and a static
             # OpenSSL 3.5, uncached because it runs natively. rustup gets the
             # host explicitly: uname in a linux/386 container can say x86_64.
+            # The time limits on its download make a stalled attempt fail, so
+            # curl and `retry` both retry it.
             pq: soft
             pq_src: '1'
             pq_openssl: '1'
@@ -1534,9 +1503,6 @@ jobs:
               pip install .                     # bakes the pinned version into cronstable/version.py
               # Bundle uvloop: see the binaries job.
               sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-              # Bundle orjson: see binaries. RUST_SETUP is the per-libc matrix
-              # rust_setup, shaped like the binaries RUST_SETUP_CMD.
-              RUST_SETUP="${{ matrix.rust_setup }}" sh pyinstaller/install_orjson.sh
               # Bundle isal: see binaries.
               sh pyinstaller/install_extra.sh isal "@" wheel "using stdlib zlib"
               # Bundle pynacl: see binaries. soft on every row here, and the
@@ -1554,9 +1520,7 @@ jobs:
                 if [ -n "${{ matrix.pq_openssl }}" ]; then
                   # Best effort: a failed step skips post-quantum push.
                   {
-                    if [ ! -x /opt/cargo/bin/cargo ]; then
-                      sh -c "${{ matrix.rust_setup }}"
-                    fi
+                    sh -c "${{ matrix.rust_setup }}"
                     sh pyinstaller/build_openssl.sh /opt/openssl
                   } || pq_ready=0
                   PATH=/opt/cargo/bin:$PATH
@@ -1714,7 +1678,7 @@ jobs:
               python3 -VV
               python3 -m venv /v
               retry 5 /v/bin/pip install --upgrade pip setuptools wheel
-              # install_extra.sh / install_orjson.sh read these.
+              # install_extra.sh reads these.
               PIP=/v/bin/pip
               PY=/v/bin/python
               export PIP PY
@@ -1723,10 +1687,8 @@ jobs:
               /v/bin/pip install -r pyinstaller/build-requirements.txt
               /v/bin/pip install .                     # bakes the pinned version into cronstable/version.py
               # Extras as in binaries-container: compiled ones soft, zeroconf
-              # hard. mips64el has no rustup toolchain and no distro rustc new
-              # enough for orjson, so the binary uses stdlib json.
+              # hard.
               sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-              sh pyinstaller/install_orjson.sh
               sh pyinstaller/install_extra.sh pynacl "@" soft "push extra not bundled"
               sh pyinstaller/install_extra.sh zeroconf "zeroconf==${{ needs.preflight.outputs.zeroconf }}" hard
               /v/bin/pyinstaller pyinstaller/cronstable.spec
@@ -1850,7 +1812,7 @@ jobs:
               python3 -c "import sysconfig; print(\"wheel platform:\", sysconfig.get_platform())"
               python3 -m venv /v
               retry 5 /v/bin/pip install --upgrade pip setuptools wheel
-              # install_extra.sh / install_orjson.sh read these.
+              # install_extra.sh reads these.
               PIP=/v/bin/pip
               PY=/v/bin/python
               export PIP PY
@@ -1859,10 +1821,8 @@ jobs:
               /v/bin/pip install -r pyinstaller/build-requirements.txt
               /v/bin/pip install .                     # bakes the pinned version into cronstable/version.py
               # Extras as in binaries-container: compiled ones soft, zeroconf
-              # hard. rustup has no toolchain for either ABI, so the binary
-              # uses stdlib json in place of orjson.
+              # hard.
               sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-              sh pyinstaller/install_orjson.sh
               sh pyinstaller/install_extra.sh pynacl "@" soft "push extra not bundled"
               # Bundle cryptography on armv6 from the fetched wheel, soft like
               # pynacl. PIP_ONLY_BINARY keeps pip off the sdist (no Rust in
@@ -2013,14 +1973,13 @@ jobs:
               pip install -r pyinstaller/build-requirements.txt
               pip install .                     # bakes the pinned version into cronstable/version.py
               # Extras as in binaries-container: compiled ones soft, zeroconf
-              # hard. rustup has loongarch64 toolchains for both libcs.
+              # hard.
               sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-              RUST_SETUP="${{ matrix.rust_setup }}" sh pyinstaller/install_orjson.sh
               sh pyinstaller/install_extra.sh pynacl "@" soft "push extra not bundled"
               # Bundle cryptography, soft: no loong64 wheel, so it builds
-              # against the distro OpenSSL (see binaries-container) with the
-              # rustup Rust, fetched here if the orjson step did not.
-              if { ${{ matrix.pq_tools }}; } && { [ -x /opt/cargo/bin/cargo ] || sh -c "${{ matrix.rust_setup }}"; }; then
+              # against the distro OpenSSL (see binaries-container) with
+              # rustup Rust, which has loongarch64 toolchains for both libcs.
+              if { ${{ matrix.pq_tools }}; } && sh -c "${{ matrix.rust_setup }}"; then
                 PATH=/opt/cargo/bin:$PATH CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup \
                   sh pyinstaller/install_extra.sh cryptography "@" soft "post-quantum push not bundled"
               else
@@ -2167,12 +2126,9 @@ jobs:
           uv venv --python "${{ steps.runtime.outputs.python-path || '3.15' }}"
           uv pip install -r pyinstaller/build-requirements.txt
           uv pip install .                     # bakes the pinned version into cronstable/version.py
-          # Bundle uvloop, orjson and isal (see binaries): wheels on both
-          # arches.
+          # Bundle uvloop and isal (see binaries): wheels on both arches.
           PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-          PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
-            sh pyinstaller/install_orjson.sh
           PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
             sh pyinstaller/install_extra.sh isal "@" wheel "using stdlib zlib"
           # Bundle pynacl, HARD: universal2 wheels exist, so a failure is a
@@ -2336,25 +2292,20 @@ jobs:
         include:
           - arch: amd64
             vmarch: x86_64
-            # Host-native, so the orjson Rust build is cheap enough to try.
             pkgs: python315 rust gmake pkgconf libsodium
-            orjson: '1'
             pq: '1'
             cflags: -I/usr/local/include
           - arch: amd64v3
             vmarch: x86_64
             pkgs: python315 rust gmake pkgconf libsodium libffi sqlite3
-            orjson: '1'
             pq: '1'
             cflags: -I/usr/local/include
           - arch: arm64
             vmarch: aarch64
-            # Full-system QEMU. orjson is skipped: it and its maturin backend
-            # compile from Rust source, and stdlib json is the fallback.
-            # cryptography is built anyway because post-quantum push needs
-            # it; a build that fails the X-Wing probe leaves x25519 sealing.
+            # Full-system QEMU. cryptography is built anyway because
+            # post-quantum push needs it; a build that fails the X-Wing probe
+            # leaves x25519 sealing.
             pkgs: python315 rust gmake pkgconf libsodium
-            orjson: '0'
             pq: '1'
             cflags: -I/usr/local/include -include sys/cdefs.h
     # The arm64 row stays on ubuntu-24.04: its ARM guest does not boot with
@@ -2417,7 +2368,7 @@ jobs:
             retry 5 fetch -T 120 -o get-pip.py https://bootstrap.pypa.io/get-pip.py
             venv/bin/python get-pip.py
 
-            # install_extra.sh and install_orjson.sh read these.
+            # install_extra.sh reads these.
             PIP="venv/bin/pip"
             PY="venv/bin/python"
             export PIP PY
@@ -2437,13 +2388,6 @@ jobs:
 
             # Bundle uvloop: always a source build here (see binaries).
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-            # Bundle orjson on rows that set matrix.orjson. pkg rust (1.96+)
-            # meets the orjson MSRV, so RUST_SETUP stays unset.
-            if [ "${{ matrix.orjson }}" = "1" ]; then
-              sh pyinstaller/install_orjson.sh
-            else
-              echo "orjson: skipped on this lane; using stdlib json"
-            fi
             # Bundle pynacl against the pkg libsodium: the PyNaCl autotools
             # build spawns thousands of configure probes, slow under QEMU.
             SODIUM_INSTALL=system \
@@ -2654,9 +2598,6 @@ jobs:
 
             # Bundle uvloop: the pkg_add py3-uvloop already meets the floor.
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-            # No orjson: port rust 1.94.1 is below its MSRV and py3-orjson is
-            # below the pyproject floor. stdlib json is byte-compatible.
-            echo "orjson: skipped on this lane; using stdlib json"
             # Bundle pynacl against the port libsodium.
             CFLAGS="-I/usr/local/include"
             LDFLAGS="-L/usr/local/lib"
@@ -2725,7 +2666,7 @@ jobs:
             . .github/scripts/retry.sh
             # Keep libraries already installed as dependencies. The repository
             # can offer a newer version that conflicts with the installed one.
-            for package in python313 libsodium py313-psutil py313-multidict py313-yarl py313-propcache py313-aiohappyeyeballs py313-jinja2 py313-uvloop py313-orjson rust openssl gmake pkgconf libffi sqlite3 xz bzip2; do
+            for package in python313 libsodium py313-psutil py313-multidict py313-yarl py313-propcache py313-aiohappyeyeballs py313-jinja2 py313-uvloop rust openssl gmake pkgconf libffi sqlite3 xz bzip2; do
               if ! /usr/sbin/pkg_info -qe "$package"; then
                 retry 5 /usr/sbin/pkg_add "$package"
               fi
@@ -2752,7 +2693,7 @@ jobs:
             retry 5 ftp -q 60 -o get-pip.py https://bootstrap.pypa.io/get-pip.py
             venv/bin/python get-pip.py
 
-            # install_extra.sh and install_orjson.sh read these.
+            # install_extra.sh reads these.
             PIP="venv/bin/pip"
             PY="venv/bin/python"
             export PIP PY
@@ -2767,10 +2708,9 @@ jobs:
             $PIP install -r pyinstaller/build-requirements.txt
             $PIP install .                    # bakes the pinned version into cronstable/version.py
 
-            # pkgsrc provides uvloop and orjson above the floors, so neither
-            # is a source build.
+            # pkgsrc provides uvloop above the floor, so it is not a source
+            # build.
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-            sh pyinstaller/install_orjson.sh
             # Bundle pynacl against the pkgsrc libsodium.
             SODIUM_INSTALL=system \
               sh pyinstaller/install_extra.sh pynacl "@" soft "push extra not bundled"
@@ -2854,7 +2794,7 @@ jobs:
             fi
             "$runtime" -m venv venv
 
-            # install_extra.sh / install_orjson.sh read these.
+            # install_extra.sh reads these.
             PIP="venv/bin/pip"
             PY="venv/bin/python"
             export PIP PY
@@ -2863,13 +2803,11 @@ jobs:
             $PIP install -r pyinstaller/build-requirements.txt
             $PIP install .                    # bakes the pinned version into cronstable/version.py
 
-            # Every extra is a soft source build. orjson ends on stdlib json:
-            # its build backend needs more than the extra rust. pynacl links
-            # the /opt/ooce libsodium (-R for run-time lookup). cryptography
-            # uses core OpenSSL 3.5, which the interpreter already links, so
-            # the bundle carries one OpenSSL.
+            # Every extra is a soft source build. pynacl links the /opt/ooce
+            # libsodium (-R for run-time lookup). cryptography uses core
+            # OpenSSL 3.5, which the interpreter already links, so the bundle
+            # carries one OpenSSL.
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
-            sh pyinstaller/install_orjson.sh
             PKG_CONFIG_PATH=/opt/ooce/lib/amd64/pkgconfig \
               CFLAGS="-I/opt/ooce/include" \
               LDFLAGS="-L/opt/ooce/lib/amd64 -R/opt/ooce/lib/amd64" \
@@ -3000,9 +2938,6 @@ jobs:
           uv venv --python "${{ steps.runtime.outputs.python-path || steps.py.outputs.python-path }}"
           uv pip install -r pyinstaller/build-requirements.txt
           uv pip install .                     # bakes the pinned version into cronstable/version.py
-          # Bundle orjson (the `speedups` extra); see binaries.
-          PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
-            sh pyinstaller/install_orjson.sh
           # Bundle isal (see binaries): a wheel on x64 only.
           PIP="uv pip" PIPUNINST="uv pip uninstall" PY="uv run python" \
             sh pyinstaller/install_extra.sh isal "@" wheel "using stdlib zlib"
@@ -3586,11 +3521,10 @@ jobs:
           uv venv --python 3.14 .venv-new
           SETUPTOOLS_SCM_PRETEND_VERSION="$NEW_VERSION" \
             uv pip install --python .venv-new/bin/python .
-          # orjson and isal on BOTH sides, as production ships them; not the
-          # full speedups extra, since uvloop would dominate every async
-          # delta. Hard: compare.py refuses a pairing whose sides differ in
-          # orjson.
-          uv pip install --python .venv-new/bin/python orjson isal
+          # isal on BOTH sides, as production ships it; not the full speedups
+          # extra, since uvloop would dominate every async delta. Hard:
+          # compare.py refuses a pairing whose sides differ in isal.
+          uv pip install --python .venv-new/bin/python isal
           # pynacl and cryptography on BOTH sides, hard: push.seal_500 and
           # push.fanout_8x100 skip without the first, push.seal_xwing_500
           # without the second.
@@ -3614,7 +3548,7 @@ jobs:
             SETUPTOOLS_SCM_PRETEND_VERSION="$prev" \
               uv pip install --python .venv-old/bin/python /tmp/perf-baseline
             # Hard, like the current-side installs above.
-            uv pip install --python .venv-old/bin/python orjson isal pynacl \
+            uv pip install --python .venv-old/bin/python isal pynacl \
               "cryptography==$CRYPTOGRAPHY"
             # The Chromium download above is shared, so this adds only the
             # Python package.

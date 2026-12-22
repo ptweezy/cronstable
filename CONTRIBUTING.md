@@ -194,8 +194,7 @@ files to the generator:
 - `pyproject.toml` declares the development dependencies in its `dev` extra
   and the minimum versions for optional dependencies. The `dev` extra is what
   pip, uv, and tox install. From `pyproject.toml`, the generator writes
-  `requirements/min.txt`, `requirements/dev-freethreaded.txt`, and
-  `pyinstaller/requirements/*.txt`.
+  `requirements/min.txt` and `pyinstaller/requirements/*.txt`.
 - `docker/templates/Dockerfile` is the template for all eight Dockerfiles.
   `docker/images.toml` holds each distro's base images, packages, and runtime
   settings, and `.github/docker-matrix.json` lists the supported image paths
@@ -236,14 +235,8 @@ for `tox -e mindeps`. Each file in `pyinstaller/requirements/` holds one
 optional dependency's minimum version, and the binary build jobs choose which
 of them each platform installs.
 
-`requirements/dev-freethreaded.txt` lists the `dev` extra without `orjson`,
-which does not support free-threaded Python. With Python 3.14t or 3.15t
-installed, run `tox -e py314t-posix` or `tox -e py315t-posix` to test the
-standard-library JSON fallback with the same test suite and coverage floor.
-
-The `orjson` wheels for Python 3.15 on glibc Linux require glibc 2.39 or
-later. On an older glibc, installing the `dev` extra builds `orjson` from
-source, which requires a Rust toolchain.
+CI also tests the free-threaded builds, Python 3.14t and 3.15t. With one of
+them installed, run `tox -e py314t-posix` or `tox -e py315t-posix`.
 
 ### Dependency floors
 

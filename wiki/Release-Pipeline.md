@@ -224,7 +224,7 @@ The GitHub Release (`softprops/action-gh-release@v3`) attaches:
 - `zeroconf-<version>.tar.gz`: the python-zeroconf source archive, the LGPL source offer for the copy that binaries and images bundle
 - `cronstable-linux-{amd64,amd64v3,arm64,i686,armv7,ppc64le,s390x,riscv64}` (glibc)
 - the same eight variants with a `-musl` suffix, such as `cronstable-linux-amd64-musl` … `cronstable-linux-riscv64-musl`, **plus** `cronstable-linux-armv6-musl` (armv6 is musl-only)
-- `cronstable-linux-mips64le` (glibc only; built on Debian bookworm under emulation, Python 3.11, no `orjson`)
+- `cronstable-linux-mips64le` (glibc only; built on Debian bookworm under emulation, Python 3.11)
 - `cronstable-linux-loong64` and `cronstable-linux-loong64-musl` (LoongArch, new-world ABI, compiled from source under emulation)
 - `cronstable-linux-armv6` and `cronstable-linux-armel` (glibc; ARMv6 hard-float and ARMv5 soft-float, compiled from source under an emulator pinned to the target core)
 - `cronstable-linux-{amd64,amd64v3,arm64,i686,armv7,ppc64le,s390x,riscv64}.deb` and the same eight as `.rpm`, built with nfpm from the glibc binaries above (no emulation: nfpm never executes the payload)

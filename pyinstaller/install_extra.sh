@@ -3,8 +3,7 @@
 # with the failure policy the calling lane chose. The release binary lanes
 # bundle uvloop, pynacl, cryptography and zeroconf in per-lane subsets and
 # policies; this replaces their hand-spelled install+verify blocks so the
-# choreography lives once. orjson stays on install_orjson.sh (it carries its
-# own Rust source-build ladder and stays best-effort everywhere).
+# choreography lives once.
 #
 # Everything here happens in the BUILD env. The lanes that bundle
 # cryptography also gate the frozen artifact on `cronstable
@@ -28,7 +27,7 @@
 #   FALLBACK  what the binary uses instead, for the soft-path log lines
 #             (default: "not bundled").
 #
-# Optional env knobs (the same contract as install_orjson.sh):
+# Optional env knobs:
 #   PIP        install command    (default: pip)              e.g. "uv pip"
 #   PIPUNINST  uninstall command  (default: "$PIP uninstall -y")
 #   PY         python command     (default: python)           e.g. "uv run python"

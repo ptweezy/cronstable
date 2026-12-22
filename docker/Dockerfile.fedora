@@ -35,14 +35,6 @@ RUN set -eux; \
     retry /tmp/deps/buildenv/bin/pip install --no-cache-dir --timeout 60 -r /tmp/deps/build-requires.txt
 RUN /opt/venv/bin/python -c 'from nacl.public import PrivateKey, SealedBox; k = PrivateKey.generate(); m = b"cronstable push self-test"; assert SealedBox(k).decrypt(SealedBox(k.public_key).encrypt(m)) == m; import importlib.util as u; assert u.find_spec("cryptography") is None or u.find_spec("cryptography.hazmat.primitives.hpke") is not None, "cryptography is too old to seal xwing"; import zeroconf, zeroconf.asyncio; print("push and discovery extras verified")'
 
-# Optional acceleration: verify the install, falling back to stdlib JSON.
-COPY docker/install_orjson.sh /tmp/deps/install_orjson.sh
-COPY pyinstaller/verify_extra.py /tmp/deps/verify_extra.py
-RUN set -eux; \
-    RUST_SETUP="dnf --setopt=retries=10 install -y rust cargo" \
-    sh /tmp/deps/install_orjson.sh "orjson>=3.11.6"; \
-    dnf clean all
-
 # Only these project-install layers depend on this commit and its version.
 ARG VERSION=""
 COPY . .

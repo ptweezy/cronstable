@@ -29,8 +29,6 @@ SCRIPT_COPY = "COPY docker/extract_deps.py /tmp/deps/extract_deps.py"
 SCRIPT_INVOKE = (
     "/opt/venv/bin/python /tmp/deps/extract_deps.py /tmp/deps/pyproject.toml"
 )
-ORJSON_COPY = "COPY docker/install_orjson.sh /tmp/deps/install_orjson.sh"
-ORJSON_INVOKE = "sh /tmp/deps/install_orjson.sh"
 
 
 def _lines(relpath):
@@ -130,49 +128,6 @@ def test_dependency_extraction_goes_through_the_shared_script(relpath):
     )
 
 
-@pytest.mark.parametrize("relpath", DOCKERFILES)
-def test_orjson_install_goes_through_the_shared_script(relpath):
-    # Installer/probe changes keep the expensive dependency layers cached.
-    # Version floors come from the generator, not a handwritten call site.
-    lines = _lines(relpath)
-    deps_invoke = _index(
-        lines,
-        lambda ln: SCRIPT_INVOKE in ln,
-        "invocation of the shared extraction script",
-        relpath,
-    )
-    orjson_copy = _index(
-        lines,
-        lambda ln: ln == ORJSON_COPY,
-        "COPY of the shared orjson install script",
-        relpath,
-    )
-    orjson_invoke = _index(
-        lines,
-        lambda ln: ln.lstrip().startswith(ORJSON_INVOKE + " "),
-        "invocation of the shared orjson install script",
-        relpath,
-    )
-    source_copy = _index(
-        lines,
-        lambda ln: ln.startswith("COPY . ."),
-        "source COPY",
-        relpath,
-    )
-    assert deps_invoke < orjson_copy < orjson_invoke < source_copy, (
-        "{}: expected the dependency install, then the orjson script COPY, "
-        "then its invocation, all above the source COPY".format(relpath)
-    )
-    probe_copy = lines.index(
-        "COPY pyinstaller/verify_extra.py /tmp/deps/verify_extra.py"
-    )
-    assert deps_invoke < probe_copy < orjson_invoke
-    assert not any("orjson_ok()" in ln for ln in lines), (
-        "{}: the inline orjson block is back; edit docker/install_orjson.sh "
-        "instead".format(relpath)
-    )
-
-
 def test_retry_helper_is_identical_in_every_dockerfile():
     # retry() stays inline: its first use runs before any COPYd file's
     # interpreter exists, five runtime stages use it too (where a COPY would
@@ -252,13 +207,12 @@ def test_dockerignore_excludes_the_heavy_untouched_trees():
     # build time and setuptools_scm reads .git.
     for name in ("README.md", "LICENSE", ".git"):
         assert name not in entries, ".dockerignore must not exclude " + name
-    # the docker/ exclusion carves out exactly two files: the extraction
-    # helper every dependency layer COPYs and the shared orjson installer.
-    for carved in ("!docker/extract_deps.py", "!docker/install_orjson.sh"):
-        assert carved in entries, (
-            ".dockerignore no longer re-includes {}; every Dockerfile's "
-            "COPY of it would fail".format(carved.lstrip("!"))
-        )
+    # the docker/ exclusion carves out the extraction helper that every
+    # dependency layer COPYs.
+    assert "!docker/extract_deps.py" in entries, (
+        ".dockerignore no longer re-includes docker/extract_deps.py; every "
+        "Dockerfile's COPY of it would fail"
+    )
 
 
 def _extract_deps_module():

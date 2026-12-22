@@ -35,16 +35,6 @@ RUN set -eux; \
     retry /tmp/deps/buildenv/bin/pip install --no-cache-dir --timeout 60 -r /tmp/deps/build-requires.txt
 RUN /opt/venv/bin/python -c 'from nacl.public import PrivateKey, SealedBox; k = PrivateKey.generate(); m = b"cronstable push self-test"; assert SealedBox(k).decrypt(SealedBox(k.public_key).encrypt(m)) == m; import importlib.util as u; assert u.find_spec("cryptography") is None or u.find_spec("cryptography.hazmat.primitives.hpke") is not None, "cryptography is too old to seal xwing"; import zeroconf, zeroconf.asyncio; print("push and discovery extras verified")'
 
-# Optional acceleration: verify the install, falling back to stdlib JSON.
-COPY docker/install_orjson.sh /tmp/deps/install_orjson.sh
-COPY pyinstaller/verify_extra.py /tmp/deps/verify_extra.py
-RUN set -eux; \
-    RUST_SETUP="apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update \
-        && apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates \
-        && curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | env CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path" \
-    sh /tmp/deps/install_orjson.sh "orjson>=3.11.6"; \
-    rm -rf /var/lib/apt/lists/*
-
 # Only these project-install layers depend on this commit and its version.
 ARG VERSION=""
 COPY . .

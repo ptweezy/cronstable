@@ -8,9 +8,6 @@ cronstable prefers each of these packages whenever it is merely importable:
 - uvloop: the frozen binary swaps in its event loop at start-up
   (cronstable.__main__._new_event_loop); a broken build crashes the daemon
   at boot instead of falling back to stock asyncio.
-- orjson: every durable-state and cluster-gossip read/write routes through
-  it when importable (cronstable._json); a broken build would corrupt the
-  state store instead of falling back to the stdlib json.
 - isal: every gzipped web and cluster response, and every compressed
   reply aiohttp reads, goes through it when importable (cronstable._gzip);
   a broken build would send streams no client can decode instead of
@@ -44,7 +41,7 @@ arch had no wheel and the optional source build was skipped or failed;
 that artifact simply ships without the extra.
 
 Usage: python pyinstaller/verify_extra.py
-       {uvloop|orjson|isal|pynacl|cryptography|zeroconf}
+       {uvloop|isal|pynacl|cryptography|zeroconf}
 """
 
 import importlib.util
@@ -62,25 +59,6 @@ def _verify_uvloop():
     finally:
         loop.close()
     return "imports and runs a loop"
-
-
-def _verify_orjson():
-    import orjson
-
-    # Exercise exactly what cronstable._json.dumps_bytes/loads depend on:
-    # compact bytes output, the OPT_SORT_KEYS path, and a lossless
-    # round-trip including non-ASCII (orjson emits raw UTF-8). A
-    # miscompiled build typically fails here.
-    sample = {
-        "schemaVersion": "v1",
-        "z": 1,
-        "a": "café ☃ 日本",
-        "n": [1, 2.5, True, None],
-    }
-    blob = orjson.dumps(sample, option=orjson.OPT_SORT_KEYS)
-    if not isinstance(blob, bytes) or orjson.loads(blob) != sample:
-        raise AssertionError("round-trip mismatch (miscompiled?)")
-    return "imports and round-trips"
 
 
 def _verify_isal():
@@ -140,7 +118,6 @@ def _verify_zeroconf():
 #: extra name -> (module probed for presence, probe)
 _PROBES = {
     "uvloop": ("uvloop", _verify_uvloop),
-    "orjson": ("orjson", _verify_orjson),
     "isal": ("isal", _verify_isal),
     "pynacl": ("nacl", _verify_pynacl),
     # `cryptography`, not its HPKE submodule: a cryptography too old for the

@@ -36,7 +36,6 @@ updates:
     versioning-strategy: increase-if-necessary
     exclude-paths:
       - "requirements/min.txt"
-      - "requirements/dev-freethreaded.txt"
       - "pyinstaller/requirements/**"
     schedule:
       interval: weekly
