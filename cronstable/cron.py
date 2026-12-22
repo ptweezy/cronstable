@@ -2918,9 +2918,11 @@ class Cron:
                     # gossip observability overlay; after start_stop_cluster
                     # so the election backend exists first.
                     await self.start_stop_observability(config.cluster_config)
-                    await self.start_stop_state(config.state_config)
-                    # after the state backend (the device registry may ride
-                    # its store); never raises.
+                    await self.start_stop_state(
+                        config.state_config, config.push_config
+                    )
+                    # start_stop_state does this too, but only on a pass
+                    # that opens a store. Never raises.
                     await self.start_stop_push(config.push_config)
                 except ConfigError as err:
                     logger.error(
@@ -4390,8 +4392,8 @@ class Cron:
     ) -> None:
         """Converge the push service onto ``push_config``, never raising.
 
-        Runs every housekeeping pass after start_stop_state (the registry
-        may ride that store). Never raising keeps a push failure out of
+        Runs every housekeeping pass after start_stop_state, and inside it
+        when a store opens. Never raising keeps a push failure out of
         run()'s reload handling, which would report it as a bug.
         ``Exception``, not ``BaseException``: a cancelled pass must still
         cancel.
@@ -8888,7 +8890,11 @@ class Cron:
         self._slot_pursuits.clear()
         self._slot_pursuit_launch.clear()
 
-    async def start_stop_state(self, state_config: StateConfig | None) -> None:
+    async def start_stop_state(
+        self,
+        state_config: StateConfig | None,
+        push_config: dict[str, Any] | None = None,
+    ) -> None:
         """(Re)build the durable state backend to match the config.
 
         Rebuilt only when the ``state`` section is added, removed or
@@ -8897,6 +8903,10 @@ class Cron:
         stops in-memory job running. An in-place rotation of the job API's
         TLS cert restarts just that listener (see
         _maybe_restart_job_api_for_tls).
+
+        ``push_config`` starts push ahead of the rehydrate, which can raise
+        alerts: it fails workflow runs that a crash interrupted and launches
+        overdue retries.
         """
         self._state_configured = state_config is not None
         if state_config is not None:
@@ -9041,6 +9051,11 @@ class Cron:
             # the rehydrate below re-reads the paused/ streams, so it cannot
             # revert those jobs to the records they supersede.
             self._replay_pending_pause_writes()
+            # The device registry may ride this store, so push starts after
+            # the open, and a running service is rebuilt to read it afresh.
+            if push_config is not None:
+                self._applied_push_config = None
+                await self.start_stop_push(push_config)
             # warm the in-memory history from the ledger the first time a
             # backend comes up, so a restart's dashboard/status is populated at
             # once instead of blank until each job next runs.

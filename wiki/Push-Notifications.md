@@ -481,7 +481,7 @@ SLA check of a job on one node, or one DAG or node event. A cluster node
 goes by its `nodeName` there, and a standalone daemon by its hostname, so
 nodes that share a hostname keep separate hashes as long as their
 `nodeName`s differ. An approval gate carries no flap-suppression hash,
-because the daemon announces each gate only once. The per-installation
+because the daemon announces each gate once per start. The per-installation
 salt keys both hashes, so they stay opaque even for guessable job names.
 Both also cover the device's push token, so the devices of one installation
 get unrelated hashes for the same alert.

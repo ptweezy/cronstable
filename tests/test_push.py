@@ -55,7 +55,7 @@ from cronstable.job import (
     RunningJob,
     report_config_enabled,
 )
-from tests._helpers import _xwing_findable, requires_xwing
+from tests._helpers import _wait_until, _xwing_findable, requires_xwing
 from tests.conftest import _cron as _shared_cron
 
 try:
@@ -3800,6 +3800,57 @@ async def test_start_stop_push_state_store_tracks_backend(tmp_path):
     await service.store.upsert({"id": "d1", "name": "phone"})
     assert [d["id"] for d in await service.store.load()] == ["d1"]
     await cron.start_stop_push(None)
+
+
+@requires_pynacl
+@pytest.mark.parametrize("store_was_down", [False, True])
+async def test_an_alert_raised_while_the_daemon_starts_is_sent(
+    tmp_path, store_was_down
+):
+    # Opening the store picks up the workflow runs that an earlier process
+    # left, which can raise alerts.  Push starts in between: after the
+    # store opens, because the registry is in it, and before those runs.
+    private, public_b64 = _device_keypair()
+    cfg = tmp_path / "c.yaml"
+    async with _RelayServer() as relay:
+        cfg.write_text(
+            "state:\n  path: {}\n"
+            "push:\n  relay:\n    url: {}\n"
+            "notify:\n  report:\n    push:\n      enabled: true\n"
+            "dags:\n  - name: deploy\n    tasks:\n"
+            "      - id: approve\n        type: approval\n".format(
+                tmp_path / "state", relay.url
+            ),
+            encoding="utf-8",
+        )
+        earlier = Cron(str(cfg))
+        loaded = await earlier.reload_config()
+        await earlier.start_stop_state(loaded.state_config)
+        await push.StateDeviceStore(lambda: earlier.state_backend).upsert(
+            _pair_body(public_b64) | {"id": "d1"}
+        )
+        await earlier._dag._create_doc(
+            earlier.cron_dags["deploy"], "run-1", None, "manual"
+        )
+        await earlier.start_stop_state(None)
+
+        cron = Cron(str(cfg))
+        if store_was_down:
+            # an earlier pass started push and could read no registry
+            await cron.start_stop_push(loaded.push_config)
+        task = asyncio.create_task(cron.run())
+        try:
+            await _wait_until(lambda: relay.requests, tries=1000)
+        finally:
+            cron.signal_shutdown()
+            await asyncio.wait_for(task, timeout=30)
+            await cron.start_stop_push(None)
+    (request,) = relay.requests
+    opened = _open_sealed(private, request["ciphertext"])
+    assert (opened["event"], opened["run_key"]) == (
+        "approval_waiting",
+        "run-1",
+    )
 
 
 # ----------------------------------------------------- bonjour runtime

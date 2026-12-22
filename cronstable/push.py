@@ -1017,7 +1017,7 @@ def flap_id(
       field.  Each check of a job keeps a key of its own, and the node
       stays in for the same reason as for job runs.
     - ``approval_waiting``: no flap identity.  Each gate is a one-shot
-      request for a decision, and the daemon notifies it only once, so a
+      request for a decision, and the daemon notifies it once per start, so a
       suppressed gate would wait unannounced.  The relay's rate bucket
       and digest still bound a flood of gates.
     - Other events: ``kind``, ``event``, ``name``, and ``dag``.

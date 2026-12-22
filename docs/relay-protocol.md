@@ -124,7 +124,7 @@ failures of the same job share one `flapId` on each device:
   bounds. Events leave the node out: a DAG runs on whichever node leads, and
   the leadership and quorum events name their node in `name`.
 - An approval gate is a one-shot request for a decision. The daemon
-  notifies each gate only once, so a gate the relay suppressed would wait
+  notifies each gate once per start, so a gate the relay suppressed would wait
   unannounced. Without a `flapId`, a relay keys a gate's flap state on its
   `collapseId`, which names one gate of one run, and per-device rate
   limiting still bounds a flood of gates.

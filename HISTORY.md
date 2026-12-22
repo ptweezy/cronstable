@@ -70,6 +70,11 @@
 - The daemon keeps only the start of an error reply from the push relay, so
   a relay can't use up the daemon's memory or fill its log with a large one.
   The log quotes the reply, so a relay can't write log lines of its own.
+- A push alert that cronstable raises while it starts reaches the paired
+  devices, such as one for a workflow run that a crash interrupted or for a
+  job whose overdue retry fails right away. An approval gate that still
+  waits is announced again after each restart, on the devices as through
+  every other reporter.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities
