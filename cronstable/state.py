@@ -3760,7 +3760,7 @@ class FilesystemStateBackend(StateBackend):
         return await self._call("blob-get", self._get_blob_sync, digest)
 
     async def blob_exists(self, digest: str, size: int) -> bool:
-        def check():
+        def check() -> bool:
             try:
                 return os.stat(self._blob_path(digest)).st_size == size
             except FileNotFoundError:
