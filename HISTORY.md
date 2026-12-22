@@ -102,6 +102,8 @@
 - A deeply nested XCom list can't crash the daemon, whatever the system's
   default thread stack size. The mapped task that reads the list gets an
   empty fan-out.
+- On macOS, a daemon that runs as root can start a job whose group ID is
+  greater than 2147483647, such as one that sets `user: nobody`.
 - The `speedups` extra requires `uvloop` 0.19.0 or later, but earlier than
   0.24. Under a daemon that runs as root, uvloop 0.24.0 can't start a job
   that sets `user`, and its manylinux wheels fail every job launch on a host
