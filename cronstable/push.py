@@ -5,9 +5,8 @@ key and hands the ciphertext, plus an opaque coalescing id, to a hosted
 relay that forwards it to the platform push service (APNs).  X25519
 devices get libsodium sealed boxes (PyNaCl); X-Wing devices get
 single-shot HPKE over the post-quantum hybrid KEM (cryptography).  The
-relay never sees plaintext: it learns only a device token, a ciphertext
-and a hash, so a self-hosted daemon can use a shared relay without
-trusting it with job names, log lines or hostnames.  See
+relay never sees plaintext, so a self-hosted daemon can use a shared
+relay without trusting it with job names, log lines or hostnames.  See
 wiki/Push-Notifications.md and docs/relay-protocol.md.
 
 Three pieces live here:

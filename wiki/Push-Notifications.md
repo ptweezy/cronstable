@@ -384,9 +384,10 @@ The registry has two homes, and exactly one is in effect:
 
 Both homes also hold the installation's collapse salt: the `collapseSalt`
 key in `devicesFile`, or a `pushmeta` document in the state store. It is the
-secret that keys the coalescing hash sent to the relay, created on first
-use. Every node sharing a registry derives the same hash for the same alert
-to the same device, and the relay never sees the salt itself.
+secret that keys the coalescing and flap-suppression hashes sent to the
+relay, created on first use. Every node sharing a registry derives the same
+coalescing hash for the same alert to the same device, and the relay never
+sees the salt itself.
 
 The reporting path reads an in-memory mirror of the registry, refreshed at
 most every 60 seconds, so a slow or briefly unavailable store can never
@@ -475,11 +476,11 @@ The relay implementation lives in the separate
 repository; that file is the contract any implementation must satisfy.
 
 The trust model: the relay is not a trusted party. It receives ciphertext
-and routing metadata only (device token, coalescing and flap-suppression
-hashes, priority, event flag), and owns deduplication, rate limiting, and
-flap suppression. It keys deduplication and flap suppression on those
-hashes without learning what they hash. The coalescing hash names one
-alert of one run. The flap-suppression hash names the source that keeps
+and routing metadata only (device token, sealing suite, coalescing and
+flap-suppression hashes, priority, event flag), and owns deduplication, rate
+limiting, and flap suppression. It keys deduplication and flap suppression
+on those hashes without learning what they hash. The coalescing hash names
+one alert of one run. The flap-suppression hash names the source that keeps
 alerting across runs: one job's failures or its successes on one node, one
 SLA check of a job on one node, or one DAG or node event. A cluster node
 goes by its `nodeName` there, and a standalone daemon by its hostname, so
@@ -488,9 +489,9 @@ nodes that share a hostname keep separate hashes as long as their
 because the daemon announces each gate once per start. The per-installation
 salt keys both hashes, so they stay opaque even for guessable job names.
 Both also cover the device's push token, so the devices of one installation
-get unrelated hashes for the same alert.
-The relay forwards to APNs with `mutable-content` set so the app decrypts
-and renders the notification on the device.
+get unrelated hashes for the same alert. The relay forwards to APNs with
+`mutable-content` set so the app decrypts and renders the notification on
+the device.
 
 ## Related pages
 
