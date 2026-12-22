@@ -816,7 +816,7 @@ def _run_daemon(cron, loop=None, *, shutdown_handlers: bool = True) -> None:
 
 def _new_event_loop():  # pragma: no cover
     """The event loop to run on: uvloop's faster libuv loop when available,
-    otherwise stock asyncio.
+    except as root on macOS, and otherwise stock asyncio.
 
     uvloop is a drop-in, libuv-based replacement for asyncio's selector loop
     that speeds up cronstable's I/O paths (cluster gossip/lease HTTP, the web

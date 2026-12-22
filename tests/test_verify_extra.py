@@ -1,10 +1,10 @@
 """The uvloop build probe launches a subprocess the way the daemon does.
 
-The daemon runs on uvloop whenever it imports, so every job launch goes
-through that loop. `pyinstaller/verify_extra.py` decides whether a build
-keeps uvloop. These tests run its probe on loops that fail the way a real
-build can. The dev extra leaves uvloop out, so each loop here is a stock
-asyncio loop presented under uvloop's name.
+Except as root on macOS, the daemon runs on uvloop whenever it imports, so
+every job launch goes through that loop. `pyinstaller/verify_extra.py`
+decides whether a build keeps uvloop. These tests run its probe on loops
+that fail the way a real build can. The dev extra leaves uvloop out, so
+each loop here is a stock asyncio loop presented under uvloop's name.
 """
 
 import asyncio

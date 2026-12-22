@@ -1497,12 +1497,12 @@ def build_scripts(job):
 
 
 def test_every_binary_lane_verifies_uvloop_before_it_freezes():
-    # The daemon runs on uvloop whenever it imports, so a bundled uvloop
-    # that cannot launch a subprocess fails every job. install_extra.sh
-    # runs verify_extra.py, which launches one, and its soft policy
-    # uninstalls a build that fails, so the binary runs on asyncio. "@" is
-    # the generated requirement, which carries the cap of the `speedups`
-    # extra.
+    # Except as root on macOS, the daemon runs on uvloop whenever it
+    # imports, so a bundled uvloop that cannot launch a subprocess fails
+    # every job. install_extra.sh runs verify_extra.py, which launches one,
+    # and its soft policy uninstalls a build that fails, so the binary runs
+    # on asyncio. "@" is the generated requirement, which carries the cap of
+    # the `speedups` extra.
     install = (
         'sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"'
     )

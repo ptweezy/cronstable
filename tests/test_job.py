@@ -3386,6 +3386,32 @@ def test_demote_passes_initgroups_a_signed_gid_on_macos(
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="privilege drop is POSIX-only")
+def test_demote_logs_nothing(monkeypatch, caplog):
+    # asyncio's loop calls _demote once stderr belongs to the job
+    _record_priv_syscalls(monkeypatch, [])
+    job = _make_job_with_ids(uid=1000, gid=1000, username="bob")
+    with caplog.at_level(logging.DEBUG, logger="cronstable"):
+        job._demote()
+    assert not caplog.records
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or os.geteuid() == 0,
+    reason="needs macOS, and would drop root",
+)
+def test_demote_passes_a_gid_that_macos_accepts_for_nobody():
+    import pwd
+
+    nobody = pwd.getpwnam("nobody")
+    assert nobody.pw_gid == 4294967294
+    job = _make_job_with_ids(nobody.pw_uid, nobody.pw_gid, "nobody")
+    # The kernel refuses a caller other than root, but only after CPython
+    # has accepted the gid
+    with pytest.raises(RuntimeError, match=r"initgroups: \[Errno 1\]"):
+        job._demote()
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="privilege drop is POSIX-only")
 @pytest.mark.parametrize(
     "failing_call, prefix",
     [

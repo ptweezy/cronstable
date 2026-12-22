@@ -125,6 +125,9 @@
   empty fan-out.
 - On macOS, a daemon that runs as root can start a job whose group ID is
   greater than 2147483647, such as one that sets `user: nobody`.
+- At log level `DEBUG`, a job that sets `user` or `group` runs as it does at
+  other levels: its stderr holds only the job's own output, and a log line
+  can't hang its launch.
 - The `speedups` extra requires `uvloop` 0.19.0 or later, but earlier than
   0.24. Under a daemon that runs as root, uvloop 0.24.0 can't start a job
   that sets `user`, and its manylinux wheels fail every job launch on a host

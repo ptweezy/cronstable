@@ -6,9 +6,10 @@ succeed yet be subtly miscompiled, and cronstable prefers each of these
 packages whenever it is merely importable:
 
 - uvloop: the frozen binary swaps in its event loop at start-up
-  (cronstable.__main__._new_event_loop) and launches every job through it.
-  A broken build crashes the daemon at boot, and a loop that cannot launch
-  a subprocess fails every job, instead of falling back to stock asyncio.
+  (cronstable.__main__._new_event_loop), except as root on macOS, and
+  launches every job through it. A broken build crashes the daemon at boot,
+  and a loop that cannot launch a subprocess fails every job, instead of
+  falling back to stock asyncio.
   A prebuilt wheel can fail the second way too: the uvloop 0.24.0
   manylinux wheels install on glibc 2.17, are compiled against glibc 2.28,
   and start a job's session with a posix_spawn flag that glibc older than

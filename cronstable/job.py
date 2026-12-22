@@ -2560,6 +2560,14 @@ class RunningJob:
             # POSIX only: uid/gid are always None on Windows (the config layer
             # rejects user/group there), so preexec_fn is never wired up on a
             # platform that doesn't support it.
+            # Logged here, not in _demote: asyncio's loop runs _demote after
+            # the child's stderr is the job's, so a line there fails the job.
+            logger.debug(
+                "%s: will run as uid %r, gid %r",
+                config.name,
+                config.uid,
+                config.gid,
+            )
             kwargs["preexec_fn"] = self._demote
         logger.debug("%s: will execute argv %r", config.name, cmd)
         capture_stderr = config.captureStderr
@@ -2895,13 +2903,11 @@ class RunningJob:
         except OSError as ex:
             raise RuntimeError("setgroups/initgroups: {}".format(ex)) from ex
         if gid is not None:
-            logger.debug("Changing to gid %r ...", gid)
             try:
                 os.setgid(gid)
             except OSError as ex:
                 raise RuntimeError("setgid: {}".format(ex)) from ex
         if uid is not None:
-            logger.debug("Changing to uid %r ...", uid)
             try:
                 os.setuid(uid)
             except OSError as ex:
