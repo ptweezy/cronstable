@@ -9009,9 +9009,9 @@ var qrcode = function() {
     if (!resPane.data || resPane.data.name !== name) box.innerHTML = '<div class="term-empty">loading resource data…</div>';
     const seq = ++resPane.seq;
     const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/resources", box, "resource data");
-    if (data == null) return;
     // stale guard: the drawer moved on (or the tab changed) while loading
     if (seq !== resPane.seq || state.drawerJob !== name || state.tab !== "resources") return;
+    if (data == null) { resPane.timer = setTimeout(() => renderResources(name), Math.max(500, prefs.resMs || 2000)); return; }
     resPane.data = data;
     const live = data.live || [], runs = data.runs || [];
     // nothing sampled: a capped job lists its runs' limits records instead
@@ -9135,8 +9135,8 @@ var qrcode = function() {
     nodeHistStop();
     if (!prefs.nodeCard) return;
     const data = await fetchJsonInto("/node/history", $("nodeCardBody"), "node history");
-    if (data == null) return;
     if (!prefs.nodeCard) return; // toggled off while loading
+    if (data == null) { nodeHist.timer = setTimeout(loadNodeHistory, 5000); return; }
     const pts = data.points || [];
     if (!data.enabled) {
       $("nodeCardBody").innerHTML = '<div class="term-empty">Node history is unavailable (web.nodeHistory is off, or psutil could not read this host).</div>';

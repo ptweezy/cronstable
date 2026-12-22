@@ -30,6 +30,8 @@
   **activity heatmap**.
 - If you left the **activity heatmap** open, it fills as soon as the
   dashboard loads.
+- The **node resources** card and a job's **Resources** tab recover on
+  their own after a failed read, for example when the daemon restarts.
 - A job's `schedule` reads the `@reboot` nickname in any letter case and
   with whitespace around it, as `GET /schedule/preview` and the schedule
   preview in the web and terminal dashboards do. For example,

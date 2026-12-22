@@ -10,6 +10,8 @@ Tests check these behaviors:
 * Hidden tabs poll less often and refresh immediately when visible again.
 * Poll interval settings update the timer and persist across reloads.
 * Polls reuse a pending request instead of starting overlapping requests.
+* The node resources card and a job's Resources tab read again after a
+  failed read.
 """
 
 import pytest
@@ -356,6 +358,30 @@ def test_slow_secondary_polls_are_joined_not_overlapped(browser, tmp_path):
             for route in parked[1:]:
                 route.fallback()
             page.faults.clear(r"/cluster")
+
+
+@pytest.mark.parametrize(
+    "path,chart",
+    [
+        (r"/node/history", "#nodeCardBody svg"),
+        (r"/jobs/busy/resources", "#resCharts svg"),
+    ],
+)
+def test_a_live_panel_reads_again_after_a_failed_read(
+    browser, tmp_path, path, chart
+):
+    busy = e2e.job("busy", "sleep 60", monitorResources=True)
+    with e2e.Daemon(tmp_path, jobs=[busy]) as daemon:
+        daemon.api("POST", "/jobs/busy/start")
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            prefs={"nodeCard": True},
+            before_goto=lambda page: page.faults.status(path, 503, times=1),
+        ) as page:
+            page.click('#rows [data-logs="busy"]')
+            page.click('#dTabs button[data-tab="resources"]')
+            page.wait_for_selector(chart)
 
 
 def test_slow_main_poll_is_never_overlapped(browser, tmp_path):
