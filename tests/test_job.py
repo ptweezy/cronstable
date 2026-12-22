@@ -2996,7 +2996,8 @@ async def test_statsd_resource_metrics():
     _host, port = transport.get_extra_info("sockname")
     job = _statsd_job(
         port=port,
-        command=cmd_sleep(0.3),
+        # long enough for the first sample on a loaded runner
+        command=cmd_sleep(2),
         extra="    monitorResources: true\n",
     )
     await job.start()

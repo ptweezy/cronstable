@@ -286,6 +286,11 @@ def test_kill_with_retry_pending_rearms_the_same_deadline(daemon):
             [r["kind"] for r in daemon.records("retries/retry")] == ["pending"]
         ),
     )
+    # a write of its own, which the kill below must not lose
+    daemon.wait(
+        "persisting the failed run",
+        lambda: len(daemon.records("runs/retry")) == 1,
+    )
     (durable,) = daemon.records("retries/retry")
     daemon.kill()
     assert len(daemon.job_pids("retry")) == 1
