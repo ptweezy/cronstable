@@ -7,7 +7,8 @@ middleware. Tests check these behaviors:
 
 * Without a required token, the page opens the token dialog. Saving a token
   stores it in ``sessionStorage``, sends it in the bearer header, and loads
-  the dashboard.
+  the dashboard. In a browser that blocks site storage, the token works until
+  the page reloads.
 * Invalid or cleared tokens reopen the required token dialog.
 * A 401 that arrives while the command palette is open closes the palette,
   so the token dialog takes the keys. The palette stays closed while the
@@ -193,10 +194,54 @@ def test_saving_a_token_loads_the_board(browser, tmp_path, how):
                 "data-pause",
                 "data-logs",
             ]
+            # the header names the version and the job set
+            page.wait_for_function(
+                "/^v./.test(document.getElementById('ver').textContent) && "
+                "/^#./.test(document.getElementById('jobset').textContent)"
+            )
             # the stored token survives a reload of the same tab
             page.reload()
             page.wait_for_selector("#rows tr[data-job]")
             assert _stored_token(page) == e2e.FULL_TOKEN
+
+
+# In a browser that blocks site storage, reading either property throws.
+_BLOCK_STORAGE = """
+for (const name of ['localStorage', 'sessionStorage'])
+  Object.defineProperty(window, name, { get() {
+    throw new DOMException('Access is denied', 'SecurityError');
+  } });
+"""
+
+
+def test_blocked_storage_keeps_the_token_until_a_reload(browser, tmp_path):
+    def save_token(page):
+        _open(page, "modalWrap")
+        assert page.input_value("#tokenInput") == ""
+        page.fill("#tokenInput", e2e.FULL_TOKEN)
+        page.click("#tokenSave")
+        page.wait_for_selector("#rows tr[data-job]")
+        assert page.inner_text("#authLabel") == "token ✓"
+
+    with e2e.Daemon(tmp_path, auth="full") as daemon:
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            init_scripts=[_BLOCK_STORAGE],
+            wait_rows=False,
+            # skips the boot screen, whose setting the page can't read
+            reduced_motion="reduce",
+        ) as page:
+            save_token(page)
+            page.reload()
+            save_token(page)
+            _click(page, "#authBtn")
+            page.click("#tokenClear")
+            page.wait_for_function(
+                "document.getElementById('modalTitle').textContent === "
+                "'Access token required'"
+            )
+            assert page.inner_text("#authLabel") == "token"
 
 
 def test_a_deep_link_opens_once_the_token_is_saved(browser, tmp_path):

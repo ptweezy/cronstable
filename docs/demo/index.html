@@ -6531,15 +6531,13 @@ var qrcode = function() {
   };
   function loadPrefs() {
     for (const k of Object.keys(prefs)) {
-      const raw = localStorage.getItem(PREF_PREFIX + k);
-      if (raw == null) continue;
       // Retain the default if a stored value has a different type.
       // A nonnumeric pollMs could disable polling, and an invalid truthy
       // value could enable a boolean preference.
       try {
-        const v = JSON.parse(raw);
+        const v = JSON.parse(localStorage.getItem(PREF_PREFIX + k));
         if (v !== null && typeof v === typeof prefs[k]) prefs[k] = v;
-      } catch (_) { /* ignore */ }
+      } catch (_) { /* unreadable value, or the browser blocks site storage */ }
     }
   }
   function savePref(k) { try { localStorage.setItem(PREF_PREFIX + k, JSON.stringify(prefs[k])); } catch (_) {} }
@@ -6618,7 +6616,17 @@ var qrcode = function() {
   // ===================================================================
   //  auth-aware fetch
   // ===================================================================
-  function token() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
+  // A token that the browser refuses to store. It lasts as long as the page.
+  let unstoredToken = "";
+  function token() {
+    if (unstoredToken) return unstoredToken;
+    try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) { return ""; }
+  }
+  function saveToken(v) {
+    unstoredToken = "";
+    try { if (v) sessionStorage.setItem(TOKEN_KEY, v); else sessionStorage.removeItem(TOKEN_KEY); }
+    catch (_) { unstoredToken = v; }
+  }
   // Scope-aware chrome. state.auth is the /whoami payload: null means the
   // probe has not resolved yet, and `allScopes` covers both the open daemon
   // (no auth middleware) and an all-scopes token. The full UI shows in all
@@ -6746,7 +6754,9 @@ var qrcode = function() {
   function nextRunAt(job) {
     // Anchor the absolute target once per response. Recombining Date.now()
     // and performance.now() on every render can drift across a minute edge.
-    return job.scheduled_in == null ? null : state.fetchedWallAt + job.scheduled_in * 1000;
+    // Jobs fire on whole seconds, and the sum can land just before one, so
+    // round it.
+    return job.scheduled_in == null ? null : Math.round(state.fetchedWallAt / 1000 + job.scheduled_in) * 1000;
   }
   function queuedEntries(job) { return (job.pool || {}).queued || []; }
   function capturesLogs(job) { return !!(job.captureStdout || job.captureStderr || (job.verification || {}).configured); }
@@ -11332,7 +11342,7 @@ var qrcode = function() {
     $("pairPayload").textContent = "";
     $("pairQr").textContent = "";
     hashPending = true;
-    updateAuthBtn(); closeModal(); loadWhoami(); loadJobs();
+    updateAuthBtn(); closeModal(); loadWhoami(); loadJobs(); loadVersion(); loadJobSetId();
   }
 
   // A "warn" toast reports an action that went through with a caveat. It
@@ -13308,12 +13318,8 @@ var qrcode = function() {
     $("helpWrap").addEventListener("click", (e) => { if (e.target === $("helpWrap")) closeHelp(); });
 
     // token modal
-    $("tokenSave").addEventListener("click", () => {
-      const v = $("tokenInput").value.trim();
-      if (v) sessionStorage.setItem(TOKEN_KEY, v); else sessionStorage.removeItem(TOKEN_KEY);
-      tokenChanged();
-    });
-    $("tokenClear").addEventListener("click", () => { sessionStorage.removeItem(TOKEN_KEY); tokenChanged(); });
+    $("tokenSave").addEventListener("click", () => { saveToken($("tokenInput").value.trim()); tokenChanged(); });
+    $("tokenClear").addEventListener("click", () => { saveToken(""); tokenChanged(); });
     $("tokenCancel").addEventListener("click", closeModal);
     $("modalWrap").addEventListener("click", (e) => { if (e.target === $("modalWrap")) closeModal(); });
     // Saving closes the modal, and closing it returns focus to the control
