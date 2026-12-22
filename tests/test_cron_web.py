@@ -2742,6 +2742,12 @@ async def test_webloop_run_shutdown_teardown(tmp_path, monkeypatch, run_cron):
     cron._slot_renewers["s"] = renewer
     catchup = asyncio.create_task(asyncio.sleep(100))
     cron._catchup_tasks.add(catchup)
+    cron._catchup_running["c"] = catchup
+    # what is owed can still be noted while a report goes out, but the
+    # replay is canceled before that
+    noting = asyncio.create_task(asyncio.sleep(0.05))
+    cron._catchup_tasks.add(noting)
+    cron._spawn_completion(asyncio.wait([catchup, noting]))
     pursuit = asyncio.create_task(asyncio.sleep(100))
     cron._slot_pursuits["p"] = pursuit
     cron._slot_pursuit_launch["p"] = {"with_retries": True, "params": None}
@@ -2761,6 +2767,7 @@ async def test_webloop_run_shutdown_teardown(tmp_path, monkeypatch, run_cron):
     assert cron.web_runner.cleaned is True
     assert renewer.cancelled()
     assert catchup.cancelled()
+    assert not noting.cancelled()
     assert pursuit.cancelled()
     assert cron._slot_pursuit_launch == {}
     assert cron._slot_renewers == {}

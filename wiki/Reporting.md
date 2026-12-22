@@ -673,7 +673,8 @@ Notes:
   acquire and lose (differentiated by `is_leader`), but a quorum *recovery* is
   logged, not notified. The loss is the alert.
 - Notifications are fire-and-forget and never block the scheduler, cluster loop,
-  or a DAG advance. A reporter failure is logged and dropped.
+  or a DAG advance. A reporter failure is logged and dropped. A daemon that
+  stops waits up to five seconds for the notifications under way.
 
 ## Secrets
 

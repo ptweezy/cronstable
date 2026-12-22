@@ -373,6 +373,9 @@ class DagScheduler:
         self._owned: dict[RunRef, Lease] = {}
         self._renewers: dict[RunRef, asyncio.Task] = {}
         self._locks: dict[RunRef, asyncio.Lock] = {}
+        # set while a stop waits for the passes under way, and from then on
+        # once nothing runs: no pass launches a task
+        self._finishing = False
         # the interrupted runs that startup hasn't continued yet, and the runs
         # with a launch that reads its secrets (see _advance_adopted)
         self._adopted: list[RunRef] = []
@@ -1674,7 +1677,7 @@ class DagScheduler:
         for ref in left:
             self._hold_advancing(ref)
         try:
-            while left:
+            while left and self._may_launch():
                 ref = left[0]
                 task = self._spawn_advance(ref)
                 while not task.done():
@@ -1854,7 +1857,9 @@ class DagScheduler:
         # document without a rewrite), avoiding separate reconcile and claim
         # RMWs on every owned run's wake and after every task completion.
         transform = self._wrap(
-            dag.reconcile_and_plan(spec, now, proc, host, platform.pid_alive)
+            dag.reconcile_and_plan(
+                spec, now, proc, host, platform.pid_alive, self._may_launch()
+            )
         )
         body, combined = await self._mutate(ref[0], ref[1], transform)
         if body is None:
@@ -1896,7 +1901,13 @@ class DagScheduler:
             now = _now()
             transform = self._wrap(
                 dag.plan_and_claim(
-                    spec, now, proc, host, expansions, conditions
+                    spec,
+                    now,
+                    proc,
+                    host,
+                    expansions,
+                    conditions,
+                    self._may_launch(),
                 )
             )
             claimed, result = await self._mutate(ref[0], ref[1], transform)
@@ -1914,7 +1925,8 @@ class DagScheduler:
         # one failing must not skip the rest of the batch (which would
         # strand them claimed-but-unlaunched).
         pid_stamps: list[tuple[str, str, int | None, int | None]] = []
-        for intent in result.launches:
+        while result.launches and self._may_launch():
+            intent = result.launches.pop(0)
             try:
                 stamp = await self._launch_task(
                     dagcfg,
@@ -1948,6 +1960,7 @@ class DagScheduler:
             else:
                 if stamp is not None:
                     pid_stamps.append(stamp)
+        await self._give_back(spec, ref, result.launches)
         if pid_stamps:
             # 4. One RMW stamps every launched pid instead of paying a full
             # document parse+rewrite+fsync per subprocess on a mapped fan-out.
@@ -1988,6 +2001,41 @@ class DagScheduler:
                 )
             if ref in self._pool_waiting:
                 self._wake[ref] = now + 1.0
+
+    def _may_launch(self) -> bool:
+        """Whether this daemon can still watch a task that it launches.
+
+        When a daemon stops, its reaper ends with the last running job and
+        the job API closes after it.  A task launched then would lose its
+        result, so it stays claimable for the daemon that runs next.
+        """
+        return not self._finishing and bool(
+            self._cron.running_jobs or not self._cron._stop_event.is_set()
+        )
+
+    async def finish_passes(self) -> None:
+        """Wait for the passes under way, which can still launch a task.
+
+        Bounded, so a stuck store cannot hang the daemon's exit.
+        """
+        self._finishing = True
+        try:
+            async with asyncio.timeout(5):
+                # A pass can start another one as it ends, and a new pass takes
+                # its lock in its first turn, so one look can miss it.
+                looks = 0
+                while looks < 2:
+                    await asyncio.sleep(0)
+                    looks += 1
+                    for lock in list(self._locks.values()):
+                        if lock.locked():
+                            async with lock:
+                                looks = 0
+        except TimeoutError:
+            logger.warning("A dag run is still advancing; not waiting for it")
+        # The stop waits for a task that one of them launched.  While it runs,
+        # the next ones can launch too.
+        self._finishing = not self._cron.running_jobs
 
     def _register_launches(self, ref: RunRef, launches: list[Any]) -> None:
         if not launches:
@@ -2457,6 +2505,19 @@ class DagScheduler:
     # Launching a task instance (reuses the RunningJob/job-API machinery)
     # =====================================================================
 
+    async def _give_back(
+        self, spec: DagSpec, ref: RunRef, intents: list[Any]
+    ) -> None:
+        """Release claimed tasks for the daemon that runs next."""
+        if not intents:
+            return
+        proc = self._cron._proc_token
+        claims = [(i.taskkey, proc, i.attempt, i.poke_number) for i in intents]
+        release = dag.release_lost_claims(spec, claims, _now())
+        await self._mutate(*ref, self._wrap(release))
+        for taskkey, _, attempt, poke in claims:
+            self._settle_launch(ref, taskkey, attempt, poke)
+
     async def _launch_task(
         self,
         dagcfg: Any,
@@ -2531,6 +2592,14 @@ class DagScheduler:
                 pool_ticket, "queued", "launch interrupted"
             )
             raise
+        if not self._may_launch():
+            # The preparation can outlast finish_passes, and nothing would
+            # watch the task then: it goes back for the daemon that runs next.
+            await self._cron._pools.finish(
+                pool_ticket, "queued", "launch interrupted"
+            )
+            await self._give_back(dagcfg.spec, ref, [intent])
+            return None
         dref = _DagRef(
             dag_name=dagcfg.name,
             run_key=ref[1],
@@ -4781,16 +4850,13 @@ class DagScheduler:
 
     async def shutdown(self) -> None:
         """Release every held advance lease and stop the renewers."""
-        refreshes = list(self._summaries_inflight.values())
-        for refresh in refreshes:
-            refresh.cancel()
-        if refreshes:
-            await asyncio.gather(*refreshes, return_exceptions=True)
-        if self._service_task is not None and not self._service_task.done():
-            self._service_task.cancel()
-        for task in list(self._catchup_tasks):
-            if not task.done():
-                task.cancel()
+        tasks = [*self._summaries_inflight.values(), *self._catchup_tasks]
+        if self._service_task is not None:
+            tasks.append(self._service_task)
+        for task in tasks:
+            task.cancel()
+        # a canceled pass still gives back its pool slot
+        await asyncio.gather(*tasks, return_exceptions=True)
         self._catchup_tasks.clear()
         for ref in list(self._owned):
             await self._release(ref)

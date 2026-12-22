@@ -758,7 +758,10 @@ stops scheduling new job runs, logs `Shutting down (after currently running
 jobs finish)...`, and then cronstable:
 
 1. Cancels all pending retry timers.
-2. Waits for currently running jobs to finish.
+2. Waits for currently running jobs to finish. While a job runs, a
+   [workflow](Orchestration-and-DAGs) can still start its next tasks. The
+   tasks left after that start when the daemon starts again, or on another
+   node that shares the state store.
 3. Stops the HTTP control server if it is running (logged as
    `Stopping http server`).
 

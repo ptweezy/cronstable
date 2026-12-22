@@ -343,7 +343,15 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    while it finishes here, the same overlap a crash produces. (Retries were all
    canceled in step 1, so no retry task consults the stopped manager.)
 3. `await self._wait_for_running_jobs_task` awaits the reaper, which returns
-   only after `self.running_jobs` is empty and the stop event is set.
+   only after `self.running_jobs` is empty and the stop event is set. A job
+   that was still starting then is drained the same way
+   (`_drain_late_launches`). Nothing would watch a job that starts later, so a
+   later workflow pass claims no task, a pass under way gives back each task
+   that it hasn't started (`DagScheduler._may_launch`), and the launches that
+   catch-up and the pools still prepare are canceled. A pass under way has up
+   to five seconds to end (`DagScheduler.finish_passes`). Then `Cron.run` waits
+   for the reports of finished jobs, however long they take, and up to five
+   seconds for the notifications under way.
 4. If a web server is running, logs `"Stopping http server"` and
    `await self.web_runner.cleanup()`.
 

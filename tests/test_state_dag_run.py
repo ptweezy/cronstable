@@ -4348,6 +4348,109 @@ async def test_a_task_launched_at_startup_reaches_the_job_api(dag_cron):
     assert body["state"] == dag.SUCCESS, _states(body)
 
 
+@pytest.mark.parametrize("mapped", [False, True])
+async def test_a_stopping_daemon_leaves_the_next_task_to_the_next_one(
+    tmp_path, dag_cron, mapped
+):
+    # The stop ends the reaper and the job API, so a task launched during it
+    # would lose its result and its secret.
+    items = tmp_path / "items.json"
+    items.write_text("[1, 2]")
+    argv = {
+        "a": _push("items", items),
+        "b": [_PY, "-m", "cronstable", "secret", "get", "pw"],
+    }
+    yaml = (
+        "dags:\n  - name: d\n    tasks:\n"
+        "      - id: a\n        command: 'x'\n"
+        "      - id: b\n        command: 'x'\n        dependsOn:\n"
+        "          - a\n"
+        "        secrets:\n          - name: pw\n            value: s\n"
+    )
+    if mapped:
+        yaml += "        expand:\n          fromTask: a\n          key: items\n"
+    stopping = await dag_cron(yaml)
+    for task, command in argv.items():
+        _set_cmd(stopping, "d", task, command)
+    run_key = (await stopping._dag.trigger("d"))["runKey"]
+    stopping._stop_event.set()
+    body = await _drive(stopping, "d", run_key)
+    assert body["tasks"]["a"]["state"] == dag.SUCCESS
+    later = {k: v for k, v in body["tasks"].items() if k.startswith("b#")}
+    later = later or {"b": body["tasks"]["b"]}
+    # a claim would leave the host in the entry
+    assert {(t["state"], t["host"]) for t in later.values()} == {
+        (dag.PENDING, None)
+    }
+    await stopping._dag.shutdown()
+
+    following = await dag_cron(yaml)
+    _set_cmd(following, "d", "b", argv["b"])
+    body = await _drive(following, "d", run_key)
+    assert body["state"] == dag.SUCCESS, _states(body)
+    assert {body["tasks"][key]["attempt"] for key in later} == {0}
+
+
+async def test_a_stopping_daemon_starts_the_next_task_while_another_runs(
+    dag_cron,
+):
+    cron = await dag_cron(_LINEAR + "      - id: c\n        command: 'x'\n")
+    for task in "abc":
+        _set_cmd(cron, "lin", task, [_PY, "-c", "pass"])
+    await cron._dag.trigger("lin")
+
+    def running():
+        jobs = [job for jobs in cron.running_jobs.values() for job in jobs]
+        return {job.dag_ref.taskkey: job for job in jobs}
+
+    assert set(running()) == {"a", "c"}
+    cron._stop_event.set()
+    await cron._dag.finish_passes()
+    job = running()["a"]
+    await job.wait()
+    await cron._handle_finished_job(job)
+    await cron._dag.flush_completions()
+    await _drain_pending(cron)
+    assert set(running()) == {"b", "c"}
+
+
+@pytest.mark.parametrize("catch_up", [False, True])
+async def test_a_stopping_daemon_gives_back_a_task_it_cannot_watch(
+    monkeypatch, dag_cron, catch_up
+):
+    # A secret file can answer after the stop has given up on the pass.
+    cron = await dag_cron(
+        _LINEAR.replace("dependsOn:\n          - a", "").replace(
+            "    tasks:", "    schedule: '0 * * * *'\n    tasks:"
+        )
+    )
+    prepare = cron._dag._prepare_task_run
+    prepared = []
+
+    async def stop_meanwhile(*args):
+        prepared.append(args)
+        cron._stop_event.set()
+        cron._cancel_coordination_tasks()
+        return await prepare(*args)
+
+    monkeypatch.setattr(cron._dag, "_prepare_task_run", stop_meanwhile)
+    if catch_up:
+        dagcfg = cron.cron_dags["lin"]
+        dagcfg.schedule_job.onMissed = "run-once"
+        replay = asyncio.create_task(
+            cron._dag._replay_catch_up(dagcfg, [_utcnow()], 0, "")
+        )
+        cron._dag._catchup_tasks.add(replay)
+        await replay
+    else:
+        await cron._dag.trigger("lin")
+    assert not cron.running_jobs
+    assert len(prepared) == 1
+    [run] = await cron._dag.list_runs("lin", limit=10)
+    body = await cron._dag.get_run("lin", run["runKey"])
+    assert _states(body) == {"a": dag.PENDING, "b": dag.PENDING}
+
+
 async def test_startup_does_not_wait_for_a_secret_file(
     tmp_path, monkeypatch, dag_cron
 ):
@@ -4637,6 +4740,49 @@ async def test_runs_continued_at_startup_enter_a_pool_in_turn(
     for run in runs:
         body = await _drive(cron, "d", run["runKey"])
         assert body["state"] == dag.SUCCESS, _states(body)
+
+
+async def test_a_stop_during_startup_leaves_the_waiting_runs(
+    monkeypatch, dag_cron
+):
+    earlier = await dag_cron(_LINEAR)
+    for run_key in ("run-1", "run-2"):
+        await earlier._dag._create_doc(
+            earlier.cron_dags["lin"], run_key, None, "manual"
+        )
+    advanced = []
+
+    async def stop_meanwhile(self, ref):
+        advanced.append(ref)
+        self._cron._stop_event.set()
+
+    monkeypatch.setattr(
+        dagrun.DagScheduler, "_advance_locked", stop_meanwhile
+    )
+    await _drain_pending(await dag_cron(_LINEAR))
+    assert len(advanced) == 1
+
+
+async def test_a_stop_waits_for_a_pass_that_starts_as_another_one_ends(
+    dag_cron,
+):
+    d = (await dag_cron(_LINEAR))._dag
+    lock = d._locks[("lin", "r")] = asyncio.Lock()
+    passes, ended = [], []
+
+    async def next_pass():
+        async with lock:
+            await asyncio.sleep(0.01)
+            ended.append(True)
+
+    def end_this_pass():
+        lock.release()
+        passes.append(asyncio.ensure_future(next_pass()))
+
+    await lock.acquire()
+    asyncio.get_running_loop().call_soon(end_this_pass)
+    await d.finish_passes()
+    assert ended
 
 
 @pytest.mark.parametrize("scan", ["_adopt_orphans", "_gc_runs"])
@@ -6944,19 +7090,23 @@ async def test_gc_pass_keeps_the_lease_of_a_delete_that_can_still_land(
 # ===========================================================================
 
 
-async def test_shutdown_cancels_live_service_task(tmp_path, dag_cron):
+@pytest.mark.parametrize("catch_up", [False, True])
+async def test_shutdown_waits_for_the_pass_that_it_cancels(dag_cron, catch_up):
     cron = await dag_cron(_LINEAR)
 
-    async def _sleep():
-        await asyncio.sleep(3600)
+    async def _pass():
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(0.01)  # give back a pool slot
 
-    task = asyncio.ensure_future(_sleep())
-    cron._dag._service_task = task
+    task = asyncio.create_task(_pass())
+    await asyncio.sleep(0)
+    if catch_up:
+        cron._dag._catchup_tasks.add(task)
+    else:
+        cron._dag._service_task = task
     await cron._dag.shutdown()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
     assert task.cancelled()
 
 

@@ -112,6 +112,14 @@
   that leads as soon as it has started.
 - The alert for a failed workflow run goes out even if the run ends while
   cronstable scans the stored runs.
+- When cronstable stops during a workflow run, it starts no further task after
+  its last running job ends, so it can't exit before a task that it started.
+  The run continues when the daemon starts again, or on another node that
+  shares the state store. If the last job fails the run, cronstable waits up
+  to five seconds for the run's notification. The daemon that you stop for the
+  upgrade is still the earlier version, so upgrade while no workflow runs.
+- When cronstable stops, a job that waits in a pool doesn't start. It keeps
+  its place in the pool for the next start.
 - A webhook report doesn't follow a redirect, and the log shows an error. If
   `webhook.url` names an address that only redirects, for example from `http`
   to `https` or to the same path with a slash at the end, set it to the final

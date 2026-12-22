@@ -2708,7 +2708,8 @@ class Cron:
         # gates the loop.
         self._pending_state_writes: set[asyncio.Task] = set()
         # in-flight notify fan-outs, fire-and-forget (a slow reporter must
-        # never stall the loop); cancelled at shutdown.
+        # never stall the loop); shutdown waits for them, bounded, then
+        # cancels them.
         self._notify_tasks: set[asyncio.Task] = set()
         # in-flight cancels of instances a cluster Replace request named;
         # joined (bounded) at shutdown, never cancelled: a cancel cut off
@@ -3022,10 +3023,7 @@ class Cron:
             await self.observability_mesh.stop()
             self.observability_mesh = None
         await self._wait_for_running_jobs_task
-        # Shutdown can wake an idle reaper while a scheduled job is still
-        # inside start(), before it enters running_jobs. The scheduler has
-        # finished launching by this point, so drain any such late arrivals.
-        await self._wait_for_running_jobs()
+        await self._drain_late_launches()
         # drain the reaper-spawned completion tasks so failure/success
         # reports still go out on a graceful stop.
         await self._drain_completions()
@@ -3035,15 +3033,19 @@ class Cron:
             task.cancel()
         self._slot_renewers.clear()
         # the drain reaped every replaced instance, so a Replace cancel
-        # task has at most its _on_stop tail left; join it, bounded.
-        if self._replace_cancel_tasks:
-            await asyncio.wait(set(self._replace_cancel_tasks), timeout=5)
+        # task has at most its _on_stop tail left; join it, bounded, with
+        # the notification of a workflow run that just failed.
+        tails = self._replace_cancel_tasks | self._notify_tasks
+        if tails:
+            await asyncio.wait(tails, timeout=5)
 
-        # cancel pending catch-up backfills and in-flight notifications
-        # (best-effort; each reporter is time-bounded).
+        # cancel the catch-up evaluation and the notifications still in
+        # flight (best-effort; each reporter is time-bounded).
         for task in list(self._catchup_tasks) + list(self._notify_tasks):
             task.cancel()
 
+        # again, because the drain restarted the pools' tasks for a failed
+        # write
         await self._pools.close()
         if self.state_backend is not None:
             # one last unthrottled counter snapshot; joins the pending
@@ -3090,26 +3092,40 @@ class Cron:
         # state backend stopped above.
         await close_event_log_writers()
 
+    async def _drain_late_launches(self) -> None:
+        """Drain the jobs that were still starting when the reaper ended.
+
+        Shutdown can wake an idle reaper while a job is still inside
+        start(), before it enters running_jobs. The scheduler has finished
+        launching by this point, but a workflow pass may not have.
+        """
+        await self._dag.finish_passes()
+        while self.running_jobs:
+            await self._wait_for_running_jobs()
+            await self._dag.finish_passes()
+        # Nothing watches a later launch, so cancel those that catch-up and
+        # the pools still prepare. The next daemon makes them.
+        for task in list(self._catchup_running.values()):
+            task.cancel()
+        await self._pools.close()
+        # a stopping pool launches nothing, but it repeats a failed write
+        self._pools.service()
+
     def _cancel_coordination_tasks(self) -> None:
         """Cancel the launch-adjacent background work: Replace pursuits, the
-        DAG catch-up sleepers, the retry claim scan and the pause refresh;
-        and the boot's last-run scans, which feed only the badges.
+        retry claim scan and the pause refresh; and the boot's last-run
+        scans, which feed only the badges.
 
         All are scoped to the current state backend; the pause refresh is
         cancelled rather than awaited because it mutates the pause gate map,
-        which nothing left in the shutdown path reads. The DAG sleepers are
-        cancelled at this seam, not at the later _dag.shutdown(), for the
-        same reason the pursuits are: both can LAUNCH work, and the drain
-        that follows is unbounded. (They also self-terminate on the stop
-        event; this stops them before the drain rather than after it.)
+        which nothing left in the shutdown path reads. The DAG catch-up ends
+        itself on the stop event: a cancel would cut a pass that has claimed
+        tasks, and the next daemon would fail them.
         """
         for task in list(self._slot_pursuits.values()):
             task.cancel()
         self._slot_pursuits.clear()
         self._slot_pursuit_launch.clear()
-        for task in list(self._dag._catchup_tasks):
-            task.cancel()
-        self._dag._catchup_tasks.clear()
         if self._retry_claim_task is not None:
             self._retry_claim_task.cancel()
             self._retry_claim_task = None
