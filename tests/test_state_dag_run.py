@@ -4309,6 +4309,25 @@ async def test_reconcile_on_boot_adopts_active_and_tolerates_timeout(
     monkeypatch.undo()
 
 
+async def test_a_task_launched_at_startup_reaches_the_job_api(dag_cron):
+    # Opening the store launches the task that an earlier daemon left, so
+    # the job API has to be up by then for the task to read its secret.
+    argv = [_PY, "-m", "cronstable", "secret", "get", "pw"]
+    yaml = (
+        "dags:\n  - name: d\n    tasks:\n      - id: a\n"
+        "        secrets:\n          - name: pw\n            value: s\n"
+        "        command:\n"
+        + "".join("          - '{}'\n".format(arg) for arg in argv)
+    )
+    earlier = await dag_cron(yaml)
+    await earlier._dag._create_doc(
+        earlier.cron_dags["d"], "run-1", None, "manual"
+    )
+    cron = await dag_cron(yaml)
+    body = await _drive(cron, "d", "run-1")
+    assert body["state"] == dag.SUCCESS, _states(body)
+
+
 # --------------------------------------------------------------------------
 # gc_removed_dags: a terminal run of a dag gone from every config is deleted
 # once older than the grace; a recent one, and an actively-owned one, are kept.

@@ -9056,15 +9056,16 @@ class Cron:
             if push_config is not None:
                 self._applied_push_config = None
                 await self.start_stop_push(push_config)
+            # expose this backend to job commands over a loopback
+            # endpoint (opt-out via state.jobApi.enabled). A start failure is
+            # logged and swallowed: the scheduler's own durable features do
+            # not depend on it. It starts before the rehydrate, which can
+            # launch workflow tasks and overdue retries.
+            await self._start_job_api(state_config)
             # warm the in-memory history from the ledger the first time a
             # backend comes up, so a restart's dashboard/status is populated at
             # once instead of blank until each job next runs.
             await self._rehydrate_from_state()
-            # expose this backend to job commands over a loopback
-            # endpoint (opt-out via state.jobApi.enabled). A start failure is
-            # logged and swallowed: the scheduler's own durable features do
-            # not depend on it.
-            await self._start_job_api(state_config)
 
     async def _start_job_api(self, state_config: StateConfig) -> None:
         """Stand up the loopback job-state API for this backend, if enabled."""
@@ -9097,7 +9098,8 @@ class Cron:
         )
         try:
             await asyncio.wait_for(api.start(), timeout=STATE_OP_TIMEOUT)
-        except (TimeoutError, OSError) as ex:
+        except (TimeoutError, OSError, UnicodeError) as ex:
+            # UnicodeError: a `listen` host that idna refuses, such as a..b
             logger.error(
                 "state: job API failed to start (jobs will run without the "
                 "loopback state endpoint): %s",
@@ -13399,7 +13401,7 @@ class Cron:
                     # exception to the awaiter but does not cancel the
                     # siblings, so an unexpected error here would otherwise
                     # abort the boot tail (dag reconcile, retry re-arm, the
-                    # job API start) while the other workers kept mutating
+                    # last-run scan) while the other workers kept mutating
                     # scheduler state behind it. One bad job degrades to a
                     # logged skip, like the per-job arms inside the steps;
                     # a sick store is the separate "timeout" verdict.

@@ -79,6 +79,10 @@
   A field that holds a value of the wrong type reads as empty, and the other
   devices stay listed and get their alerts. The log names the record and the
   field once, without the value.
+- A workflow task that a crash interrupted can use the job state commands,
+  such as `cronstable artifact`, `cronstable state`, and
+  `cronstable secret`, when cronstable relaunches it at startup. So can a
+  job whose retry is overdue at startup.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities

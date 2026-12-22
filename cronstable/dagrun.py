@@ -2969,7 +2969,7 @@ class DagScheduler:
                     # One stalled or strict-unreadable run document must not
                     # abort boot reconciliation: this loop runs inside the
                     # state-rehydration tail, and an escaping raise would skip
-                    # every remaining run and the _start_job_api call after
+                    # every remaining run and the last-run scan after
                     # it, for the life of the backend generation (the
                     # rehydrated latch is already set, so no later pass
                     # retries). The run stays unowned here; the next service

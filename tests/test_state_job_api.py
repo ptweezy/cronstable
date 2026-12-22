@@ -822,6 +822,23 @@ async def test_cron_jobapi_disabled(tmp_path):
             await cron.state_backend.stop()
 
 
+async def test_a_host_that_idna_refuses_stops_only_the_job_api(
+    tmp_path, caplog
+):
+    # The rehydrate follows the job API's start, so a raise would skip it.
+    cron = Cron(None, config_yaml=_ONE_JOB.format(path=tmp_path))
+    await start_state(
+        cron,
+        _state_cfg(
+            "state:\n  path: {}\n  jobApi:\n    listen: http://a..b:9\n"
+            "    allowNonLoopbackBind: true\n".format(tmp_path)
+        ),
+    )
+    assert "job API failed to start" in caplog.text
+    assert cron._job_api is None
+    assert cron._state_rehydrated
+
+
 async def test_end_to_end_real_subprocess(tmp_path):
     # The full chain in one process: the daemon injects the env, a REAL child
     # process runs the CLI, the CLI reaches the loopback endpoint over TCP, and
