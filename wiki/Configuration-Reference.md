@@ -433,7 +433,7 @@ Per-DAG keys:
 | `schedule` | `Str` or `Map` | none | Same grammar as a job's `schedule`, except it must parse to a cron expression: `@reboot` is a `ConfigError` (`dag 'etl': schedule '@reboot' is not a cron expression; DAG schedules must be cron expressions (@reboot is not supported for dags)`), while `@daily`/`@hourly`-style aliases still work. Omit for a manual-only DAG. |
 | `timezone` / `utc` | `Str` / `Bool` | as jobs | Schedule time base, as jobs. |
 | `onMissed` | `skip` / `run-once` / `run-all` | `skip` | Missed-run catch-up on restart, as jobs. |
-| `startingDeadlineSeconds` | `Int` | none | Bound how old a missed run may be to replay. |
+| `startingDeadlineSeconds` | `Int` | none | Bound how late a missed run may start. |
 | `catchupJitterSeconds` | `Int` | `0` | Spread boot-time catch-up. |
 | `clusterPolicy` | `Leader` / `PreferLeader` / `EveryNode` | `Leader` | Which node schedules the DAG under leader election. |
 | `enabled` | `Bool` | `true` | Disable without deleting. |

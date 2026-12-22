@@ -25,10 +25,11 @@ import datetime
 import json
 import logging
 import sys
+import threading
 
 import pytest
 
-from cronstable import dag, dagrun, jobstate
+from cronstable import dag, dagrun, jobapi, jobstate, pools
 from cronstable.cron import Cron
 from cronstable.state import Lease
 from tests._helpers import (
@@ -1123,6 +1124,24 @@ async def test_decision_on_unowned_run_does_not_pin_wake(tmp_path, dag_cron):
     assert body["tasks"]["gate"]["approval"]["by"] == "bob"
 
 
+async def test_only_the_first_pass_wakes_the_loop(dag_cron):
+    # It finds out when runs are due.  A later pass that fails at once would
+    # spin the loop.
+    cron = await dag_cron(
+        "dags:\n  - name: d\n    schedule: '0 0 1 1 *'\n    tasks:\n"
+        "      - id: a\n        command: 'x'\n"
+    )
+    d = cron._dag
+    for first in (True, False):
+        cron._wake_event.clear()
+        d._next_sched_check = 0.0
+        d.service()
+        await asyncio.wait_for(d._service_task, 10)
+        await asyncio.sleep(0)
+        assert cron._wake_event.is_set() == first
+    assert cron._dag_shortens_sleep  # else housekeeping runs too
+
+
 async def test_next_wake_delay_prunes_stale_advance_locks(tmp_path, dag_cron):
     # regression: advance_one setdefaults a per-ref Lock -- including for
     # peer-owned runs reached via an approval or a recorded completion --
@@ -1626,11 +1645,11 @@ async def test_one_dag_seed_failure_does_not_starve_others(tmp_path, dag_cron):
     calls = {"p": 0}
     orig = cron._dag._seed_dag
 
-    async def flaky(dagcfg, now_dt):
+    async def flaky(dagcfg, *times):
         if dagcfg.name == "p":
             calls["p"] += 1
             raise RuntimeError("poisoned")
-        return await orig(dagcfg, now_dt)
+        return await orig(dagcfg, *times)
 
     cron._dag._seed_dag = flaky
     await cron._dag._seed_dags(dagrun._now())
@@ -3914,9 +3933,10 @@ async def test_adopt_one_dag_keys_only_then_full(tmp_path, dag_cron):
     assert await cron._dag._create_doc(dagcfg, "full-active", None, "manual")
     full_ref = ("lin", "full-active")
 
-    # a fresh scan starts with no ownership and no terminal cache.
+    # a fresh scan starts with no ownership, and its terminal cache names a
+    # run that is active again.
     cron._dag.forget()
-    cron._dag._terminal_run_keys.pop("lin", None)
+    cron._dag._terminal_run_keys["lin"] = {"full-active"}
 
     # FULL pass: parses every body, claims the active run, and rebuilds the
     # terminal cache from truth.
@@ -4328,6 +4348,341 @@ async def test_a_task_launched_at_startup_reaches_the_job_api(dag_cron):
     assert body["state"] == dag.SUCCESS, _states(body)
 
 
+async def test_startup_does_not_wait_for_a_secret_file(
+    tmp_path, monkeypatch, dag_cron
+):
+    # A secret on a mount that doesn't answer keeps neither the daemon nor
+    # the next run from starting.
+    answer = threading.Event()
+    stage, staged = jobapi._stage_secrets_sync, []
+
+    def stage_the_first_late(specs, owner):
+        staged.append(owner)
+        if len(staged) == 1:
+            answer.wait(60)
+        return stage(specs, owner)
+
+    monkeypatch.setattr(jobapi, "_stage_secrets_sync", stage_the_first_late)
+    monkeypatch.setattr(dagrun, "ADOPTED_TURN", 0.05)
+    (tmp_path / "pw").write_text("s")
+    argv = [_PY, "-m", "cronstable", "secret", "get", "pw"]
+    yaml = (
+        "dags:\n  - name: d\n    tasks:\n      - id: a\n"
+        "        secrets:\n          - name: pw\n"
+        "            fromFile: '{}'\n"
+        "        command:\n".format(tmp_path / "pw")
+        + "".join("          - '{}'\n".format(arg) for arg in argv)
+    )
+    earlier = await dag_cron(yaml)
+    for run_key in ("run-1", "run-2"):
+        await earlier._dag._create_doc(
+            earlier.cron_dags["d"], run_key, None, "manual"
+        )
+    try:
+        cron = await asyncio.wait_for(dag_cron(yaml), 10)
+        async with asyncio.timeout(10):
+            while not cron.running_jobs:
+                await asyncio.sleep(0.01)
+    finally:
+        answer.set()
+    for run_key in ("run-1", "run-2"):
+        body = await _drive(cron, "d", run_key)
+        assert body["state"] == dag.SUCCESS, _states(body)
+
+
+async def test_runs_that_wait_for_a_secret_file_hold_up_no_others(
+    tmp_path, monkeypatch, dag_cron
+):
+    # Only some of them wait at a time, because each keeps a worker thread,
+    # which jobs need too.
+    answer = threading.Event()
+    stage, staged = jobapi._stage_secrets_sync, []
+
+    def stage_late(specs, owner):
+        if specs:
+            staged.append(owner)
+            answer.wait(60)
+        return stage(specs, owner)
+
+    monkeypatch.setattr(jobapi, "_stage_secrets_sync", stage_late)
+    monkeypatch.setattr(dagrun, "ADOPTED_TURN", 0.05)
+    (tmp_path / "pw").write_text("s")
+    command = "        command:\n" + "".join(
+        "          - '{}'\n".format(arg) for arg in (_PY, "-c", "pass")
+    )
+    yaml = (
+        "pools:\n  p:\n    slots: 1\n"
+        "dags:\n  - name: waits\n    tasks:\n      - id: a\n"
+        "        secrets:\n          - name: pw\n"
+        "            fromFile: '{}'\n".format(tmp_path / "pw")
+        + command
+        + "  - name: other\n    schedule: '0 0 1 1 *'\n"
+        "    onMissed: run-once\n    tasks:\n      - id: a\n"
+        + command
+    )
+    earlier = await dag_cron(yaml)
+    waiting = [str(n) for n in range(dagrun.ADOPTED_WAITING + 1)]
+    for run_key in waiting:
+        await earlier._dag._create_doc(
+            earlier.cron_dags["waits"], run_key, None, "manual"
+        )
+    since = (_utcnow() - datetime.timedelta(days=400)).isoformat()
+    await earlier._dag._create_doc(
+        earlier.cron_dags["other"], "interrupted", since, "scheduled"
+    )
+    try:
+        cron = await dag_cron(yaml)
+        states = []
+        async with asyncio.timeout(20):
+            await cron._wake_event.wait()  # the main loop can go on
+            while states != [dag.SUCCESS] * 2:
+                # a pass of the service creates the run that was missed
+                cron._dag.service()
+                await _reap_running(cron)
+                await asyncio.sleep(0.01)
+                runs = await cron._dag.list_runs("other", limit=10)
+                states = [run["state"] for run in runs]
+        assert len(staged) == dagrun.ADOPTED_WAITING
+    finally:
+        answer.set()
+    for run_key in waiting:
+        body = await _drive(cron, "waits", run_key)
+        assert body["state"] == dag.SUCCESS, _states(body)
+
+
+@pytest.mark.parametrize("leave", ["shutdown", "forget"])
+async def test_leaving_the_store_ends_the_walk_of_startup(
+    leave, monkeypatch, dag_cron
+):
+    earlier = await dag_cron(_LINEAR)
+    await earlier._dag._create_doc(
+        earlier.cron_dags["lin"], "interrupted", None, "manual"
+    )
+    began, ended = asyncio.Event(), asyncio.Event()
+
+    async def advance(self, ref):
+        began.set()
+        await ended.wait()
+
+    monkeypatch.setattr(dagrun.DagScheduler, "advance_one", advance)
+    d = (await dag_cron(_LINEAR))._dag
+    try:
+        [walk] = d._catchup_tasks
+        await asyncio.wait_for(began.wait(), 10)
+        left = getattr(d, leave)()
+        if left is not None:
+            await left
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(walk, 10)
+        assert not d._adopted  # the next store can hold the same run
+    finally:
+        ended.set()
+
+
+@pytest.mark.parametrize(
+    ("policy", "deadline", "earlier_kind", "elected", "store", "late_runs"),
+    [
+        ("skip", "", "scheduled", None, "single-node", 1),
+        ("skip", 60, "scheduled", None, "single-node", 0),
+        ("run-once", "", "scheduled", None, "single-node", 1),
+        # the schedule has run nothing yet
+        ("run-once", "", "manual", None, "single-node", 1),
+        ("skip", "", "scheduled", "EveryNode", "single-node", 1),
+        # another node can have run it, which only a shared store shows
+        ("skip", "", "scheduled", "Leader", "single-node", 0),
+        ("skip", "", "scheduled", "Leader", "shared", 1),
+    ],
+)
+async def test_a_slot_that_falls_due_at_startup_is_not_lost(
+    policy,
+    deadline,
+    earlier_kind,
+    elected,
+    store,
+    late_runs,
+    monkeypatch,
+    dag_cron,
+):
+    # Startup can take longer than the gap that counts as a stall.  Without
+    # pools, the schedule doesn't wait for the interrupted runs.  No slot is
+    # near now.
+    now, hour = _utcnow(), datetime.timedelta(hours=1)
+    yaml = (
+        "dags:\n  - name: d\n    schedule: '{}-59/10 * * * *'\n"
+        "    onMissed: {}\n    startingDeadlineSeconds: {}\n"
+        "    clusterPolicy: {}\n    tasks:\n"
+        "      - id: a\n        command: 'x'\n"
+    ).format((now.minute + 5) % 10, policy, deadline, elected or "Leader")
+    earlier = await dag_cron(yaml)
+    await earlier._dag._create_doc(
+        earlier.cron_dags["d"],
+        "interrupted",
+        (now - 2 * hour).isoformat(),
+        earlier_kind,
+    )
+    advance, ended = dagrun.DagScheduler.advance_one, asyncio.Event()
+
+    async def advance_late(self, ref):
+        if ref[1] == "interrupted":
+            await ended.wait()
+        await advance(self, ref)
+
+    begin = dagrun.DagScheduler._begin_startup
+
+    def begin_an_hour_ago(self, began):
+        begin(self, began - hour.total_seconds())
+
+    monkeypatch.setattr(dagrun.DagScheduler, "advance_one", advance_late)
+    monkeypatch.setattr(
+        dagrun.DagScheduler, "_begin_startup", begin_an_hour_ago
+    )
+    cron = await dag_cron(yaml, extra_state="  topology: " + store + "\n")
+    if elected:
+        cron._elect_leader_configured = True
+        monkeypatch.setattr(cron, "_cluster_allows", lambda job: True)
+    d = cron._dag
+    try:
+        d.service()
+        await asyncio.wait_for(d._service_task, 10)
+    finally:
+        ended.set()
+    runs = await d.list_runs("d", limit=10)
+    late = [run for run in runs if run["runKey"] != "interrupted"]
+    assert len(late) == late_runs
+    for run in late:  # the last of the six slots
+        due = datetime.datetime.fromisoformat(run["logicalDate"])
+        assert now - due < datetime.timedelta(minutes=10)
+    assert not d._startup_sigs  # later checks look back no further
+
+
+@pytest.mark.parametrize(
+    ("now", "before", "undone"),
+    [
+        ("name: d", "name: other", False),
+        ("enabled: true", "enabled: false", False),
+        ("* * * *", "0 1 1 *", False),
+        # one reload changes it, and the next one undoes that
+        ("enabled: true", "enabled: false", True),
+        ("", "", True),  # the first one removes every workflow
+    ],
+)
+async def test_a_reload_during_startup_brings_no_late_slot(
+    now, before, undone, dag_cron
+):
+    yaml = (
+        "dags:\n  - name: d\n    enabled: true\n"
+        "    schedule: '{}-59/10 * * * *'\n    tasks:\n"
+        "      - id: a\n        command: 'x'\n"
+    ).format((_utcnow().minute + 5) % 10)
+    other = await dag_cron(yaml.replace(now, before))
+    cron = await dag_cron(yaml) if undone else other
+    d = cron._dag
+    d._startup_began -= 3600
+    if undone:
+        d._service_task = asyncio.Future()  # startup isn't over
+        cron.cron_dags = other.cron_dags if now else {}
+        d.service()
+        d._service_task = None
+    cron.cron_dags = (await dag_cron(yaml)).cron_dags
+    d.service()
+    await asyncio.wait_for(d._service_task, 10)
+    assert await d.list_runs("d", limit=10) == []
+    d.forget()  # another store begins like a new daemon
+    assert "d" in d._startup_sigs
+
+
+async def test_runs_continued_at_startup_enter_a_pool_in_turn(
+    monkeypatch, dag_cron
+):
+    # Side by side, runs can wait for one another's next poll, so each enters
+    # after the one before it, even on a slow store.  The first service pass
+    # creates the runs that the schedule missed.
+    enqueue, slow = pools.PoolScheduler.enqueue, [0.2]
+
+    async def enqueue_the_first_slowly(self, *args, **options):
+        entry = await enqueue(self, *args, **options)
+        if slow:
+            await asyncio.sleep(slow.pop())
+        return entry
+
+    monkeypatch.setattr(
+        pools.PoolScheduler, "enqueue", enqueue_the_first_slowly
+    )
+    monkeypatch.setattr(dagrun, "ADOPTED_TURN", 0.05)
+    yaml = (
+        "pools:\n  p:\n    slots: 9\n"
+        "dags:\n  - name: d\n    schedule: '0 0 1 1 *'\n"
+        "    onMissed: run-once\n    tasks:\n      - id: a\n"
+        "        pool: p\n        command:\n"
+        + "".join("          - '{}'\n".format(x) for x in (_PY, "-c", "pass"))
+    )
+    earlier = await dag_cron(yaml)
+    since = (_utcnow() - datetime.timedelta(days=400)).isoformat()
+    for run_key in ("run-1", "run-2"):
+        await earlier._dag._create_doc(
+            earlier.cron_dags["d"], run_key, since, "scheduled"
+        )
+    cron = await dag_cron(yaml)
+    # no pass can start, and each look would read the pool's file
+    assert cron._dag.next_wake_delay() is None
+    cron._dag.service()
+    await asyncio.wait_for(cron._wake_event.wait(), 10)
+    for _ in range(2):
+        cron._dag.service()
+        await _drain_pending(cron)
+        assert not cron._dag._pool_waiting
+    runs = await cron._dag.list_runs("d", limit=10)
+    kinds = sorted(run["kind"] for run in runs)
+    assert kinds == ["catchup", "scheduled", "scheduled"]
+    for run in runs:
+        body = await _drive(cron, "d", run["runKey"])
+        assert body["state"] == dag.SUCCESS, _states(body)
+
+
+@pytest.mark.parametrize("scan", ["_adopt_orphans", "_gc_runs"])
+async def test_a_scan_neither_drops_nor_repeats_a_failure_alert(
+    monkeypatch, dag_cron, scan
+):
+    # At startup, a scan reads the runs while passes still end them.
+    cron = await dag_cron(_LINEAR)
+    _set_cmd(cron, "lin", "a", [_PY, "-c", "raise SystemExit(3)"])
+    d, backend, sent = cron._dag, cron.state_backend, []
+    monkeypatch.setattr(
+        cron, "_dispatch_notify", lambda event, **_: sent.append(event)
+    )
+    end, listing = d._on_terminal, backend.list_documents
+
+    async def scan_all():
+        d._next_full_adopt = 0.0
+        await getattr(d, scan)()
+
+    async def scan_first(ref, body):
+        await scan_all()
+        await end(ref, body)
+
+    # it lists the ended run before the pass sends the alert
+    monkeypatch.setattr(d, "_on_terminal", scan_first)
+    ref = ("lin", (await d.trigger("lin"))["runKey"])
+    running = await listing(d._ns("lin"))
+    await _drive(cron, *ref)
+    assert sent == ["dag_failure"]
+
+    # it lists the running run, and the alert goes out before the scan ends
+    async def end_meanwhile(namespace):
+        docs = await listing(namespace)
+        if namespace != d._ns("lin"):
+            return docs
+        await end(ref, docs[0])
+        return running
+
+    monkeypatch.setattr(d, "_on_terminal", end)
+    monkeypatch.setattr(backend, "list_documents", end_meanwhile)
+    d._terminal_run_keys.clear()
+    await scan_all()
+    await d._try_own(cron.cron_dags["lin"], ref)
+    assert sent == ["dag_failure"] * 2
+
+
 # --------------------------------------------------------------------------
 # gc_removed_dags: a terminal run of a dag gone from every config is deleted
 # once older than the grace; a recent one, and an actively-owned one, are kept.
@@ -4497,7 +4852,7 @@ async def test_seed_dags_prunes_failed_denies_cluster_and_propagates_cancel(
     monkeypatch.undo()
 
     # a seed raising CancelledError propagates out of the pass.
-    async def _cancel(dagcfg, now_dt):
+    async def _cancel(dagcfg, now_dt, since):
         raise asyncio.CancelledError()
 
     monkeypatch.setattr(d, "_seed_dag", _cancel)
@@ -4518,14 +4873,14 @@ async def test_seed_dag_catch_up_error_is_isolated(
     dagcfg = cron.cron_dags["cs"]
     now_dt = _utcnow()
 
-    async def _boom(cfg, nd):
+    async def _boom(*args):
         raise RuntimeError("catch-up blew up")
 
     monkeypatch.setattr(d, "_catch_up", _boom)
     await d._seed_dag(dagcfg, now_dt)  # swallowed: the dag still seeds
     assert "cs" in d._seeded
 
-    async def _cancel(cfg, nd):
+    async def _cancel(*args):
         raise asyncio.CancelledError()
 
     monkeypatch.setattr(d, "_catch_up", _cancel)
@@ -5040,6 +5395,26 @@ async def test_advance_owned_advances_due_ref(tmp_path, dag_cron):
         cron._dag._wake[ref] = 0.0
         await cron._dag._advance_owned(dagrun._now())
     await _drive(cron, "lin", run_key)
+
+
+async def test_a_pass_lets_an_advance_under_way_go_on(dag_cron, monkeypatch):
+    # Otherwise, a pass does the next round of a large fan-out itself, and all
+    # other runs wait for it.
+    d = (await dag_cron(_LINEAR))._dag
+    ref, rounds, answer = ("lin", "run"), [], asyncio.Event()
+
+    async def one_round(ref):
+        rounds.append(ref)
+        await answer.wait()
+
+    monkeypatch.setattr(d, "_advance_locked", one_round)
+    d._owned[ref] = Lease("dagadvance/lin/run", "h#1", 1, 9e18)
+    advance = asyncio.create_task(d.advance_one(ref))
+    await asyncio.sleep(0)
+    await asyncio.wait_for(d._advance_owned(dagrun._now()), 10)
+    answer.set()
+    await advance
+    assert rounds == [ref] * 2
 
 
 async def test_advance_locked_backs_off_on_unusable_lease(tmp_path, dag_cron):
@@ -6402,6 +6777,7 @@ async def test_gc_keeps_a_key_that_no_longer_holds_the_listed_run(
     # keeps the listed run's stream and launch registry, and a key that
     # holds no document gives both up.
     cron = await dag_cron(_RETAIN_ONE)  # retainRuns 1
+    cron._dag._terminal_run_keys["rt"] = {"stale"}
     backend = cron.state_backend
     keys = await _seed_terminal_runs(backend, "rt", 3)
     # this node has served the runs, so it holds their summaries
@@ -6706,10 +7082,10 @@ async def test_reconcile_on_boot_isolates_a_failing_run(
 
     real = cron._dag._try_own
 
-    async def flaky(dagcfg_, ref):
+    async def flaky(dagcfg_, ref, **options):
         if ref[1] == "boom-run":
             raise TimeoutError()  # a stalled adoption RMW
-        return await real(dagcfg_, ref)
+        return await real(dagcfg_, ref, **options)
 
     monkeypatch.setattr(cron._dag, "_try_own", flaky)
     await cron._dag.reconcile_on_boot()  # must not raise

@@ -96,10 +96,22 @@
   A field that holds a value of the wrong type reads as empty, or as text for
   a number in `id`, and the other devices stay listed and get their alerts.
   The log names the record and the empty field once, without the value.
-- A workflow task that a crash interrupted can use the job state commands,
-  such as `cronstable artifact`, `cronstable state`, and
-  `cronstable secret`, when cronstable relaunches it at startup. So can a
-  job whose retry is overdue at startup.
+- A workflow task that cronstable launches at startup, to continue a run that
+  a crash or a restart interrupted, can use the job state commands, such as
+  `cronstable artifact`, `cronstable state`, and `cronstable secret`. So can
+  a job whose retry is overdue at startup.
+- After a crash or a restart, jobs and the web page start without waiting for
+  the interrupted workflow runs, which continue in the background. If the
+  configuration has pools, the next tasks of these runs go first, so scheduled
+  workflow runs, retries, and sensors can start late.
+- With the default `onMissed: skip`, a workflow run that falls due while
+  cronstable starts isn't lost. It starts late, unless its
+  `startingDeadlineSeconds` has passed. If several runs of a workflow fall due
+  in that time, only the last one starts. With leader election, this needs
+  `clusterPolicy: EveryNode`, or a state store that the nodes share and a node
+  that leads as soon as it has started.
+- The alert for a failed workflow run goes out even if the run ends while
+  cronstable scans the stored runs.
 - A webhook report doesn't follow a redirect, and the log shows an error. If
   `webhook.url` names an address that only redirects, for example from `http`
   to `https` or to the same path with a slash at the end, set it to the final

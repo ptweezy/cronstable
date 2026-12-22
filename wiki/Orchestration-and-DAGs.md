@@ -879,6 +879,17 @@ whatever logical date they carry. [Retention](#retention-and-gc) always keeps
 the run that holds it. A DAG with no scheduled or catch-up run has no
 reference point, so it schedules forward.
 
+A date that falls due while the daemon starts isn't lost, even under `skip` or
+without a reference point. Its run starts late, unless
+`startingDeadlineSeconds` has passed. If several dates fall due in that time,
+only the last one runs, except under `run-all`.
+
+With [leader election](Clustering-and-Leader-Election), a DAG under `skip` or
+without a reference point gets such a late run only if its `clusterPolicy` is
+`EveryNode`, or if the nodes share the store and the node may run the DAG as
+soon as it has started. In a store of its own, a node can't see whether another
+node has run the date.
+
 `catchupJitterSeconds` spreads the replays, with the same checkpointed
 at-least-once resume the job engine has. The owed watermark goes into a
 `catchup-dag/<dag>` stream (the twin of the job's `catchup/<job>`) before the
@@ -955,6 +966,11 @@ seam. Like every cronstable coordination primitive it is **at-least-once**, not
 exactly-once: a task whose process outlives a crashed daemon may run again on
 resume. A task that must be exactly-once should guard its side effect with an
 [idempotency key](Durable-State#idempotency-keys).
+
+A restarted daemon continues its interrupted runs in the background, so jobs
+and the web page start without waiting for them. If the configuration has
+[pools](Resource-Pools), the next tasks of these runs go first, so scheduled
+runs, retries, and sensors can start late.
 
 ### Run engine levels
 

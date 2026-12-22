@@ -165,6 +165,12 @@ ADVANCE_RETRY_DELAY = 5.0
 # being written, and pays a bounded handful of passes a second meanwhile.
 ADVANCE_POLL_FLOOR = 0.2
 
+# A run that startup continues can wait for a secret file on a mount that
+# doesn't answer.  It holds up the next run for this long, and only this many
+# runs wait at a time, because each keeps a worker thread.
+ADOPTED_TURN = 1.0
+ADOPTED_WAITING = 4
+
 # A failed completion RMW is re-attempted on later service passes with this
 # bounded backoff.  Retrying until it lands is safe (mark_task_finished is
 # fenced and idempotent) and necessary: giving up would wedge the run forever,
@@ -253,6 +259,14 @@ def _now() -> float:
     timing without touching the lease clock; plain ``time.time`` in production.
     """
     return time.time()
+
+
+def _reads_secret_file(dagcfg: Any) -> bool:
+    return any(
+        secret.get("fromFile")
+        for task in dagcfg.task_templates.values()
+        for secret in task.secrets
+    )
 
 
 def _jitter(max_jitter: float) -> float:
@@ -353,12 +367,16 @@ class _DagRef:
 class DagScheduler:
     """Drives every DAG's runs: schedules, advances, launches, reconciles."""
 
-    def __init__(self, cron: Any) -> None:
+    def __init__(self, cron: Any, began: float | None = None) -> None:
         self._cron = cron
         # runs this node owns (holds the advance lease for) -> the held lease.
         self._owned: dict[RunRef, Lease] = {}
         self._renewers: dict[RunRef, asyncio.Task] = {}
         self._locks: dict[RunRef, asyncio.Lock] = {}
+        # the interrupted runs that startup hasn't continued yet, and the runs
+        # with a launch that reads its secrets (see _advance_adopted)
+        self._adopted: list[RunRef] = []
+        self._reading_secrets: set[RunRef] = set()
         # refs whose in-flight advance must run once more before its lock
         # is released: the burst-coalescing latch (see advance_one).
         self._advance_again: set[RunRef] = set()
@@ -376,8 +394,9 @@ class DagScheduler:
         # cancelled advance cannot leave a run polling forever.
         self._advance_pending: dict[RunRef, int] = {}
         # deferred catch-up replays sleeping out their per-dag jitter offset
-        # (see _catch_up); cancelled by shutdown() and forget(), since a
-        # replay must never land on a torn-down or swapped store.
+        # (see _catch_up), and the walk of startup (see _advance_adopted);
+        # cancelled by shutdown() and forget(), since neither must ever land
+        # on a torn-down or swapped store.
         self._catchup_tasks: set[asyncio.Task] = set()
         # dag name -> run keys this node has seen terminal.  Terminality is
         # monotonic, so the adopt scan skips re-reading these (see
@@ -486,6 +505,8 @@ class DagScheduler:
         # one is one more.
         self._fleet_logged: set[tuple[str, str, int]] = set()
         self._service_task: asyncio.Task | None = None
+        self._startup_sigs: dict[str, str] = {}
+        self._begin_startup(began)
         self._next_sched_check = 0.0
         self._next_adopt = 0.0
         self._next_gc = 0.0
@@ -576,7 +597,14 @@ class DagScheduler:
         due, or an adoption/GC interval elapsed), never blocks the loop.
         """
         if self._backend() is None or not self.has_dags():
+            self._startup_sigs.clear()
             return
+        if self._startup_sigs:
+            # drops a workflow that a reload changed, even if the next one
+            # changes it back
+            self._startup_sigs = dict(
+                self._startup_sigs.items() & self._sched_sigs().items()
+            )
         if self._service_task is not None and not self._service_task.done():
             return
         now = _now()
@@ -601,6 +629,14 @@ class DagScheduler:
         if not due:
             return
         self._service_task = self._cron._track_state_write(self._run_service())
+        if self._startup_sigs:
+            # The first pass finds out when runs are due.
+            self._service_task.add_done_callback(self._wake_loop)
+
+    def _wake_loop(self, *_: object) -> None:
+        """Make the main loop look for due runs now, not at its next wake."""
+        self._cron._dag_shortens_sleep = True  # no housekeeping for this
+        self._cron._wake_event.set()
 
     async def _run_service(self) -> None:
         try:
@@ -632,6 +668,10 @@ class DagScheduler:
         next scheduled run is serviced on time even when no job is due.
         """
         if self._backend() is None or not self.has_dags():
+            return None
+        if self._service_task in self._catchup_tasks:
+            # Startup's walk holds up the passes and wakes the loop when it
+            # ends.  Each look before that would read every pool's file.
             return None
         now = _now()
         # prune wake hints for runs this node does not own (a decision or a
@@ -693,6 +733,23 @@ class DagScheduler:
         sched = dagcfg.schedule_job
         return "{}|{}".format(sched.schedule, sched.timezone)
 
+    def _sched_sigs(self) -> dict[str, str]:
+        """The schedule of each enabled dag that has one."""
+        return {
+            name: self._sched_sig(dagcfg)
+            for name, dagcfg in self._dags().items()
+            if dagcfg.schedule_job is not None and dagcfg.enabled
+        }
+
+    def _begin_startup(self, began: float | None = None) -> None:
+        """Remember when startup began, and the schedules of that time.
+
+        The first schedule check uses them, so that a run that fell due in
+        between isn't lost.
+        """
+        self._startup_began = began or time.monotonic()
+        self._startup_sigs = self._sched_sigs()
+
     async def _seed_dags(self, now: float) -> None:
         """Reconcile the next-fire index with the (reloaded) dag set.
 
@@ -702,6 +759,11 @@ class DagScheduler:
         missed-run catch-up.
         """
         now_dt = datetime.datetime.now(datetime.UTC)
+        took = time.monotonic() - self._startup_began
+        startup = now_dt - datetime.timedelta(seconds=took)
+        startup_sigs, self._startup_sigs = self._startup_sigs, {}
+        backend = self._backend()
+        shared = backend is not None and backend.supports_shared_locking()
         live = self._dags()
         for name in list(self._seeded):
             dagcfg = live.get(name)
@@ -729,8 +791,17 @@ class DagScheduler:
                 continue
             if name in self._seeded or name in self._seed_failed:
                 continue
+            since = None
+            # With an election, another node can have led and run the slot.
+            # Only a shared store shows that.
+            if name in startup_sigs and (
+                shared
+                or not self._cron._elect_leader_configured
+                or sched.clusterPolicy == "EveryNode"
+            ):
+                since = startup
             try:
-                await self._seed_dag(dagcfg, now_dt)
+                await self._seed_dag(dagcfg, now_dt, since)
             except Exception:  # noqa: BLE001 - isolate the poisoned dag
                 # one dag's bad seed must not starve every other dag's
                 # fire/adopt/advance; logged once per schedule signature.
@@ -759,17 +830,37 @@ class DagScheduler:
         )
         return nxt
 
-    async def _seed_dag(self, dagcfg: Any, now_dt: datetime.datetime) -> None:
+    async def _seed_dag(
+        self,
+        dagcfg: Any,
+        now_dt: datetime.datetime,
+        since: datetime.datetime | None = None,
+    ) -> None:
         sched = dagcfg.schedule_job
         nxt = self._next_fire(sched, now_dt)
         if nxt is not None:
             self._next_logical[dagcfg.name] = nxt
         self._seeded[dagcfg.name] = self._sched_sig(dagcfg)
-        if sched.onMissed != "skip":
-            try:
-                await self._catch_up(dagcfg, now_dt)
-            except Exception:  # noqa: BLE001
-                logger.exception("dag %s: catch-up seed failed", dagcfg.name)
+        try:
+            if sched.onMissed != "skip":
+                await self._catch_up(dagcfg, now_dt, since)
+            elif since is not None:
+                # a slot that fell due during startup is late, not missed
+                if sched.startingDeadlineSeconds:
+                    since = max(
+                        since,
+                        now_dt
+                        - datetime.timedelta(
+                            seconds=sched.startingDeadlineSeconds
+                        ),
+                    )
+                late, slot = None, self._next_fire(sched, since)
+                while slot is not None and slot <= now_dt:
+                    late, slot = slot, self._next_fire(sched, slot)
+                if late is not None:
+                    await self._create_run(dagcfg, late, "scheduled")
+        except Exception:  # noqa: BLE001
+            logger.exception("dag %s: catch-up seed failed", dagcfg.name)
 
     async def _fire_scheduled(self, now: float) -> None:
         now_dt = datetime.datetime.now(datetime.UTC)
@@ -879,9 +970,14 @@ class DagScheduler:
         if sched.onMissed != "skip":
             await self._catch_up(dagcfg, now_dt)
 
-    async def _catch_up(self, dagcfg: Any, now_dt: datetime.datetime) -> None:
+    async def _catch_up(
+        self,
+        dagcfg: Any,
+        now_dt: datetime.datetime,
+        since: datetime.datetime | None = None,
+    ) -> None:
         sched = dagcfg.schedule_job
-        after = await self._durable_watermark(dagcfg)
+        after = await self._durable_watermark(dagcfg) or since
         # Hoist back to an open checkpoint's (older) watermark when a
         # previous deferred replay never closed (a restart mid-jitter, here
         # or on a crashed node): ordinary scheduled fires landing after that
@@ -1303,8 +1399,12 @@ class DagScheduler:
     # Ownership: the per-run advance lease (the TTL lease trio, per run)
     # =====================================================================
 
-    async def _try_own(self, dagcfg: Any, ref: RunRef) -> bool:
+    async def _try_own(
+        self, dagcfg: Any, ref: RunRef, *, advance: bool = True
+    ) -> bool:
         """Take ``ref``'s advance lease; on success reconcile + advance it.
+
+        ``advance=False`` leaves the advance to the caller.
 
         A ``None`` from ``acquire_lease`` (held elsewhere, or the store could
         not answer) means "not mine": fail closed and do not advance, just
@@ -1335,7 +1435,8 @@ class DagScheduler:
         self._hold_advancing(ref)  # ...but the loop must not spin meanwhile
         try:
             await self._reconcile_run(dagcfg, ref)
-            await self.advance_one(ref)
+            if advance:
+                await self.advance_one(ref)
         finally:
             self._drop_advancing(ref)
         return True
@@ -1457,6 +1558,8 @@ class DagScheduler:
                 if self._engine_refused:
                     self._prune_refused(name, set(keys) - known)
                 return
+        known = self._terminal_run_keys.setdefault(name, set())
+        before = set(known)
         try:
             docs = await asyncio.wait_for(
                 backend.list_documents(self._ns(name)),
@@ -1481,10 +1584,13 @@ class DagScheduler:
             if self._refuse_engine(ref, body):
                 continue
             await self._try_own(dagcfg, ref)
-        # a full pass parsed every body: rebuild the cache from truth (also
+        # a full pass parsed every body: correct the cache from truth (also
         # the self-heal for the stale-terminal corner ADOPT_FULL_REFRESH
-        # documents).
-        self._terminal_run_keys[name] = terminal
+        # documents).  A run that ended since the listing stays, and
+        # _on_terminal adds the ones owned here: it reports only a run that
+        # isn't in the cache yet.
+        known -= before - terminal
+        known |= {k for k in terminal if (name, k) not in self._owned}
         self._prune_launched(name, terminal)
         self._prune_refused(name, active)
 
@@ -1534,7 +1640,12 @@ class DagScheduler:
             self._advance_pending.pop(ref, None)
 
     async def _advance_owned(self, now: float) -> None:
-        due = [ref for ref in self._owned if self._wake.get(ref, 0.0) <= now]
+        # startup continues the runs in _adopted, one after the other
+        due = [
+            ref
+            for ref in self._owned
+            if self._wake.get(ref, 0.0) <= now and ref not in self._adopted
+        ]
         if not due:
             return
         # Hold the whole due batch, not one ref at a time: the walk is
@@ -1549,6 +1660,37 @@ class DagScheduler:
         finally:
             for ref in due:
                 self._drop_advancing(ref)
+
+    async def _advance_adopted(self, refs: list[RunRef]) -> None:
+        """Advance the runs adopted at startup, one after the other.
+
+        Side by side, runs that queue tasks in a pool would wait for one
+        another's next poll and, on a slow store, for the pool's lock.  A run
+        that waits for a secret file lets the next one start.  When too many
+        wait, only the rest of ``refs`` waits with them.
+        """
+        waiting, left = self._reading_secrets, list(refs)
+        self._adopted = left
+        for ref in left:
+            self._hold_advancing(ref)
+        try:
+            while left:
+                ref = left[0]
+                task = self._spawn_advance(ref)
+                while not task.done():
+                    await asyncio.wait({task}, timeout=ADOPTED_TURN)
+                    if ref not in waiting:
+                        continue
+                    if len(waiting) < ADOPTED_WAITING:
+                        break
+                    if self._service_task is asyncio.current_task():
+                        self._service_task = None  # lets the next pass start
+                        self._wake_loop()
+                self._drop_advancing(left.pop(0))
+        finally:
+            for ref in left:
+                self._drop_advancing(ref)
+            left.clear()
 
     async def advance_one(self, ref: RunRef) -> None:
         """Advance ``ref`` once, coalescing concurrent requests.
@@ -1586,7 +1728,7 @@ class DagScheduler:
         finally:
             self._drop_advancing(ref)
 
-    def _spawn_advance(self, ref: RunRef) -> None:
+    def _spawn_advance(self, ref: RunRef) -> asyncio.Task[None]:
         """Advance ``ref`` soon, off the caller's critical path.
 
         Used by the completion and approval paths, which must not block the
@@ -1600,7 +1742,10 @@ class DagScheduler:
         advance rewrote it.
         """
         self._wake[ref] = _now() + ADVANCE_POLL_FLOOR
-        self._cron._track_state_write(self.advance_one(ref))
+        task: asyncio.Task[None] = self._cron._track_state_write(
+            self.advance_one(ref)
+        )
+        return task
 
     async def _advance_locked(self, ref: RunRef) -> None:
         lease = self._owned.get(ref)
@@ -2531,10 +2676,15 @@ class DagScheduler:
             stage_secrets,
         )
 
-        secrets = await stage_secrets(
-            template.secrets,
-            "dag {} task {}".format(dagcfg.name, intent.task_id),
-        )
+        ref = (dagcfg.name, run_key)
+        self._reading_secrets.add(ref)
+        try:
+            secrets = await stage_secrets(
+                template.secrets,
+                "dag {} task {}".format(dagcfg.name, intent.task_id),
+            )
+        finally:
+            self._reading_secrets.discard(ref)
         ctx = RunContext(
             token=os.urandom(32).hex(),
             run_id=os.urandom(16).hex(),
@@ -2936,7 +3086,11 @@ class DagScheduler:
         backend = self._backend()
         if backend is None or not self.has_dags():
             return
-        for name, dagcfg in list(self._dags().items()):
+        adopted: list[RunRef] = []
+        # A run that waits for a secret file holds up only runs after it.
+        for name, dagcfg in sorted(
+            self._dags().items(), key=lambda item: _reads_secret_file(item[1])
+        ):
             try:
                 docs = await asyncio.wait_for(
                     backend.list_documents(self._ns(name)),
@@ -2961,10 +3115,12 @@ class DagScheduler:
                 run_key = body.get("runKey")
                 if not isinstance(run_key, str):
                     continue
-                if self._refuse_engine((name, run_key), body):
+                ref = (name, run_key)
+                if self._refuse_engine(ref, body):
                     continue
                 try:
-                    await self._try_own(dagcfg, (name, run_key))
+                    if await self._try_own(dagcfg, ref, advance=False):
+                        adopted.append(ref)
                 except Exception as ex:  # noqa: BLE001 - degrade, never crash
                     # One stalled or strict-unreadable run document must not
                     # abort boot reconciliation: this loop runs inside the
@@ -2981,6 +3137,18 @@ class DagScheduler:
                         run_key,
                         ex,
                     )
+        # In the background, because the daemon starts nothing else until this
+        # returns, and a launch can wait on a secret file.
+        if adopted:
+            walk = self._cron._track_state_write(
+                self._advance_adopted(adopted)
+            )
+            self._catchup_tasks.add(walk)
+            walk.add_done_callback(self._catchup_tasks.discard)
+            if self._cron.pool_config:
+                # counts as a service pass, so new runs enter the pools later
+                self._service_task = walk
+                walk.add_done_callback(self._wake_loop)
 
     async def _reconcile_run(
         self, dagcfg: Any, ref: RunRef
@@ -4281,6 +4449,8 @@ class DagScheduler:
     async def _gc_one_dag(
         self, backend: StateBackend, name: str, dagcfg: Any
     ) -> None:
+        known = self._terminal_run_keys.setdefault(name, set())
+        before = set(known)
         docs = await asyncio.wait_for(
             backend.list_documents(self._ns(name)),
             timeout=STATE_OP_TIMEOUT,
@@ -4312,11 +4482,13 @@ class DagScheduler:
         ):
             protected.add(reference[1]["runKey"])
         terminal = [b for b in docs if dag.is_terminal_run(b)]
-        # this pass parsed every body anyway: rebuild the adopt scan's
-        # terminal-key cache from truth (its periodic self-heal).
-        self._terminal_run_keys[name] = {
+        # this pass parsed every body anyway: correct the adopt scan's
+        # terminal-key cache from truth, as its own full pass does.
+        ended = {
             b["runKey"] for b in terminal if isinstance(b.get("runKey"), str)
         }
+        known -= before - ended
+        known |= {k for k in ended if (name, k) not in self._owned}
         terminal.sort(key=lambda b: float(b.get("createdAt") or 0))
         excess = len(terminal) - dagcfg.retain_runs
         if excess <= 0:
@@ -4663,6 +4835,7 @@ class DagScheduler:
         self._next_logical.clear()
         self._seeded.clear()
         self._seed_failed.clear()
+        self._begin_startup()
         # The launch registry is per process and survives the swap: a
         # subprocess that ran here stays ours on the new store, and an
         # entry it left RUNNING must never be released as a lost claim

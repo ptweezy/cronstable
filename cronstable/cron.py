@@ -2409,6 +2409,7 @@ class Cron:
         config_yaml: str | None = None,
         config_guard: Callable[[str], None] | None = None,
     ) -> None:
+        began = time.monotonic()
         # Prometheus accumulators (GET /metrics); owned here so counters
         # survive web-app restarts, and created before update_config.
         self.metrics = PrometheusMetrics()
@@ -2651,7 +2652,8 @@ class Cron:
 
         self._wait_for_running_jobs_task: asyncio.Task | None = None
         # Every wake source for the run loop's sleep feeds this one
-        # event: a shutdown (_stop_event mirrors its own set into it) and
+        # event: a shutdown (_stop_event mirrors its own set into it), the
+        # start of the DAG scheduler (DagScheduler._wake_loop), and
         # a reload request (signal_reload: SIGHUP, or the Windows
         # service's PARAMCHANGE), which wakes the sleep so the reload
         # happens now rather than at the next housekeeping minute; the
@@ -2874,7 +2876,7 @@ class Cron:
         self._job_api_tls_signature: dict[str, Any] | None = None
         # the durable DAG orchestrator; inert until `dags:` plus a state
         # backend are configured. Constructed here so every path has it.
-        self._dag = DagScheduler(self)
+        self._dag = DagScheduler(self, began)
         self._pools = PoolScheduler(self)
         # whether the last _sleep_interval() was shortened by a DAG wake;
         # read via _wakes_subminute. False until the first sleep, the safe
@@ -3126,10 +3128,10 @@ class Cron:
         sleep (tests set ``_stop_event`` directly, and it mirrors itself
         into the wake event), and a reload request
         (:meth:`signal_reload`) wakes it too, so the reload happens now
-        rather than up to a housekeeping minute later.  This runs on
-        every pass of the loop, idle ones included, so it stays a single
-        Event.wait: racing a waiter task per source doubled the cost of
-        an idle pass.
+        rather than up to a housekeeping minute later.  The start of the
+        DAG scheduler wakes it as well.  This runs on every pass of the
+        loop, idle ones included, so it stays a single Event.wait: racing
+        a waiter task per source doubled the cost of an idle pass.
         """
         try:
             await asyncio.wait_for(self._wake_event.wait(), sleep_interval)

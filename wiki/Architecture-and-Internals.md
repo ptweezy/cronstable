@@ -242,8 +242,8 @@ often.
 6. **Sleep until the next wake.** `_sleep_interval()` returns the smallest of
    the soonest job fire, the next housekeeping minute boundary
    (`next_sleep_interval()`), and the next DAG wake. The loop then waits on
-   `_wake_event` with that timeout, so a shutdown or a `SIGHUP` reload request
-   wakes it immediately.
+   `_wake_event` with that timeout, so a shutdown, a `SIGHUP` reload request, or
+   the start of the DAG scheduler wakes it immediately.
 
 `startup` is `True` only on the first iteration and is set to `False`
 immediately after the first `_service_slots`. This drives the `@reboot` startup
