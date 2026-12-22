@@ -721,8 +721,15 @@ def _install_default_executor(loop) -> None:
     cpu_count alone and takes no account of how many distinct subsystems share
     this one pool.
     """
+    import threading
     from concurrent.futures import ThreadPoolExecutor
 
+    if sys.version_info < (3, 14):
+        # Python 3.12 and 3.13 limit recursion in C by a count that assumes a
+        # large stack.  A worker thread that parses deeply nested JSON
+        # overflows the small default stack of musl or a BSD first, which
+        # kills the process.  8 MiB is the default on glibc.
+        threading.stack_size(8 << 20)
     loop.set_default_executor(
         ThreadPoolExecutor(
             max_workers=executor_workers(),

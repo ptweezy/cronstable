@@ -66,6 +66,9 @@
   doesn't import it. To remove it, run `pip uninstall orjson`.
 - An API or MCP response that holds a non-finite number gives it as `null`
   on every platform.
+- A deeply nested XCom list can't crash the daemon on Python 3.12 or 3.13,
+  whatever the system's default thread stack size. The mapped task that reads
+  the list gets an empty fan-out.
 
 ## 1.2.77
 

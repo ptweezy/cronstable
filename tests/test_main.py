@@ -847,6 +847,26 @@ def test_daemon_executor_is_sized_and_named():
     assert name.startswith(main.EXECUTOR_THREAD_PREFIX)
 
 
+def test_deep_json_in_an_executor_thread_does_not_kill_the_process():
+    # In a subprocess, because the failure is a stack overflow.  512 KiB is
+    # OpenBSD's default thread stack.
+    code = """
+import asyncio, threading
+from cronstable import _json, __main__ as main
+
+threading.stack_size(512 << 10)
+loop = asyncio.new_event_loop()
+main._install_default_executor(loop)
+for depth in (9_000, 200_000):
+    text = b"[" * depth + b"]" * depth
+    try:
+        loop.run_until_complete(loop.run_in_executor(None, _json.loads, text))
+    except _json.UnsupportedValue:
+        pass
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
 def test_run_and_shutdown_wiring(monkeypatch):
     # The daemon path: install shutdown handlers, drive cron.run() to
     # completion on the loop, then tear the handlers down in the finally.
