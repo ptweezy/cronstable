@@ -6582,7 +6582,7 @@ var qrcode = function() {
     radar: { items: [], sig: null },   // next-fire radar: [{name, t, c}] sorted by instant (+ render signature)
     week: { items: [], bounds: null, inputSig: null, dirty: false },  // week calendar: fires over the next 7 local days
     wallboard: false,          // TV kiosk mode active
-    heat: { cache: {}, loading: false },   // activity heatmap: name -> {at, runs:[{t,o}]}
+    heat: { cache: { __proto__: null }, loading: false },   // activity heatmap: name -> {at, runs:[{t,o}]}
     // schedule pressure: the daemon's /schedule/pressure + /duplicates
     // payloads, cached with a TTL (the fleet forecast only moves by the
     // minute, so per-poll refetching would be waste)
@@ -8702,7 +8702,7 @@ var qrcode = function() {
       if (r.status === 404) return false;
       if (r.ok) {
         const d = await r.json();
-        const cache = {};
+        const cache = { __proto__: null };
         for (const name of Object.keys(d.jobs || {})) cache[name] = { at: performance.now(), runs: (d.jobs[name] || []).map((x) => ({ t: x.started_at, o: x.outcome })) };
         state.heat.cache = cache;
       }
