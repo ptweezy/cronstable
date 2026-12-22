@@ -279,6 +279,35 @@ def test_open_panels_load_once_the_token_is_saved(browser, tmp_path):
             )
 
 
+def test_a_late_401_for_a_replaced_token_is_asked_again(browser, tmp_path):
+    # the page sends these without a token; each 401 arrives after the save
+    paths = ("/jobs", "/activity", "/schedule/pressure", "/schedule/duplicates")
+    parked = []
+    with e2e.Daemon(tmp_path, auth="full") as daemon:
+        daemon.run_and_wait("alpha-ok", e2e.FULL_TOKEN)
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            # no poll: only the requests already out can fill the page
+            prefs={"heat": True, "press": True, "pollMs": 0},
+            wait_rows=False,
+            before_goto=lambda page: parked.extend(
+                page.faults.hang(path) for path in paths
+            ),
+        ) as page:
+            _open(page, "modalWrap")
+            e2e.wait_until(lambda: all(parked), page)
+            page.fill("#tokenInput", e2e.FULL_TOKEN)
+            page.click("#tokenSave")
+            for path, routes in zip(paths, parked):
+                page.faults.clear(path)
+                routes[0].fallback()
+            page.wait_for_selector("#rows tr[data-job]")
+            page.wait_for_selector("#heatBody .heat-cell.act")
+            page.wait_for_selector("#pressBody .press-grid")
+            assert _open_overlays(page) == []
+
+
 def test_wrong_token_returns_to_the_required_modal(browser, tmp_path):
     with e2e.Daemon(tmp_path, auth="full") as daemon:
         with e2e.open_page(browser, daemon.url, wait_rows=False) as page:

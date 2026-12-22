@@ -6676,7 +6676,7 @@ var qrcode = function() {
   const API_TIMEOUT_MS = 20000;
   async function apiFetch(path, opts) {
     opts = opts || {};
-    opts.headers = authHeaders(opts.headers);
+    const extra = opts.headers;
     if (!opts.signal) {
       // The SSE tails pass their own signal and are exempt (a tail is
       // legitimately open-ended). The timer spans the body reads too (a
@@ -6686,7 +6686,13 @@ var qrcode = function() {
       opts.signal = ctl.signal;
       setTimeout(() => ctl.abort(), API_TIMEOUT_MS);
     }
-    const res = await fetch(path, opts);
+    let sent, res;
+    do {
+      sent = token();
+      opts.headers = authHeaders(extra);
+      res = await fetch(path, opts);
+      // a 401 for a token replaced meanwhile: ask again with the new one
+    } while (res.status === 401 && sent !== token());
     if (res.status === 401) { openModal({ required: true }); throw new Error("unauthorized"); }
     return res;
   }
