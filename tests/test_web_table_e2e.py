@@ -598,7 +598,10 @@ def _step(page, names, kept=(), rebuilt=()):
 def test_next_at_reconciles_across_a_minute_boundary(browser, tmp_path):
     with e2e.Daemon(tmp_path) as daemon:
         with e2e.open_page(
-            browser, daemon.url + "?perf=1", prefs={"pollMs": 0}
+            browser,
+            daemon.url + "?perf=1",
+            prefs={"pollMs": 0},
+            timezone_id="UTC",
         ) as page:
             result = page.evaluate(
                 """() => {
@@ -611,11 +614,13 @@ def test_next_at_reconciles_across_a_minute_boundary(browser, tmp_path):
                     state.fetchedAt = 1000;
                     const job = state.jobs[0];
                     job.running = false;
-                    job.scheduled_in = 3599.99;
+                    // The job fires at 12:59:59, then at 13:00:00. The
+                    // browser's clock is 10 ms behind the daemon's.
+                    job.scheduled_in = 3598.99;
                     perf.renderRows();
                     const before = document.querySelector('.col-nextat span')
                       .getAttribute('title');
-                    job.scheduled_in = 3600.01;
+                    job.scheduled_in = 3599.99;
                     perf.renderRowsDiff();
                     const after = document.querySelector('.col-nextat span')
                       .getAttribute('title');
@@ -636,7 +641,8 @@ def test_next_at_reconciles_across_a_minute_boundary(browser, tmp_path):
                   }
                 }"""
             )
-            assert result["before"] != result["after"]
+            assert result["before"] == "2026-03-07 12:59 browser time"
+            assert result["after"] == "2026-03-07 13:00 browser time"
             assert result["same"]
             assert result["later"] == result["after"]
 

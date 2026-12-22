@@ -18,6 +18,20 @@
   self-test, the access token prompt, the wallboard, the zen screensaver,
   and the Pair a device panel all open in that theme. The page's
   `color-scheme` metadata names the variant in use, light or dark.
+- The dashboard loads in a browser that blocks site storage. It starts with
+  the default settings, and a token that you enter or a setting that you
+  change lasts until you close or reload the page.
+- The dashboard's **Next at** column shows the minute that a job runs in,
+  even when the browser's clock is up to half a second behind the daemon's.
+- When you enter or change the access token, the dashboard's header shows
+  the daemon's version and job-set ID without a page reload.
+- When you enter or change the access token, the dashboard's open panels
+  load right away: **node resources**, **schedule load**, and the
+  **activity heatmap**.
+- If you left the **activity heatmap** open, it fills as soon as the
+  dashboard loads.
+- The **node resources** card and a job's **Resources** tab recover on
+  their own after a failed read, for example when the daemon restarts.
 - A job's `schedule` reads the `@reboot` nickname in any letter case and
   with whitespace around it, as `GET /schedule/preview` and the schedule
   preview in the web and terminal dashboards do. For example,

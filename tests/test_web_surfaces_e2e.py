@@ -732,6 +732,14 @@ def test_activity_heatmap_from_real_runs(browser, tmp_path):
             assert "0 / 2" in stats.replace("\n", " ")
 
 
+def test_a_heatmap_left_open_fills_with_the_first_jobs(browser, tmp_path):
+    with e2e.Daemon(tmp_path) as daemon:
+        daemon.run_and_wait("alpha-ok")
+        with e2e.open_page(browser, daemon.url, prefs={"heat": True}) as page:
+            # the wait ends before the heatmap's one-minute timer fires
+            page.wait_for_selector("#heatBody .heat-cell.act")
+
+
 # --------------------------------------------------------------------------
 # cluster card, swimlane, lease view
 # --------------------------------------------------------------------------
