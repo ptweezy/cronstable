@@ -2600,8 +2600,8 @@ jobs:
             $PIP install -r pyinstaller/build-requirements.txt
             $PIP install .                    # bakes the pinned version into cronstable/version.py
 
-            # Bundle uvloop: the pkg_add py3-uvloop already meets the floor
-            # and the cap.
+            # Bundle uvloop. On amd64, the pkg_add py3-uvloop already meets
+            # the floor and the cap. amd64v3 builds it from source.
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             # Bundle pynacl against the port libsodium.
             CFLAGS="-I/usr/local/include"
@@ -2671,7 +2671,7 @@ jobs:
             . .github/scripts/retry.sh
             # Keep libraries already installed as dependencies. The repository
             # can offer a newer version that conflicts with the installed one.
-            for package in python313 libsodium py313-psutil py313-multidict py313-yarl py313-propcache py313-aiohappyeyeballs py313-jinja2 py313-uvloop rust openssl gmake pkgconf libffi sqlite3 xz bzip2; do
+            for package in python313 libsodium py313-psutil py313-multidict py313-yarl py313-propcache py313-aiohappyeyeballs py313-jinja2 rust openssl gmake pkgconf libffi sqlite3 xz bzip2; do
               if ! /usr/sbin/pkg_info -qe "$package"; then
                 retry 5 /usr/sbin/pkg_add "$package"
               fi
@@ -2713,9 +2713,11 @@ jobs:
             $PIP install -r pyinstaller/build-requirements.txt
             $PIP install .                    # bakes the pinned version into cronstable/version.py
 
-            # pkgsrc provides uvloop above the floor and below the cap, so it is
-            # not a source build.
-            sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
+            # Bundle uvloop: always a source build here (see binaries). pkgsrc
+            # can offer a version above the cap, which pip can't remove. The
+            # libuv inside needs libkvm, which uvloop doesn't link on NetBSD.
+            LDFLAGS="$LDFLAGS -lkvm" \
+              sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             # Bundle pynacl against the pkgsrc libsodium.
             SODIUM_INSTALL=system \
               sh pyinstaller/install_extra.sh pynacl "@" soft "push extra not bundled"
