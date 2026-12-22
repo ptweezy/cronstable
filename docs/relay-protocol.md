@@ -85,8 +85,8 @@ bursts.
 | `device` | string | The platform push token (APNs device token), exactly as the device registered it at pairing time. Opaque to the daemon. The relay uses it to address the notification. |
 | `ciphertext` | string | The sealed alert, base64, sealed to the target device's public key under `suite`. At most 3800 characters (see [Size budget](#size-budget)). |
 | `suite` | string | The sealing suite used to produce the ciphertext, so neither the relay nor the app infers the algorithm from the payload length. Optional; defaults to `x25519`. See [Suites](#suites). |
-| `collapseId` | string | An opaque coalescing key: 32 lowercase hex characters (a truncated SHA-256 over the alert's identity fields, keyed with a per-installation secret salt the relay never sees). The same alert, reported again or by any node sharing the installation's device registry, produces the same id. Without the salt the id is not invertible even for guessable job names. Test alerts are the exception: each carries a fresh random id so a coalescing relay never drops one. |
-| `flapId` | string | Optional. The flap-suppression key: 32 lowercase hex characters, a keyed hash of the alert's flap identity. Every run of the same alert shares `flapId`, whereas `collapseId` identifies a single run. Omitted on test alerts and `approval_waiting` events. See [Flap identity](#flap-identity). |
+| `collapseId` | string | An opaque coalescing key: 32 lowercase hex characters (a truncated SHA-256 over the device's push token and the alert's identity fields, keyed with a per-installation secret salt the relay never sees). The same alert to the same device, reported again or by any node sharing the installation's device registry, produces the same id. Two devices get different ids for one alert. Without the salt the id is not invertible even for guessable job names. Test alerts are the exception: each carries a fresh random id so a coalescing relay never drops one. |
+| `flapId` | string | Optional. The flap-suppression key: 32 lowercase hex characters, a keyed hash of the device's push token and the alert's flap identity. On one device, every run of the same alert shares `flapId`, whereas `collapseId` identifies a single run. Omitted on test alerts and `approval_waiting` events. See [Flap identity](#flap-identity). |
 | `priority` | string | `time-sensitive` or `passive`. The relay maps it to the APNs interruption level: `time-sensitive` breaks through scheduled summaries, `passive` does not. |
 | `event` | bool | `true` when the alert is a daemon event (the `notify:` fan-out: DAG failures, approval gates, leadership and quorum changes), `false` for job, SLA, and test alerts. Routing metadata only. The event's content is inside the ciphertext. |
 
@@ -99,7 +99,7 @@ limits keyed on `device`).
 `collapseId` includes the run identifier when an alert has one, so a job that
 fails every minute produces a new `collapseId` on each run. `flapId`
 identifies the underlying alert source across runs. The daemon hashes the flap
-identity fields with the same per-installation salt as `collapseId` under a
+identity fields with the same salt and push token as `collapseId` under a
 separate hash domain, so the two IDs differ even when their input fields match:
 
 | Alert | Flap identity |
@@ -110,7 +110,7 @@ separate hash domain, so the two IDs differ even when their input fields match:
 | Other events | `event`, `name`, and `dag` |
 
 `flapId` omits the per-run fields (`run_id` and `run_key`), so repeated
-failures of the same job share one `flapId`:
+failures of the same job share one `flapId` on each device:
 
 - `kind` keeps a job's successes and failures apart. A job that pushes on
   every success spends its own flap budget and leaves its failures' budget
@@ -493,15 +493,21 @@ transaction once per push token, so the relay clears the device.
   lines, and event details exist only inside the sealed payload, which only
   the target device's private key (generated on the phone and never leaving
   it) can open.
-- `collapseId` and `flapId` are truncated, keyed SHA-256 hashes of the alert's
-  identity fields, using a per-installation salt stored beside the device
-  registry and never sent to the relay. Identity fields are low entropy (a
-  `flapId` leaves out the run, and on a stateless install a `collapseId`'s
-  fields reduce to alert kind plus job name), so an unkeyed hash would let a
-  relay recover job names from a precomputed wordlist. The salt prevents that
-  lookup. A shared `flapId` tells the relay that two alerts come from the same
-  source, which flap suppression requires, without revealing what that source
-  is.
+- `collapseId` and `flapId` are truncated, keyed SHA-256 hashes of the
+  device's push token and the alert's identity fields, using a
+  per-installation salt stored beside the device registry and never sent to
+  the relay. Identity fields are low entropy (a `flapId` leaves out the run,
+  and on a stateless install a `collapseId`'s fields reduce to alert kind plus
+  job name), so an unkeyed hash would let a relay recover job names from a
+  precomputed wordlist. The salt prevents that lookup. A shared `flapId` tells
+  the relay that two alerts to one device come from the same source, which
+  flap suppression requires, without revealing what that source is.
+- The devices of one installation get unrelated `collapseId` and `flapId`
+  values for the same alert, and a device gets new values when its push token
+  rotates, so neither ID links devices. The relay also sees the source
+  address, arrival time, and size of each request, and the daemon posts an
+  alert to all of its devices at once. A relay that correlates those can infer
+  that devices share an installation.
 - Sealing is anonymous-sender under every suite: a fresh ephemeral sender
   key per message under `x25519`, a fresh encapsulation per message under
   `xwing`, so the daemon holds no long-lived sending secret worth stealing.

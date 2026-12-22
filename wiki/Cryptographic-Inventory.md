@@ -83,9 +83,10 @@ defines each construction.
 | `x25519` | libsodium sealed box: X25519 and XSalsa20-Poly1305 | PyNaCl |
 | `xwing` | X-Wing: ML-KEM-768 and X25519, sealed with HPKE | `cryptography` |
 
-The relay sees up to two identifiers for each alert, `collapseId` and
-`flapId`. Each is the first 32 hex characters of a SHA-256 digest over a salt
-and the alert's identity. The salt is 128 bits from the operating system.
+The relay sees up to two identifiers for each alert to a device, `collapseId`
+and `flapId`. Each is the first 32 hex characters of a SHA-256 digest over a
+salt, the device's push token, and the alert's identity. The salt is 128 bits
+from the operating system.
 
 A device key's fingerprint, which an operator compares against the one the
 app shows, is the first 12 hex characters of the SHA-256 digest of the key.

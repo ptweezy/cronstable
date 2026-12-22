@@ -12995,8 +12995,8 @@ def bench_push_fanout():
     """One failure alert from the reporter's entry point to the relay
     boundary, for a household of eight phones.
 
-    Per alert: the registry freshness check, the payload build, the
-    coalescing id, a client session, and per device a private copy of the
+    Per alert: the registry freshness check, the payload build, a client
+    session, and per device the two relay ids and a private copy of the
     payload fitted to that device's suite and sealed to its key.  The
     POST to the relay is replaced with a stub, so the region stops at the
     network.  The sealing is the same work push.seal_500 times; what this

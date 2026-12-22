@@ -1989,9 +1989,43 @@ async def test_collapse_id_comes_from_the_persistent_salt(tmp_path):
             (tmp_path / "devices.json").read_text(encoding="utf-8")
         )
         opened = _open_sealed(private, first["ciphertext"])
-        assert first["collapseId"] == push.collapse_id(
-            opened, doc["collapseSalt"]
+        salt = push.device_salt(doc["collapseSalt"], "tok-abcdef")
+        assert first["collapseId"] == push.collapse_id(opened, salt)
+
+
+@requires_pynacl
+async def test_send_report_ids_differ_per_device(tmp_path):
+    # Ids that matched across devices would tell the relay which devices
+    # share an installation.  A second service over the registry (a
+    # restart, or another node) posts the same ids to each device.
+    _, public_b64 = _device_keypair()
+    async with _RelayServer() as relay:
+        service, _ = await _paired_service(tmp_path, relay.url, public_b64)
+        await _pair_extra(service, 0)
+        twin = _service(
+            push.FileDeviceStore(str(tmp_path / "devices.json")), relay.url
         )
+        for sender in (service, twin):
+            await sender.send_report(_FakeJobCtx(), False, {"enabled": True})
+    ids: dict[str, set[str]] = {}
+    for body in relay.requests:
+        ids.setdefault(body["device"], set()).update(
+            (body["collapseId"], body["flapId"])
+        )
+    first, second = ids.values()
+    assert len(first) == len(second) == 2
+    assert first.isdisjoint(second)
+
+
+def test_device_salt_follows_the_push_token():
+    salt = push.device_salt("secret", "ab12")
+    assert salt == push.device_salt("secret", "AB12")
+    assert salt != push.device_salt("secret", "ab13")
+    assert salt != push.device_salt("other", "ab12")
+    # A damaged record gets an id too.
+    for token in (None, 7, "\ud800"):
+        own = push.device_salt("secret", token)
+        assert len(push.collapse_id({"kind": "failure"}, own)) == 32
 
 
 @requires_pynacl
@@ -2021,7 +2055,8 @@ async def test_send_report_posts_a_flap_id_shared_across_runs(tmp_path):
     assert recovered["flapId"] != first["flapId"]
     doc = json.loads((tmp_path / "devices.json").read_text(encoding="utf-8"))
     opened = _open_sealed(private, first["ciphertext"])
-    assert first["flapId"] == push.flap_id(opened, doc["collapseSalt"])
+    salt = push.device_salt(doc["collapseSalt"], "tok-abcdef")
+    assert first["flapId"] == push.flap_id(opened, salt)
 
 
 @requires_pynacl
@@ -2057,7 +2092,7 @@ async def test_send_report_keys_flap_ids_on_the_node_name(tmp_path):
             )
     from_a, from_b, standalone, unnamed = relay.requests
     doc = json.loads((tmp_path / "devices.json").read_text(encoding="utf-8"))
-    salt = doc["collapseSalt"]
+    salt = push.device_salt(doc["collapseSalt"], "tok-abcdef")
     opened = [_open_sealed(private, r["ciphertext"]) for r in relay.requests]
     assert {o["host"] for o in opened} == {"cronstable"}
     assert len({r["collapseId"] for r in relay.requests}) == 1
@@ -3574,7 +3609,7 @@ async def test_start_stop_push_reads_the_node_name_at_send_time(tmp_path):
             await cron.start_stop_push(None)
     standalone, on_a, on_b = relay.requests
     doc = json.loads((tmp_path / "devices.json").read_text(encoding="utf-8"))
-    salt = doc["collapseSalt"]
+    salt = push.device_salt(doc["collapseSalt"], "tok-abcdef")
     opened = _open_sealed(private, standalone["ciphertext"])
     assert opened["host"] == "cronstable"
     assert standalone["flapId"] == push.flap_id(opened, salt)

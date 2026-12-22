@@ -930,6 +930,20 @@ def _keyed_id(ident: dict[str, Any], salt: str, domain: bytes) -> str:
     return hashlib.sha256(keyed).hexdigest()[:32]
 
 
+def device_salt(salt: str, push_token: Any) -> str:
+    """The installation ``salt`` bound to one device's push token.
+
+    Under the bare salt, an alert's ids would match on every device it
+    goes to and tell the relay which devices share an installation.  The
+    relay already knows a device by its token, so the token adds nothing
+    to link by: a rotated token gets unrelated ids, where a public key or
+    a record id would carry over, and two records of one phone still
+    coalesce.  The relay ignores a token's letter case, hence the
+    lowercase.
+    """
+    return json.dumps([salt, str(push_token).lower()])
+
+
 def collapse_id(payload: dict[str, Any], salt: str) -> str:
     """An opaque coalescing key for the relay: same alert, same id.
 
@@ -939,12 +953,13 @@ def collapse_id(payload: dict[str, Any], salt: str) -> str:
     alert has one: ``run_id`` (job runs, DAG events) and ``run_key``
     (DAG events) are identity fields, so each run of a job that fails in
     a loop arrives under a fresh id.  Flap suppression across runs keys
-    on :func:`flap_id` instead.  ``salt`` is the per-installation
-    secret kept beside the device registry (see ``ensure_salt`` on the
-    stores): without it the identity fields are low-entropy (on a
+    on :func:`flap_id` instead.  ``salt`` is the device's own, which
+    :func:`device_salt` derives from the per-installation secret kept
+    beside the device registry (see ``ensure_salt`` on the stores).
+    Without that secret the identity fields are low-entropy (on a
     stateless install ``run_id`` is absent, leaving only kind + name),
     and a relay could recover job names from a precomputed wordlist.
-    The salt is shared by every node using the registry, so cross-node
+    Every node using the registry shares the secret, so cross-node
     coalescing still works; it is never sent to the relay.
     """
     ident = {
@@ -1014,10 +1029,9 @@ def flap_id(
       covers both directions under one event name, and its ``role``
       and ``leader`` fields stay out of the key.
 
-    The hash takes the same per-installation salt as
-    :func:`collapse_id`, under its own domain, so the two ids differ
-    even where the identities match (a quorum loss, a leadership
-    change).
+    The hash takes the same salt as :func:`collapse_id`, under its own
+    domain, so the two ids differ even where the identities match (a
+    quorum loss, a leadership change).
     """
     kind = payload.get("kind")
     if kind == "event" and payload.get("event") == "approval_waiting":
@@ -1894,20 +1908,10 @@ class PushService:
         # `run_id`, which collapse_id hashes as an identity field, so
         # deriving the id from the trimmed payload made a long alert
         # coalesce under a different id than the same alert reported by a
-        # node whose copy happened to fit.  Per-device fitting would have
-        # widened that into one id per suite; taking the id from the
-        # untrimmed payload removes the coupling entirely.  The flap id
-        # comes from the same untrimmed payload, so fitting touches
-        # neither id.
+        # node whose copy happened to fit.  The flap id comes from the
+        # same untrimmed payload, so fitting touches neither id.
         salt = self._collapse_salt or self._local_salt
-        coalesce = collapse or collapse_id(payload, salt)
-        # A caller that picks its own collapse id is sending a one-off
-        # (the test alert), and a one-off has no flap identity.  Keyed on
-        # the test alert's constant kind and name, a flap key would let
-        # the relay start suppressing a run of test sends, the one alert
-        # that has to arrive every time.
         node = self._node() if self._node is not None else None
-        flap = None if collapse else flap_id(payload, salt, node)
         is_event = payload.get("kind") == "event"
         targets = [only] if only else list(self._devices.values())
 
@@ -1915,6 +1919,26 @@ class PushService:
         # this is the first of the two places that actually talk to the relay,
         # and reaching it means an alert is already being sent.
         import aiohttp
+
+        async def send(
+            session: aiohttp.ClientSession, device: dict[str, Any]
+        ) -> dict[str, Any]:
+            own = device_salt(salt, device.get("pushToken"))
+            return await self._send_to_device(
+                session,
+                device,
+                payload,
+                collapse or collapse_id(payload, own),
+                priority,
+                is_event,
+                # A caller that picks its own collapse id is sending a
+                # one-off (the test alert), and a one-off has no flap
+                # identity.  Keyed on the test alert's constant kind and
+                # name, a flap key would let the relay start suppressing a
+                # run of test sends, the one alert that has to arrive
+                # every time.
+                flap=None if collapse else flap_id(payload, own, node),
+            )
 
         timeout = aiohttp.ClientTimeout(total=self.relay_timeout)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1928,18 +1952,7 @@ class PushService:
             # Fanned out, a dead relay costs one timeout no matter how
             # many devices are paired.
             outcomes = await asyncio.gather(
-                *(
-                    self._send_to_device(
-                        session,
-                        device,
-                        payload,
-                        coalesce,
-                        priority,
-                        is_event,
-                        flap=flap,
-                    )
-                    for device in targets
-                ),
+                *(send(session, device) for device in targets),
                 return_exceptions=True,
             )
         results = []

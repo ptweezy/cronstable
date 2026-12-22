@@ -49,6 +49,14 @@
 - `cronstable explain` exits `1` for an expression that cronstable rejects
   and for an unknown time zone, with the reason on stderr. Lint findings
   leave the exit status at `0`.
+- Each paired device gets a `collapseId` and a `flapId` of its own for an
+  alert, so a relay can't tell from them that two devices belong to one
+  installation. The ids cover the device's push token, and every node that
+  shares the device registry derives the same ids for a device.
+- Upgrade every node of a cluster together. While 1.2.78 runs beside an
+  earlier version, an alert that nodes of both versions report can reach a
+  device twice. A job that the relay is suppressing for flapping starts a
+  new flap budget after the upgrade.
 
 ## 1.2.77
 

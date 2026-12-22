@@ -384,8 +384,8 @@ The registry has two homes, and exactly one is in effect:
 Both homes also hold the installation's collapse salt: the `collapseSalt`
 key in `devicesFile`, or a `pushmeta` document in the state store. It is the
 secret that keys the coalescing hash sent to the relay, created on first
-use. Every node sharing a registry derives the same hash for the same alert,
-and the relay never sees the salt itself.
+use. Every node sharing a registry derives the same hash for the same alert
+to the same device, and the relay never sees the salt itself.
 
 The reporting path reads an in-memory mirror of the registry, refreshed at
 most every 60 seconds, so a slow or briefly unavailable store can never
@@ -482,6 +482,8 @@ nodes that share a hostname keep separate hashes as long as their
 `nodeName`s differ. An approval gate carries no flap-suppression hash,
 because the daemon announces each gate only once. The per-installation
 salt keys both hashes, so they stay opaque even for guessable job names.
+Both also cover the device's push token, so the devices of one installation
+get unrelated hashes for the same alert.
 The relay forwards to APNs with `mutable-content` set so the app decrypts
 and renders the notification on the device.
 
