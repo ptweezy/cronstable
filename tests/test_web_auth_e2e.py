@@ -308,6 +308,37 @@ def test_a_late_401_for_a_replaced_token_is_asked_again(browser, tmp_path):
             assert _open_overlays(page) == []
 
 
+def test_a_canceled_token_prompt_stays_closed(browser, tmp_path):
+    busy = e2e.job("busy", "sleep 60", monitorResources=True)
+    path = r"/(jobs/busy/resources|node/history)"
+    with e2e.Daemon(tmp_path, auth="full", jobs=[busy]) as daemon:
+        daemon.api("POST", "/jobs/busy/start", e2e.FULL_TOKEN)
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            token=e2e.FULL_TOKEN,
+            # no poll: only the open panels could ask again
+            prefs={"pollMs": 0},
+            before_goto=lambda page: page.clock.install(),
+        ) as page:
+            page.faults.status(path, 401)
+            page.click('#rows [data-logs="busy"]')
+            page.click('#dTabs button[data-tab="resources"]')
+            _open(page, "modalWrap")
+            page.click("#tokenCancel")
+            _click(page, "#nodeMeter")
+            _open(page, "modalWrap")
+            page.click("#tokenCancel")
+            page.clock.fast_forward(10000)
+            page.wait_for_timeout(500)
+            assert _open_overlays(page) == []
+            page.faults.clear(path)
+            _click(page, "#authBtn")
+            page.click("#tokenSave")
+            page.wait_for_selector("#resCharts svg")
+            page.wait_for_selector("#nodeCardBody svg")
+
+
 def test_wrong_token_returns_to_the_required_modal(browser, tmp_path):
     with e2e.Daemon(tmp_path, auth="full") as daemon:
         with e2e.open_page(browser, daemon.url, wait_rows=False) as page:

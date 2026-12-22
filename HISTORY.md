@@ -26,9 +26,9 @@
 - When you enter or change the access token, the dashboard's header shows
   the daemon's version and job-set ID without a page reload.
 - When you enter or change the access token, the dashboard's open panels
-  load right away: **node resources**, **schedule load**, and the
-  **activity heatmap**. A request that still carries the old token doesn't
-  reopen the token prompt.
+  load right away: **node resources**, **schedule load**, the **activity
+  heatmap**, and a job's **Resources** tab. A request that still carries the
+  old token doesn't reopen the token prompt.
 - If you left the **activity heatmap** open, it fills as soon as the
   dashboard loads.
 - The **node resources** card and a job's **Resources** tab recover on
