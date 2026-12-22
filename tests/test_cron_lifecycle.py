@@ -319,6 +319,8 @@ async def test_execution_timeout(tracing_running_job, monkeypatch, spawn_delay):
     ]
     assert completed_jobs[1].retcode == -100
     assert completed_jobs[1].stdout == "starting...\n"
+    # A killed process closes its output before its exit is complete.
+    await completed_jobs[1].proc.wait()
 
 
 @pytest.mark.parametrize("policy", ["Allow", "Forbid", "Replace"])
