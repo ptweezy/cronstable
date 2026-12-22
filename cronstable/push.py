@@ -1990,7 +1990,7 @@ class PushService:
                                 type(outcome).__name__, outcome
                             ),
                             self.relay_url,
-                        ),
+                        )[:512],
                     }
                 )
             else:
@@ -2114,14 +2114,24 @@ class PushService:
                     ).format(resp.status)
                 if resp.status >= 400:
                     # Body text only; the URL stays out of logs (webhook
-                    # reporter convention).
-                    outcome["error"] = "relay HTTP {}: {}".format(
-                        resp.status, (await resp.text())[:512]
+                    # reporter convention).  The relay is untrusted, so only
+                    # the start of the body, quoted to stay on one log line.
+                    start = b""
+                    while chunk := await resp.content.read(2048 - len(start)):
+                        start += chunk
+                    outcome["error"] = "relay HTTP {}: {!r}".format(
+                        resp.status, start.decode("utf-8", "replace")[:512]
                     )
+        except aiohttp.ServerDisconnectedError:
+            # Its text would be every header that arrived, up to 1 MB of
+            # them, and take ten times that to format.
+            outcome["error"] = "relay unreachable: Server disconnected"
         except (TimeoutError, aiohttp.ClientError) as exc:
+            # A timeout has no text, and a parser error quotes the reply.
             outcome["error"] = _redact_userinfo_in(
-                "relay unreachable: {}".format(exc), self.relay_url
-            )
+                "relay unreachable: {}".format(str(exc) or type(exc).__name__),
+                self.relay_url,
+            )[:512]
 
 
 def _relay_caps_below_ours(

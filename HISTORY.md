@@ -66,6 +66,9 @@
   one could post an alert to a service that only the daemon can reach. If
   `push.relay.url` names an address that redirects, set it to the relay's
   final address before you upgrade.
+- The daemon keeps only the start of an error reply from the push relay, so
+  a relay can't use up the daemon's memory or fill its log with a large one.
+  The log quotes the reply, so a relay can't write log lines of its own.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities

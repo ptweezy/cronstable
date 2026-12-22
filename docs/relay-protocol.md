@@ -252,7 +252,7 @@ outdated. The alert still reaches the phone with fewer log lines.
 | --- | --- | --- |
 | 2xx | Accepted. The relay has taken responsibility for forwarding, or has folded the alert into a digest (see [Digests](#digests)). | Success. |
 | 3xx | A redirect, such as a proxy's from `http` to `https`. | Not followed. Logged per device; no retry. |
-| 429 | Too many requests: an edge limiter is refusing the client's address (the response carries `Retry-After`), or APNs is throttling notifications to the device (the body carries APNs's `reason`, with no `Retry-After`). | Logged per device (up to 512 bytes of the response body); no retry. |
+| 429 | Too many requests: an edge limiter is refusing the client's address (the response carries `Retry-After`), or APNs is throttling notifications to the device (the body carries APNs's `reason`, with no `Retry-After`). | Logged per device (the first 512 characters of the response body); no retry. |
 | Other 4xx | Rejected (malformed body, unknown or unroutable device token). | Logged per device; no retry. |
 | 5xx | Relay-side failure. | Logged per device; no retry. |
 

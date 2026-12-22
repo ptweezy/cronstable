@@ -264,17 +264,23 @@ class _RedirectRelayServer(_RelayServer):
         )
 
 
-class _UndecodableRelayServer(_RelayServer):
-    """A relay whose error body is not the utf-8 its header claims."""
+class _EndlessErrorRelayServer(_RelayServer):
+    """A relay whose error page starts, isn't UTF-8, and never ends."""
 
-    async def _handle(self, request: web.Request) -> web.Response:
-        self.requests.append(await request.json())
-        return web.Response(
-            body=b"\xff\xfe\xfd",
-            status=500,
-            content_type="text/plain",
-            charset="utf-8",
-        )
+    def __init__(self) -> None:
+        super().__init__(500)
+        self._over = asyncio.Event()
+
+    async def __aexit__(self, *exc) -> None:
+        self._over.set()
+        await super().__aexit__(*exc)
+
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(status=self.status)
+        await response.prepare(request)
+        await response.write(b"\xff\n" + b"x" * 4096)
+        await self._over.wait()
+        return response
 
 
 def _service(store, relay_url="http://127.0.0.1:1/unused") -> push.PushService:
@@ -2267,6 +2273,53 @@ async def test_a_redirect_from_the_relay_is_a_failed_delivery(
 
 
 @requires_pynacl
+async def test_only_the_start_of_an_error_page_is_read(tmp_path):
+    # The relay picks the size of the page, and a small compressed one can
+    # unpack to more than the daemon's memory.
+    _, public_b64 = _device_keypair()
+    async with _EndlessErrorRelayServer() as relay:
+        service, _ = await _paired_service(tmp_path, relay.url, public_b64)
+        (outcome,) = await service._send_payload(
+            _alert_over_the_floor(), priority="time-sensitive"
+        )
+    # Quoted, so that the text can't start a log line of its own.
+    page = "\ufffd\n" + "x" * 510
+    assert outcome["error"] == "relay HTTP 500: {!r}".format(page)
+
+
+@requires_pynacl
+@pytest.mark.parametrize(
+    "reply, reason",
+    [
+        # aiohttp puts all the headers that arrived into its error...
+        (b"HTTP/1.1 500 x\r\nX-A: words\r\n", "Server disconnected"),
+        # ...and quotes a line that it can't parse.
+        (b"words " * 200 + b"\r\n\r\n", "400, message="),
+        (b"", "TimeoutError"),
+    ],
+    ids=["cut-off", "not-http", "silence"],
+)
+async def test_a_failed_request_gives_a_short_reason(tmp_path, reply, reason):
+    async def answer(reader, writer):
+        await reader.readuntil(b"}")  # the end of the request
+        writer.write(reply)
+        if not reply:
+            await reader.read()  # until the daemon gives up
+        writer.close()
+
+    _, public_b64 = _device_keypair()
+    async with await asyncio.start_server(answer, "127.0.0.1", 0) as relay:
+        url = "http://127.0.0.1:{}/".format(relay.sockets[0].getsockname()[1])
+        service, _ = await _paired_service(tmp_path, url, public_b64)
+        service.relay_timeout = 5.0 if reply else 0.2
+        (outcome,) = await service._send_payload(
+            _alert_over_the_floor(), priority="time-sensitive"
+        )
+    assert outcome["error"].startswith("relay unreachable: " + reason)
+    assert len(outcome["error"]) <= 512
+
+
+@requires_pynacl
 async def test_send_does_not_refit_for_a_400_that_is_not_about_size(tmp_path):
     # Any other 400 (a malformed token, a bad collapse id) is final: a
     # second post fitted smaller would change nothing.
@@ -2562,16 +2615,24 @@ async def test_relay_fanout_is_concurrent(tmp_path):
 
 
 @requires_pynacl
-async def test_unexpected_error_stays_one_device_s_problem(tmp_path, caplog):
+async def test_unexpected_error_stays_one_device_s_problem(
+    tmp_path, caplog, monkeypatch
+):
     # Concurrency must not weaken the per-device isolation this module
     # promises. A leg that raises something the send path does not model
-    # (here the relay's error body is not the utf-8 it claims, so reading
-    # it raises UnicodeDecodeError) has to become that device's outcome;
-    # under gather an escapee would cancel the siblings still in flight.
+    # has to become that device's outcome; under gather an escapee would
+    # cancel the siblings still in flight.
     _, public_b64 = _device_keypair()
-    async with _UndecodableRelayServer() as relay:
+    async with _RelayServer() as relay:
         service, _ = await _paired_service(tmp_path, relay.url, public_b64)
         await _pair_extra(service, 0)
+        post = service._post_envelope
+
+        async def post_then_raise(*args):
+            await post(*args)
+            raise RuntimeError("unmodeled")
+
+        monkeypatch.setattr(service, "_post_envelope", post_then_raise)
         await service.send_report(_FakeJobCtx(), False, {"enabled": True})
         assert len(relay.requests) == 2  # neither device was cancelled
     failures = [
@@ -2580,7 +2641,7 @@ async def test_unexpected_error_stays_one_device_s_problem(tmp_path, caplog):
         if "delivery to device" in r.getMessage()
     ]
     assert len(failures) == 2
-    assert all("unexpected UnicodeDecodeError" in m for m in failures)
+    assert all("unexpected RuntimeError" in m for m in failures)
 
 
 @requires_pynacl
