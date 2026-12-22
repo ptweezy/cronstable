@@ -100,6 +100,13 @@
   such as `cronstable artifact`, `cronstable state`, and
   `cronstable secret`, when cronstable relaunches it at startup. So can a
   job whose retry is overdue at startup.
+- A webhook report doesn't follow a redirect, and the log shows an error. If
+  `webhook.url` names an address that only redirects, for example from `http`
+  to `https` or to the same path with a slash at the end, set it to the final
+  address before you upgrade. A server that accepts a report and then
+  redirects, such as a Google Apps Script web app, still gets it. The daemon
+  keeps only the start of an error page from the webhook's server, and the
+  log quotes it without the longer parts of the URL, such as a token.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities

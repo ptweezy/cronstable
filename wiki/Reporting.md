@@ -450,12 +450,19 @@ always produces valid JSON:
 
 Notes on behavior:
 
+- A redirect isn't followed, because the receiver could use one to reach a
+  service that only the daemon can reach. It's logged at `ERROR` level. If
+  `url` names an address that only redirects, for example from `http` to
+  `https` or to the same path with a slash at the end, set it to the final
+  address. A receiver that accepts a report and then redirects, such as a
+  Google Apps Script web app, still gets it.
 - A response status of 400 or above is logged at `ERROR` level, with up to
-  1 KiB of the response text. As with all reporters, it neither fails the job
-  nor blocks the other reporters. The report dispatcher logs connection errors
-  and timeouts the same way.
-- The webhook URL is never written to the logs, in either the success or the
-  error path.
+  1 KiB of the response text, quoted. As with all reporters, it neither fails
+  the job nor blocks the other reporters. The report dispatcher logs
+  connection errors and timeouts the same way.
+- The webhook URL is never written to the logs. In the quoted response text,
+  `<redacted>` replaces the URL and each run of eight or more letters, digits,
+  `.`, `_`, `~`, and `-` in its path or query.
 
 Slack (or Mattermost/Teams) failure notification:
 

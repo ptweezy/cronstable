@@ -7,6 +7,7 @@ import itertools
 import logging
 import ntpath
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -28,7 +29,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
 )
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from cronstable import limits, platform, push
 from cronstable.config import (
@@ -1337,7 +1338,33 @@ def _scrub_url_in(text: str, url: str) -> str:
             escaped = html.escape(needle, quote=False)
             if escaped != needle:
                 out = out.replace(escaped, "<redacted>")
+    # A receiver can also quote one part, or spell what separates the parts
+    # in another way.  Longest first, because one part can hold another.
+    words = re.findall(r"[\w.~-]{8,}", unquote(target), re.ASCII)
+    for word in sorted(words, key=len, reverse=True):
+        out = out.replace(word, "<redacted>")
     return out
+
+
+async def _start_of_page(resp: Any, url: str) -> str:
+    """Up to 1,024 characters of an error page, without the webhook URL.
+
+    The receiver picks the size and the charset of the page.  Only its start
+    is read, and it counts as UTF-8 if the charset is missing or unusable.
+    """
+    page = bytearray()
+    while chunk := await resp.content.read(8192 - len(page)):
+        page += chunk
+    try:
+        text = page.decode(resp.get_encoding(), "replace")
+    except (RuntimeError, LookupError, UnicodeError):  # Runtime: no charset
+        text = page.decode("utf-8", "replace")
+    # Scrubbed BEFORE the slice, which could cut the URL in half and leave a
+    # prefix of the token behind.  The read can do the same at the end.
+    text = _scrub_url_in(text, url)
+    if len(page) == 8192:
+        text = text[: -len(html.escape(url))]
+    return text[:1024]
 
 
 #: How long an idle webhook connection is kept pooled.  aiohttp's default
@@ -1501,24 +1528,28 @@ class WebhookReporter(Reporter):
                     url,
                     data=data,
                     headers=headers,
+                    # The receiver could steer a redirected request into a
+                    # service that only the daemon can reach.
+                    allow_redirects=False,
                 ) as resp:
-                    if resp.status >= 400:
-                        # never log the URL: webhook URLs embed a secret
-                        # token.  The body is scrubbed for it too, and
-                        # BEFORE the slice, which could cut a needle in
-                        # half and leave a prefix of the token behind.
-                        # errors="replace": a body that does not match
-                        # its declared charset must not raise out of a
-                        # request that COMPLETED and cost this line its
-                        # status code.
+                    if 300 <= resp.status < 400:
                         logger.error(
                             "webhook reporter of job %s: server returned"
-                            " HTTP %s: %s",
+                            " HTTP %s: a redirect isn't followed, so the"
+                            " report may be lost; if webhook.url only"
+                            " redirects, set it to the final address",
                             job.config.name,
                             resp.status,
-                            _scrub_url_in(
-                                await resp.text(errors="replace"), url
-                            )[:1024],
+                        )
+                    elif resp.status >= 400:
+                        # never log the URL: webhook URLs embed a secret
+                        # token.  %r keeps the page on one log line.
+                        logger.error(
+                            "webhook reporter of job %s: server returned"
+                            " HTTP %s: %r",
+                            job.config.name,
+                            resp.status,
+                            await _start_of_page(resp, url),
                         )
                     else:
                         logger.debug(

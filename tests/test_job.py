@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import gc
+import html
 import logging
 import os
 import signal
@@ -1064,11 +1065,12 @@ def _webhook_setup(url_yaml: str, extra: str = "", **job_over):
 class _WebhookServer:
     """A local aiohttp server capturing every request the reporter makes."""
 
-    def __init__(self, status: int = 200) -> None:
+    def __init__(self, status: int = 200, headers=None) -> None:
         from aiohttp import web
 
         self.requests = []
         self.status = status
+        self.headers = headers
         app = web.Application()
         app.router.add_route("*", "/hook", self._handler)
         self._app = app
@@ -1087,7 +1089,9 @@ class _WebhookServer:
                 "peer": request.transport.get_extra_info("peername"),
             }
         )
-        return web.Response(status=self.status, text="a response body")
+        return web.Response(
+            status=self.status, text="a response body", headers=self.headers
+        )
 
     async def __aenter__(self) -> str:
         from aiohttp.test_utils import TestServer
@@ -1190,6 +1194,15 @@ def test_scrub_url_in():
     assert "s3cr3tTOKEN" not in scrub(
         "bad target /hook?a=1&amp;token=s3cr3tTOKEN", q_url
     )
+    # a page can also quote one part, or escape what separates the parts
+    assert scrub("bad token s3cr3tTOKEN", url) == "bad token <redacted>"
+    assert "s3cr3tTOKEN" not in scrub("T0\\/B0\\/s3cr3tTOKEN", url)
+    # aiohttp sends the "%2F" of a query as "/"; only long parts are left out
+    s_url = "https://hooks.example/hook?sig=s3cr3ts%2Fs1gnatur"
+    assert scrub("bad s3cr3ts/s1gnatur", s_url) == "bad s3cr3ts/<redacted>"
+    # the token can hold another part of the path
+    w_url = "https://hooks.example/webhooks/my-webhooks-s3cr3t"
+    assert scrub("no my-webhooks-s3cr3t", w_url) == "no <redacted>"
     # a root-path webhook must not turn every slash into a redaction
     assert scrub("a/b/c not found", "https://hooks.example/") == (
         "a/b/c not found"
@@ -1207,6 +1220,9 @@ async def test_report_webhook_error_body_cannot_echo_the_secret_url(caplog):
     from aiohttp.test_utils import TestServer
 
     secret_path = "/services/T00000/B00000/s3cr3tTOKEN"
+    # The second copy crosses the 1,024 characters that the log shows.
+    page = "<pre>Cannot POST {0}</pre>".format(secret_path)
+    page = page.ljust(990, ".") + secret_path + "." * 99
 
     async def echoing(request):
         # The echoed target is the local constant, not request.path.  The
@@ -1216,7 +1232,7 @@ async def test_report_webhook_error_body_cannot_echo_the_secret_url(caplog):
         # job is to put the secret path into a response body.
         return aioweb.Response(
             status=404,
-            text="<pre>Cannot POST {}</pre>".format(secret_path),
+            text=page,
             content_type="text/html",
         )
 
@@ -1233,12 +1249,28 @@ async def test_report_webhook_error_body_cannot_echo_the_secret_url(caplog):
             )
     finally:
         await server.close()
-    assert "server returned HTTP 404" in caplog.text
-    assert "s3cr3tTOKEN" not in caplog.text
-    assert "<redacted>" in caplog.text
+    assert caplog.messages == [
+        "webhook reporter of job test: server returned HTTP 404: {!r}".format(
+            page.replace(secret_path, "<redacted>")[:1024]
+        )
+    ]
 
 
-async def test_report_webhook_undecodable_error_body_keeps_the_status(caplog):
+@pytest.mark.parametrize(
+    "encoding, content_type",
+    [
+        ("latin-1", "text/plain; charset=utf-8"),
+        ("utf-16", "text/plain; charset=utf-16"),
+        ("latin-1", "text/plain"),
+        ("latin-1", "text/plain; charset=no-such"),
+        # Python knows these two, but can't decode a page with them.
+        ("latin-1", "text/plain; charset=hex"),
+        ("latin-1", "text/plain; charset=idna"),
+    ],
+)
+async def test_report_webhook_undecodable_error_body_keeps_the_status(
+    encoding, content_type, caplog
+):
     # A receiver whose error page does not match its own declared charset
     # (a latin-1 gateway page labelled utf-8) made aiohttp's strict
     # resp.text() raise UnicodeDecodeError.  That is NOT a ClientError,
@@ -1255,9 +1287,9 @@ async def test_report_webhook_undecodable_error_body_keeps_the_status(caplog):
         return aioweb.Response(
             status=500,
             body="rejected: caf\xe9 at {}".format(request.path).encode(
-                "latin-1"
+                encoding
             ),
-            headers={"Content-Type": "text/plain; charset=utf-8"},
+            headers={"Content-Type": content_type},
         )
 
     app = aioweb.Application()
@@ -1273,14 +1305,13 @@ async def test_report_webhook_undecodable_error_body_keeps_the_status(caplog):
             )
     finally:
         await server.close()
-    assert "server returned HTTP 500" in caplog.text
-    assert "rejected:" in caplog.text
-    assert "request failed" not in caplog.text
     # the undecodable byte degrades to U+FFFD; the token still never
     # reaches the log, because the scrub runs on the decoded text
-    assert "�" in caplog.text
-    assert "s3cr3tTOKEN" not in caplog.text
-    assert "<redacted>" in caplog.text
+    cafe = "caf\xe9" if encoding == "utf-16" else "caf\ufffd"
+    assert caplog.messages == [
+        "webhook reporter of job test: server returned HTTP 500: "
+        "'rejected: {} at <redacted>'".format(cafe)
+    ]
 
 
 async def test_report_webhook_unencodable_body_is_not_a_request_failure(
@@ -1417,6 +1448,62 @@ async def test_report_webhook_http_error(caplog):
         and "a response body" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+@pytest.mark.parametrize("status", [301, 307])
+async def test_report_webhook_does_not_follow_a_redirect(status, caplog):
+    # A receiver that redirects the daemon picks where the next request
+    # goes.  After a 301, that would be a GET without the report.
+    target = _WebhookServer()
+    async with target as elsewhere:
+        async with _WebhookServer(status, {"Location": elsewhere}) as url:
+            job_config, job = _webhook_setup(_url_value(url))
+            with caplog.at_level(logging.ERROR, logger="cronstable"):
+                await cronstable.job.WebhookReporter().report(
+                    False, job, job_config.onFailure["report"]
+                )
+    assert target.requests == []
+    assert "HTTP {}: a redirect isn't followed".format(status) in caplog.text
+
+
+async def test_report_webhook_reads_only_the_start_of_an_error_page(caplog):
+    # The receiver picks the size of the page, and a small compressed one
+    # can unpack to more than the daemon's memory.  This one never ends, and
+    # the read stops near the end of a copy of the webhook's path.
+    from aiohttp import web as aioweb
+    from aiohttp.test_utils import TestServer
+
+    secret_path = "/" + "s3cr3t&" * 100
+    echo = html.escape(secret_path) + "\n"
+    over = asyncio.Event()
+
+    async def endless(request):
+        response = aioweb.StreamResponse(status=500)
+        await response.prepare(request)
+        await response.write(b"no\n")
+        await asyncio.sleep(0.01)  # so that the page arrives in pieces
+        await response.write(b"." * 577 + echo.encode() * 20)
+        await over.wait()
+        return response
+
+    app = aioweb.Application()
+    app.router.add_post(secret_path, endless)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        job_config, job = _webhook_setup(
+            _url_value(str(server.make_url(secret_path)))
+        )
+        with caplog.at_level(logging.ERROR, logger="cronstable"):
+            await cronstable.job.WebhookReporter().report(
+                False, job, job_config.onFailure["report"]
+            )
+    finally:
+        over.set()
+        await server.close()
+    # Quoted, so that the text can't start a log line of its own.
+    assert "HTTP 500: 'no\\n...." in caplog.text
+    assert "s3cr3t" not in caplog.text
 
 
 async def test_report_webhook_custom_method_and_body():
