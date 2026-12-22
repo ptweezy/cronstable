@@ -1941,7 +1941,13 @@ class PushService:
             )
 
         timeout = aiohttp.ClientTimeout(total=self.relay_timeout)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            # The requests of one alert share this session.  A cookie that
+            # the relay set on one of them would come back with the rest and
+            # link the devices.
+            cookie_jar=aiohttp.DummyCookieJar(),
+        ) as session:
             # All devices at once, not one after another.  The POSTs are
             # independent, and serially a relay that black-holes packets
             # charged the caller one relay_timeout PER PAIRED DEVICE

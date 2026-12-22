@@ -237,6 +237,20 @@ class _FloorCapRelayServer(_RelayServer):
         return web.json_response({"v": 1, "outcome": "forwarded"}, status=202)
 
 
+class _CookieRelayServer(_FloorCapRelayServer):
+    """A relay that sets a cookie in every reply."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cookies: list[dict[str, str]] = []
+
+    async def _handle(self, request: web.Request) -> web.Response:
+        self.cookies.append(dict(request.cookies))
+        response = await super()._handle(request)
+        response.set_cookie("seen", "1")
+        return response
+
+
 class _UndecodableRelayServer(_RelayServer):
     """A relay whose error body is not the utf-8 its header claims."""
 
@@ -1996,8 +2010,8 @@ async def test_collapse_id_comes_from_the_persistent_salt(tmp_path):
 @requires_pynacl
 async def test_send_report_ids_differ_per_device(tmp_path):
     # Ids that matched across devices would tell the relay which devices
-    # share an installation.  A second service over the registry (a
-    # restart, or another node) posts the same ids to each device.
+    # share an installation.  A second service over the registry, such as
+    # the same node after a restart, posts the same ids to each device.
     _, public_b64 = _device_keypair()
     async with _RelayServer() as relay:
         service, _ = await _paired_service(tmp_path, relay.url, public_b64)
@@ -2204,6 +2218,20 @@ async def test_send_refits_to_a_relay_enforcing_the_floor_cap(
         r for r in caplog.records if "caps ciphertexts" in r.message
     ]
     assert len(warnings) == 1
+
+
+@requires_pynacl
+async def test_the_relay_cannot_link_requests_with_a_cookie(tmp_path):
+    # The re-fitted post is a second request on the alert's session.
+    _, public_b64 = _device_keypair()
+    async with _CookieRelayServer() as relay:
+        # aiohttp's default cookie jar ignores a host that is an IP address.
+        url = relay.url.replace("127.0.0.1", "localhost")
+        service, _ = await _paired_service(tmp_path, url, public_b64)
+        await service._send_payload(
+            _alert_over_the_floor(), priority="time-sensitive"
+        )
+    assert relay.cookies == [{}, {}]
 
 
 @requires_pynacl
