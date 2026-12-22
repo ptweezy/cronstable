@@ -3479,8 +3479,12 @@ jobs:
             --platforms "$PLATFORMS" --version "$VERSION" --revision "$GITHUB_SHA" --output layout
           tar -cf image.tar -C layout .
           sha256sum image.tar > image.sha256
-          sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          sudo apt-get -o Acquire::Retries=5 install -y skopeo
+          # The runner image has skopeo, and a refused apt source fails the
+          # index refresh, so refresh only where skopeo is missing.
+          command -v skopeo >/dev/null || {
+            sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
+            sudo apt-get -o Acquire::Retries=5 install -y skopeo
+          }
           skopeo copy --all --preserve-digests oci-archive:image.tar:release oci:verified:release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.version.outputs.release == 'true'
@@ -4525,8 +4529,10 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c image.sha256
-          sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          sudo apt-get -o Acquire::Retries=5 install -y skopeo
+          command -v skopeo >/dev/null || {
+            sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
+            sudo apt-get -o Acquire::Retries=5 install -y skopeo
+          }
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
             skopeo copy --all --preserve-digests --retry-times 3 \
