@@ -525,16 +525,29 @@ _VERSUS_FRESH = """
 () => {
   const rows = document.getElementById('rows');
   const st = window.__perf.state();
-  const live = rows.innerHTML;
-  const liveNames = [...rows.children].map((tr) =>
-    tr.getAttribute('data-job'));
-  const mapNames = [...st.rowNodes.keys()].sort();
-  const mapped = [...st.rowNodes.entries()].every(([name, tr]) =>
-    tr.parentNode === rows && tr.getAttribute('data-job') === name);
-  const stamps = new Map([...rows.children].map((tr) =>
-    [tr.getAttribute('data-job'), tr.__stamp]));
-  window.__perf.renderRows();
-  const fresh = rows.innerHTML;
+  const wall = Date.now, monotonic = performance.now;
+  const at = Date.now(), elapsed = performance.now();
+  let live, fresh, liveNames, mapNames, mapped, stamps;
+  try {
+    // Labels such as "2s ago" advance once a second. Hold the clocks and
+    // refresh the labels, so both renders show the same instant.
+    Date.now = () => at;
+    performance.now = () => elapsed;
+    window.__perf.tick();
+    live = rows.innerHTML;
+    liveNames = [...rows.children].map((tr) =>
+      tr.getAttribute('data-job'));
+    mapNames = [...st.rowNodes.keys()].sort();
+    mapped = [...st.rowNodes.entries()].every(([name, tr]) =>
+      tr.parentNode === rows && tr.getAttribute('data-job') === name);
+    stamps = new Map([...rows.children].map((tr) =>
+      [tr.getAttribute('data-job'), tr.__stamp]));
+    window.__perf.renderRows();
+    fresh = rows.innerHTML;
+  } finally {
+    Date.now = wall;
+    performance.now = monotonic;
+  }
   // the rebuild made new nodes: carry the stamps over so identity checks
   // in later steps still compare against the pre-rebuild generation
   for (const tr of rows.children)
