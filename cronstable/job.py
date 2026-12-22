@@ -1367,115 +1367,26 @@ async def _start_of_page(resp: Any, url: str) -> str:
     return text[:1024]
 
 
-#: How long an idle webhook connection is kept pooled.  aiohttp's default
-#: (15s) is shorter than a minutely job's gap, so every report would pay a
-#: fresh connect and TLS handshake; 90 covers minutely reporting with
-#: margin while idle sockets still go away promptly.
-WEBHOOK_KEEPALIVE_SECONDS = 90
+@lru_cache(maxsize=1)
+def _webhook_connector(_loop: asyncio.AbstractEventLoop) -> Any:
+    """The connector that a loop's webhook reports share, for one name lookup.
 
-#: One connection pool per event loop for :class:`WebhookReporter`, the same
-#: shape as the pooled statsd endpoints in cronstable.statsd.
-#:
-#: Weak keys reclaim nothing: aiohttp's connector stores the loop it was
-#: built on, so the value holds its own key alive and an entry never expires
-#: by itself.  The daemon releases its pool through
-#: :func:`close_webhook_pool` on shutdown; any other loop's is swept by
-#: :func:`_drop_dead_webhook_pools` on the next report.
-_WEBHOOK_CONNECTORS: "weakref.WeakKeyDictionary[Any, Any]" = (
-    weakref.WeakKeyDictionary()
-)
-
-
-def _drop_dead_webhook_pools() -> None:
-    """Release the pools of loops that have gone away.
-
-    Entries cannot expire on their own (the value holds its own key alive,
-    see above), so this sweep covers processes that build a loop per unit
-    of work, like the test suite.  The last loop's pool has no later
-    report to sweep it: :func:`close_webhook_pool` handles the daemon's,
-    and :func:`_close_webhook_pools_atexit` sweeps whatever is left, so
-    pooling never prints aiohttp's "Unclosed connector" warning.
+    uvloop runs two lookups at a time, so with one per report, a slow name
+    server could use up the timeout of every report in a burst.
     """
-    for dead in [lp for lp in list(_WEBHOOK_CONNECTORS) if lp.is_closed()]:
-        _sync_close_webhook_pool(_WEBHOOK_CONNECTORS.pop(dead, None))
-
-
-def _sync_close_webhook_pool(stale: Any) -> None:
-    """Tear a connector's transports down without a running loop.
-
-    ``close()`` is a coroutine and needs a loop; the private synchronous
-    half does the part that matters (closing transports, returning
-    handshake waiters).  An aiohttp version without it degrades to merely
-    forgetting the connector.
-    """
-    closer = getattr(stale, "_close", None)
-    if closer is None:
-        return
-    try:
-        closer()
-    except Exception as ex:  # noqa: BLE001 - degrade, never crash
-        logger.debug("cannot close a stale webhook pool: %s", ex)
-
-
-@atexit.register
-def _close_webhook_pools_atexit() -> None:
-    """Release every webhook pool still held at interpreter exit.
-
-    The backstop for the last loop's pool in a process that never shuts
-    the daemon down gracefully; releasing before GC-time teardown is what
-    keeps aiohttp's "Unclosed connector" warning from firing.
-    """
-    while _WEBHOOK_CONNECTORS:
-        try:
-            _, stale = _WEBHOOK_CONNECTORS.popitem()
-        except KeyError:  # pragma: no cover - emptied under us
-            return
-        _sync_close_webhook_pool(stale)
-
-
-def _webhook_connector() -> Any:
-    """The pooled connector for this loop's webhook reports."""
-    # Re-imported per call: past the first report this is a sys.modules
-    # hit, and it keeps this helper usable without a module-scope aiohttp
-    # (WebhookReporter.report says why that import is deferred).
     import aiohttp
 
-    loop = asyncio.get_running_loop()
-    _drop_dead_webhook_pools()
-    connector = _WEBHOOK_CONNECTORS.get(loop)
-    # `closed` covers the shutdown-then-report order: close_webhook_pool
-    # drops the entry, but a connector someone else closed must be replaced
-    # too rather than handed out dead, which would fail every later report.
-    if connector is None or connector.closed:
-        # limit=0 (unlimited): aiohttp's default of 100 would cap the
-        # whole daemon's in-flight webhook reports, and the wait for a
-        # slot counts against each report's own ClientTimeout, so a
-        # fleet-wide burst at :00 could time reports out on connection
-        # acquisition alone.
-        connector = aiohttp.TCPConnector(
-            keepalive_timeout=WEBHOOK_KEEPALIVE_SECONDS, limit=0
-        )
-        _WEBHOOK_CONNECTORS[loop] = connector
-    return connector
+    # Through a connection that stays open after the report, the receiver
+    # could fill the daemon's memory.  With aiohttp's limit of 100
+    # connections, receivers that hang could hold up every other report.
+    return aiohttp.TCPConnector(force_close=True, limit=0)
 
 
-async def close_webhook_pool() -> None:
-    """Close this loop's pooled webhook connections (daemon shutdown).
-
-    Safe to call more than once and outside a loop; the next report opens
-    a fresh pool.  Without it the idle sockets live until loop GC, which
-    logs aiohttp's "Unclosed connector" on teardown.
-    """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    connector = _WEBHOOK_CONNECTORS.pop(loop, None)
-    if connector is not None:
-        # awaited: close() returns a waiter for the TLS shutdown
-        # handshakes, and dropping it unawaited earns a DeprecationWarning
-        # from aiohttp.
-        await connector.close()
+async def close_webhook_connector() -> None:
+    """Cancel a name lookup that outlived its report (daemon shutdown)."""
+    if _webhook_connector.cache_info().currsize:
+        await _webhook_connector(asyncio.get_running_loop()).close()
+        _webhook_connector.cache_clear()
 
 
 class WebhookReporter(Reporter):
@@ -1512,14 +1423,9 @@ class WebhookReporter(Reporter):
         # UnicodeEncodeError here, a template bug worth _report_common's
         # traceback rather than a "check the network" line.
         data = body.encode("utf-8")
-        # A fresh session per report over a SHARED connector: sharing the
-        # session would share its cookie jar across jobs, while the
-        # connector owns the sockets, the pool and the SSL context.
-        # connector_owner=False so leaving this `async with` closes the
-        # session but leaves the pool open for the next report.
         async with aiohttp.ClientSession(
             timeout=timeout,
-            connector=_webhook_connector(),
+            connector=_webhook_connector(asyncio.get_running_loop()),
             connector_owner=False,
         ) as session:
             try:
@@ -2000,16 +1906,13 @@ class _EventLogWriter:
 
 #: One writer per distinct ``source`` name.
 #:
-#: NOT the shape ``_WEBHOOK_CONNECTORS`` uses.  That is a WeakKeyDictionary
-#: keyed on the event loop, swept when a loop dies and backstopped by an
-#: atexit, so its entries retire themselves.  This is keyed on a config
-#: STRING, and a config reload can change that string any number of times in
-#: one process, so nothing here retires an entry by itself.  A leaked entry
-#: is a leaked OS thread and a leaked source handle, so there are two
-#: guards: :func:`retire_event_log_writers` drops writers the live config no
-#: longer names, and :data:`EVENTLOG_MAX_WRITERS` refuses to mint past a
-#: hard cap, so even a pathological reload loop degrades to "no new events"
-#: rather than exhausting threads.
+#: This is keyed on a config STRING, and a config reload can change that
+#: string any number of times in one process, so nothing here retires an
+#: entry by itself.  A leaked entry is a leaked OS thread and a leaked source
+#: handle, so there are two guards: :func:`retire_event_log_writers` drops
+#: writers the live config no longer names, and :data:`EVENTLOG_MAX_WRITERS`
+#: refuses to mint past a hard cap, so even a pathological reload loop
+#: degrades to "no new events" rather than exhausting threads.
 _EVENTLOG_WRITERS: dict[str, _EventLogWriter] = {}
 
 #: Whether the writer cap has already been logged, so hitting it repeatedly
@@ -2056,7 +1959,7 @@ def retire_event_log_writers(live_sources: set[str]) -> None:
 
 
 async def close_event_log_writers() -> None:
-    """Drain and stop every writer.  The sibling of close_webhook_pool.
+    """Drain and stop every writer.
 
     Bounded by :data:`EVENTLOG_FLUSH_TIMEOUT`, so a wedged EventLog service
     delays shutdown by that much and no more.  The joins run on the default

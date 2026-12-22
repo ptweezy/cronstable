@@ -127,6 +127,10 @@
   redirects, such as a Google Apps Script web app, still gets it. The daemon
   keeps only the start of an error page from the webhook's server, and the
   log quotes it without the longer parts of the URL, such as a token.
+- The daemon closes the connection to a webhook's server after each report, so
+  the server can't fill the daemon's memory with data that it sends later.
+  Each report opens a new connection, so it needs a working name server even
+  if another report went to the same webhook a minute earlier.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities

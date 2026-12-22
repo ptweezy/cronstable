@@ -13,6 +13,7 @@ import time
 from datetime import UTC, datetime
 from unittest.mock import Mock, patch
 
+import aiohttp
 import aiosmtplib
 import pytest
 from sentry_sdk.utils import Dsn
@@ -1084,9 +1085,6 @@ class _WebhookServer:
                 "method": request.method,
                 "headers": dict(request.headers),
                 "body": await request.text(),
-                # the client's (host, port): identical across two requests
-                # only if the second rode the first one's connection.
-                "peer": request.transport.get_extra_info("peername"),
             }
         )
         return web.Response(
@@ -1528,105 +1526,55 @@ async def test_report_webhook_custom_method_and_body():
     assert request["body"] == "job test: rc=123"
 
 
-async def test_webhook_reports_share_one_pooled_connection():
-    # Every report used to build its own ClientSession and pay a fresh TCP
-    # connect (and, over https, a fresh TLS handshake) on the reaper, the one
-    # loop that handles every job's completion. The sessions are still
-    # per-report; the CONNECTOR under them is shared per event loop, so the
-    # second report rides the first one's connection. Two reporter instances
-    # on purpose: the pool belongs to the loop, not to a reporter, so the
-    # SlaBreach/notify fan-outs share it with the job reports.
-    server = _WebhookServer()
-    try:
-        async with server as url:
-            job_config, job = _webhook_setup(_url_value(url))
-            for _ in range(2):
-                await cronstable.job.WebhookReporter().report(
-                    False, job, job_config.onFailure["report"]
-                )
-        first, second = server.requests
-        assert first["peer"] == second["peer"]
-    finally:
-        await cronstable.job.close_webhook_pool()
+async def test_a_webhook_connection_closes_after_its_report():
+    # Through a connection that stays open, the receiver could fill the
+    # daemon's memory after the report.
+    closed = asyncio.Event()
+
+    async def receive(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        await reader.read()  # until the daemon closes the connection
+        closed.set()
+        writer.close()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        url = "http://127.0.0.1:{}/hook".format(port)
+        job_config, job = _webhook_setup(_url_value(url))
+        await cronstable.job.WebhookReporter().report(
+            False, job, job_config.onFailure["report"]
+        )
+        await asyncio.wait_for(closed.wait(), timeout=5)
 
 
-def test_a_dead_loops_webhook_pool_is_swept_on_the_next_report():
-    # The pool is keyed weakly, but the key cannot expire: aiohttp's connector
-    # stores the loop it was built on, so the value pins its own key. A loop
-    # that reported and never called close_webhook_pool therefore kept a live
-    # connector, and its idle sockets, for the life of the process: one per
-    # reporting test in a suite that builds a loop per test, each of them an
-    # "Unclosed connector" line at exit. The next report clears them.
-    async def _open():
-        return cronstable.job._webhook_connector()
-
-    dead_loop = asyncio.new_event_loop()
-    stale = dead_loop.run_until_complete(_open())
-    dead_loop.close()
-    assert not stale.closed  # nothing has reclaimed it yet
-
-    live_loop = asyncio.new_event_loop()
-    try:
-        live = live_loop.run_until_complete(_open())
-        assert stale.closed
-        assert dead_loop not in cronstable.job._WEBHOOK_CONNECTORS
-        assert live is not stale
-    finally:
-        live_loop.run_until_complete(cronstable.job.close_webhook_pool())
-        live_loop.close()
-
-
-async def test_webhook_pool_does_not_cap_reports_in_flight():
-    # aiohttp's TCPConnector defaults to limit=100 connections. That default
-    # was harmless while every report built its own connector (a cap of one,
-    # applied to a pool of one), but a single loop-wide pool turns it into a
-    # daemon-wide ceiling on concurrent webhook reports across every job and
-    # every receiver. The wait for a slot happens INSIDE each report's own
-    # ClientTimeout, so a fleet-wide burst of completions at :00 would start
-    # timing reports out on connection acquisition, and one job with a long
-    # webhook.timeout could hold a slot while short-timeout reports expired
-    # behind it. The pooled connector is built with the cap off.
-    server = _WebhookServer()
-    try:
-        async with server as url:
-            job_config, job = _webhook_setup(_url_value(url))
-            await cronstable.job.WebhookReporter().report(
-                False, job, job_config.onFailure["report"]
-            )
-        loop = asyncio.get_running_loop()
-        assert cronstable.job._WEBHOOK_CONNECTORS[loop].limit == 0
-    finally:
-        await cronstable.job.close_webhook_pool()
-
-
-async def test_close_webhook_pool_releases_the_connections():
-    # The pool outlives a report, so something has to close it at daemon
-    # shutdown or aiohttp logs "Unclosed connector" on teardown (the same
-    # reason cronstable.statsd grew close_endpoints). Closing must also leave
-    # the reporter usable: a report arriving after the pool was closed (a
-    # late alert during shutdown) opens a fresh one rather than failing on a
-    # dead connector.
+async def test_webhook_reports_share_one_name_lookup(monkeypatch):
     loop = asyncio.get_running_loop()
+    lookup = loop.getaddrinfo
+    names = []
+
+    async def getaddrinfo(host, *args, **kwargs):
+        if host == "hooks.test":
+            names.append(host)
+            host = "127.0.0.1"
+        return await lookup(host, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+    # with aiodns installed, the default resolver doesn't ask the loop
+    monkeypatch.setattr(
+        "aiohttp.connector.DefaultResolver", aiohttp.ThreadedResolver
+    )
     server = _WebhookServer()
-    try:
-        async with server as url:
-            job_config, job = _webhook_setup(_url_value(url))
-            reporter = cronstable.job.WebhookReporter()
-            await reporter.report(False, job, job_config.onFailure["report"])
-            pooled = cronstable.job._WEBHOOK_CONNECTORS[loop]
-            assert not pooled.closed
-
-            await cronstable.job.close_webhook_pool()
-            assert pooled.closed
-            assert loop not in cronstable.job._WEBHOOK_CONNECTORS
-            # idempotent, and safe with no pool at all
-            await cronstable.job.close_webhook_pool()
-
-            await reporter.report(False, job, job_config.onFailure["report"])
-            assert cronstable.job._WEBHOOK_CONNECTORS[loop] is not pooled
-        assert len(server.requests) == 2
-    finally:
-        await cronstable.job.close_webhook_pool()
+    async with server as url:
+        url = url.replace("127.0.0.1", "hooks.test")
+        job_config, job = _webhook_setup(_url_value(url))
+        report = cronstable.job.WebhookReporter().report
+        config = job_config.onFailure["report"]
+        await asyncio.gather(*(report(False, job, config) for _ in range(3)))
+    assert len(server.requests) == 3
+    assert names == ["hooks.test"]
+    assert cronstable.job._webhook_connector(loop).limit == 0
 
 
 def test_template_vars_key_sets_stay_in_step():

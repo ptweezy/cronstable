@@ -13,6 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 
 import cronstable.cron
@@ -31,7 +32,6 @@ from tests._commands import (
 )
 from tests._configs import _DEP_JOB, _ONE_JOB, _TLS_CLUSTER_YAML
 from tests._cron_helpers import (
-    _WEB_ONE_JOB,
     CONCURRENT_JOB,
     DT,
     JOB_THAT_SUCCEEDS,
@@ -5624,23 +5624,37 @@ async def test_shutdown_stops_cluster_manager_before_job_drain():
     assert not cron.running_jobs  # ...and the drain then completed
 
 
-async def test_shutdown_closes_the_pooled_webhook_connections():
-    # WebhookReporter keeps one connection pool per loop so reports stop
-    # paying a connect and a TLS handshake each. Nothing reclaims that pool
-    # on its own (aiohttp's connector holds the loop it was built on, so the
-    # weak key never expires), which leaves the shutdown sequence to close
-    # it, for the same reason it closes the pooled statsd endpoints beside
-    # it: the sockets are otherwise released only when the loop is
-    # collected, and aiohttp logs "Unclosed connector" on the way out. It
-    # goes last, after _drain_completions has sent the final reports.
-    cron = cronstable.cron.Cron(None, config_yaml=_WEB_ONE_JOB)
-    loop = asyncio.get_running_loop()
-    pooled = cronstable.job._webhook_connector()
-    assert cronstable.job._WEBHOOK_CONNECTORS[loop] is pooled
+async def test_shutdown_cancels_a_webhook_name_lookup(
+    monkeypatch, caplog, run_cron
+):
+    # asyncio logs an error for a task that is still pending at the exit.
+    lookups = []
+
+    async def getaddrinfo(*args, **kwargs):
+        lookups.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "getaddrinfo", getaddrinfo
+    )
+    # with aiodns installed, the default resolver doesn't ask the loop
+    monkeypatch.setattr(
+        "aiohttp.connector.DefaultResolver", aiohttp.ThreadedResolver
+    )
+    cron = Cron(
+        None,
+        config_yaml="jobs:\n  - name: j\n    schedule: '@reboot'\n"
+        + yaml_command([sys.executable, "-c", "exit(1)"], indent=4)
+        + "\n    onFailure:\n      report:\n        webhook:\n"
+        "          url:\n            value: http://hooks.test/hook\n"
+        "          timeout: 0.01\n",
+    )
+    task = run_cron(cron)
+    await _wait_until(lambda: "webhook reporter of job j" in caplog.text)
     cron.signal_shutdown()
-    await asyncio.wait_for(cron.run(), timeout=10)
-    assert pooled.closed
-    assert loop not in cronstable.job._WEBHOOK_CONNECTORS
+    await asyncio.wait_for(task, timeout=10)
+    (lookup,) = lookups
+    assert lookup.cancelled()
 
 
 @pytest.mark.skipif(
