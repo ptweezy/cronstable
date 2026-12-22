@@ -258,6 +258,27 @@ def test_a_deep_link_opens_once_the_token_is_saved(browser, tmp_path):
             assert page.evaluate("location.hash") == "#job/alpha-ok"
 
 
+def test_open_panels_load_once_the_token_is_saved(browser, tmp_path):
+    with e2e.Daemon(tmp_path, auth="full") as daemon:
+        daemon.run_and_wait("alpha-ok", e2e.FULL_TOKEN)
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            prefs={"heat": True, "press": True, "nodeCard": True},
+            wait_rows=False,
+        ) as page:
+            _open(page, "modalWrap")
+            page.fill("#tokenInput", e2e.FULL_TOKEN)
+            page.click("#tokenSave")
+            # each wait ends before the panels' one-minute timers fire
+            page.wait_for_selector("#heatBody .heat-cell.act")
+            page.wait_for_selector("#pressBody .press-grid")
+            page.wait_for_function(
+                "document.getElementById('nodeCardMeta').textContent"
+                ".includes('sampled every')"
+            )
+
+
 def test_wrong_token_returns_to_the_required_modal(browser, tmp_path):
     with e2e.Daemon(tmp_path, auth="full") as daemon:
         with e2e.open_page(browser, daemon.url, wait_rows=False) as page:

@@ -8287,6 +8287,8 @@ var qrcode = function() {
       if (state.mitigate.open) renderMitList();
       if (prefs.radar) { computeRadar(); renderRadar(); }
       if (prefs.week) { computeWeek(); renderWeek(); }
+      // until the first jobs arrive, the heatmap draws no rows
+      if (first) renderHeatmap();
       if (state.wallboard) renderWallboard();
       zenGovernor();
       loadCluster();
@@ -10319,6 +10321,8 @@ var qrcode = function() {
     $("pairQr").textContent = "";
     hashPending = true;
     updateAuthBtn(); closeModal(); loadWhoami(); loadJobs(); loadVersion(); loadJobSetId();
+    // each loads only if its panel is open
+    loadHeatmap(true); loadPressure(true); loadNodeHistory();
   }
 
   // A "warn" toast reports an action that went through with a caveat. It

@@ -25,6 +25,11 @@
   even when the browser's clock is up to half a second behind the daemon's.
 - When you enter or change the access token, the dashboard's header shows
   the daemon's version and job-set ID without a page reload.
+- When you enter or change the access token, the dashboard's open panels
+  load right away: **node resources**, **schedule load**, and the
+  **activity heatmap**.
+- If you left the **activity heatmap** open, it fills as soon as the
+  dashboard loads.
 - A job's `schedule` reads the `@reboot` nickname in any letter case and
   with whitespace around it, as `GET /schedule/preview` and the schedule
   preview in the web and terminal dashboards do. For example,
