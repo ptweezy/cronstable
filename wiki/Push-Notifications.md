@@ -458,9 +458,13 @@ does not hold up retry arming or a graceful shutdown by the sum. An alert
 fired with no device paired is dropped with a warning naming the pairing
 endpoint.
 
-When the registry store is unavailable, whether unreachable or holding a
-document this build cannot read, report fan-outs fall back to the last-known
-device set and say so, and the pairing endpoints answer `503` per request.
+When the registry store is unavailable, such as an unreachable mount or a
+`devicesFile` that fails to parse, report fan-outs fall back to the last-known
+device set and say so, and the pairing endpoints answer `503` per request. A
+volume that isn't mounted looks like an empty registry instead: the daemon
+sends no alerts and logs that no device is paired. In the durable state store,
+the daemon skips a device document that it can't read: that device gets no
+alerts and isn't listed, and the others are unaffected.
 
 ## Relay protocol
 

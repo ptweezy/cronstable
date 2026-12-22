@@ -1108,9 +1108,9 @@ def public_device(device: dict[str, Any]) -> dict[str, Any]:
     suite = device.get("suite") or DEFAULT_SUITE
     return {
         "id": device.get("id"),
-        "name": device.get("name"),
-        "platform": device.get("platform"),
-        "publicKey": device.get("publicKey"),
+        "name": device.get("name") or "",
+        "platform": device.get("platform") or "",
+        "publicKey": device.get("publicKey") or "",
         "suite": suite,
         "sealableHere": suite in sealable_suites(),
         "fingerprint": key_fingerprint(device.get("publicKey")),
@@ -1119,6 +1119,21 @@ def public_device(device: dict[str, Any]) -> dict[str, Any]:
         "createdAt": device.get("createdAt") or None,
         "createdBy": device.get("createdBy"),
     }
+
+
+def _device_records(stored: list[Any]) -> list[dict[str, Any]]:
+    """The records in ``stored``, each with a number for an ID made text.
+
+    A number still names its record, but the API, a URL, and the state
+    store's document keys compare IDs as text.
+    """
+    return [
+        {**record, "id": str(record["id"])}
+        if isinstance(record.get("id"), int | float)
+        else record
+        for record in stored
+        if isinstance(record, dict)
+    ]
 
 
 async def _call_on_daemon_thread(fn: Callable[[], Any], name: str) -> Any:
@@ -1297,7 +1312,7 @@ class FileDeviceStore:
         salt = doc.get("collapseSalt")
         if isinstance(salt, str) and salt:
             self._salt = salt
-        return [d for d in devices if isinstance(d, dict)]
+        return _device_records(devices)
 
     def _sweep_stale_temps(self) -> None:
         """Drop write-temps an earlier process died without renaming.
@@ -1496,7 +1511,7 @@ class StateDeviceStore:
             "listing paired devices",
             backend.list_documents(PUSH_DOC_NAMESPACE),
         )
-        return [d for d in docs if isinstance(d, dict) and d.get("id")]
+        return _device_records(docs)
 
     async def upsert(self, device: dict[str, Any]) -> None:
         backend = self._backend()
@@ -1742,8 +1757,9 @@ class PushService:
         another type can break the device list or every alert.  The rest
         of the record stays in use: a phone with a damaged ``createdAt``
         still gets alerts, and one with a damaged ``pushToken`` stays
-        listed, to be revoked.  Each damaged record is logged once, by id
-        and field names only.
+        listed, to be revoked.  A record with a damaged ``id`` is left out.
+        The log names each damaged record once, by its id or, without one,
+        by the fingerprint of its key or by its name.
         """
         usable: dict[str, dict[str, Any]] = {}
         damaged: set[tuple[str, tuple[str, ...]]] = set()
@@ -1752,17 +1768,20 @@ class PushService:
                 field
                 for field in _RECORD_FIELDS
                 if not isinstance(record.get(field), str | None)
+                or (field == "id" and not record.get("id"))
             )
             if fields:
                 record = {**record, **dict.fromkeys(fields, "")}
-                damaged.add((record.get("id") or "", fields))
+                key = key_fingerprint(record.get("publicKey"))
+                named = "key " + key if key else record.get("name")
+                damaged.add((record.get("id") or named or "unnamed", fields))
             if record.get("id"):
                 usable[record["id"]] = record
         for device_id, fields in sorted(damaged - self._warned_damaged):
             logger.warning(
-                "push: damaged device record %r in %s (%s must be text). "
-                "Alerts might not reach this device until you remove the "
-                "record and pair the device again.",
+                "push: damaged device record %r in %s (%s must be text). If "
+                "the device gets no alerts, remove the record and pair the "
+                "device again.",
                 device_id,
                 self.store.describe(),
                 ", ".join(fields),

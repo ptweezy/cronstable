@@ -93,9 +93,9 @@
 - If the push device registry can't be read after you edit `push:` or
   `state:`, alerts go to the devices that the daemon already knew.
 - A damaged record in the push device registry affects only its own device.
-  A field that holds a value of the wrong type reads as empty, and the other
-  devices stay listed and get their alerts. The log names the record and the
-  field once, without the value.
+  A field that holds a value of the wrong type reads as empty, or as text for
+  a number in `id`, and the other devices stay listed and get their alerts.
+  The log names the record and the empty field once, without the value.
 - A workflow task that a crash interrupted can use the job state commands,
   such as `cronstable artifact`, `cronstable state`, and
   `cronstable secret`, when cronstable relaunches it at startup. So can a

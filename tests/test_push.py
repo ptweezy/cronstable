@@ -982,6 +982,33 @@ def test_absent_suite_reads_as_x25519():
     )
 
 
+@requires_pynacl
+@pytest.mark.parametrize("kind", ["file", "state"])
+async def test_a_record_without_an_id_is_named_by_its_key(
+    tmp_path, caplog, kind
+):
+    _, public_b64 = _device_keypair()
+    record = _pair_body(public_b64)
+    if kind == "file":
+        path = tmp_path / "devices.json"
+        path.write_text(json.dumps({"devices": [record]}), encoding="utf-8")
+        store: Any = push.FileDeviceStore(str(path))
+    else:
+        backend = _FakeStateBackend()
+        backend.docs[(push.PUSH_DOC_NAMESPACE, "x")] = record
+        store = push.StateDeviceStore(lambda: backend)
+    await _service(store).refresh()
+    (line,) = [m for m in caplog.messages if "damaged device record" in m]
+    assert str(push.key_fingerprint(public_b64)) in line
+
+
+def test_an_incomplete_record_is_listed_with_its_required_fields():
+    # docs/openapi.yaml: these are text, and createdAt is a date or null
+    row = push.public_device({"id": "d1"})
+    assert (row["name"], row["platform"], row["publicKey"]) == ("", "", "")
+    assert row["createdAt"] is None
+
+
 def test_public_device_flags_a_suite_this_node_cannot_seal(monkeypatch):
     # The registry is shared across nodes while the libraries are per
     # node, so the fail-closed pairing gate cannot keep an unsealable
@@ -2444,7 +2471,7 @@ async def test_a_damaged_record_costs_no_other_device_its_alerts(
     tmp_path, caplog, field
 ):
     # A value of the wrong type in one record: the healthy device is still
-    # listed and paged, and the damaged one stays listed, to be revoked.
+    # listed and paged, and the damaged one can be revoked.
     _, public_b64 = _device_keypair()
     damaged, healthy = (
         _pair_body(public_b64)
@@ -2470,13 +2497,20 @@ async def test_a_damaged_record_costs_no_other_device_its_alerts(
             assert service is not None
             await service.send_report(_FakeJobCtx(), False, {"enabled": True})
             response = await cron._web_push_devices(_Req())
+            if field != "id":
+                await cron._web_push_revoke(_Req(match={"id": "damaged"}))
         finally:
             await cron.start_stop_push(None)
-    assert "tok-healthy" in [r["device"] for r in relay.requests]
+    # The damaged device misses its alert only without a token or a key. An
+    # empty token still reaches the relay, which refuses it.
+    paged = {"tok-healthy"}
+    if field not in ("id", "pushToken", "publicKey"):
+        paged.add("tok-damaged")
+    assert {r["device"] for r in relay.requests} - {""} == paged
     listed = json.loads(response.body)["devices"]
     ids = ["healthy"] if field == "id" else ["damaged", "healthy"]
     assert [d["id"] for d in listed] == ids
-    # null, because the API declares a date here
+    # null, because an empty text is no date
     assert [d["createdAt"] for d in listed] == [None] * len(ids)
     # said once over the two reads of the registry, and without the value
     logged = [
@@ -2486,7 +2520,37 @@ async def test_a_damaged_record_costs_no_other_device_its_alerts(
     ]
     assert len(logged) == 1
     assert "({} must be text)".format(field) in logged[0]
+    named = push.key_fingerprint(public_b64) if field == "id" else "damaged"
+    assert named is not None and named in logged[0]
     assert "leak" not in caplog.text + json.dumps(listed)
+
+
+@requires_pynacl
+@pytest.mark.parametrize("kind", ["file", "state"])
+async def test_a_number_for_an_id_still_names_the_device(tmp_path, kind):
+    # Only the ID's type is wrong, so the phone is paged, listed with the
+    # ID as text, re-paired in place, and revoked.
+    _, public_b64 = _device_keypair()
+    record = _pair_body(public_b64) | {"id": 4820193746501928}
+    if kind == "file":
+        path = tmp_path / "devices.json"
+        path.write_text(
+            json.dumps({"version": 1, "devices": [record]}), encoding="utf-8"
+        )
+        store: Any = push.FileDeviceStore(str(path))
+    else:
+        backend = _FakeStateBackend()
+        backend.docs[(push.PUSH_DOC_NAMESPACE, str(record["id"]))] = record
+        store = push.StateDeviceStore(lambda: backend)
+    async with _RelayServer() as relay:
+        service = _service(store, relay.url)
+        await service.send_report(_FakeJobCtx(), False, {"enabled": True})
+    assert [r["device"] for r in relay.requests] == [record["pushToken"]]
+    assert [d["id"] for d in service.devices_payload()] == ["4820193746501928"]
+    fields = push.validate_pairing(_pair_body(public_b64))
+    assert (await service.pair(fields, None))[1] is False
+    assert await service.revoke("4820193746501928") is True
+    assert await store.load() == []
 
 
 @requires_pynacl
