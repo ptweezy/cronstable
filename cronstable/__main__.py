@@ -839,6 +839,10 @@ def _new_event_loop():  # pragma: no cover
     """
     import asyncio
 
+    if sys.platform == "darwin" and os.geteuid() == 0:
+        # uvloop on macOS calls setuid(0) after a job has switched to its
+        # `user`, so the job can't start (MagicStack/uvloop issue 799).
+        return asyncio.new_event_loop()
     if sys.platform != "win32":
         try:
             import uvloop

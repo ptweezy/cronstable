@@ -106,6 +106,8 @@
 - A deeply nested XCom list can't crash the daemon, whatever the system's
   default thread stack size. The mapped task that reads the list gets an
   empty fan-out.
+- On macOS, a daemon that runs as root can start a job whose group ID is
+  greater than 2147483647, such as one that sets `user: nobody`.
 - The `speedups` extra requires `uvloop` 0.19.0 or later, but earlier than
   0.24. Under a daemon that runs as root, uvloop 0.24.0 can't start a job
   that sets `user`, and its manylinux wheels fail every job launch on a host
@@ -113,6 +115,8 @@
   binaries that include uvloop take it under the same limit. An existing
   installation keeps uvloop 0.24.0 until you install the extra again, for
   example with `pip install --upgrade "cronstable[speedups]"`.
+- On macOS, a daemon that runs as root uses Python's standard event loop
+  instead of uvloop, which can't start a job that sets `user` there.
 - Before a release binary bundles uvloop, its build launches a subprocess
   on a uvloop event loop the way the job launcher does, in a new session
   and with pipes for stdout and stderr. A build where that launch fails

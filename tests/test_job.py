@@ -3360,6 +3360,33 @@ def test_demote_clears_groups_when_no_username(monkeypatch):
 
 @pytest.mark.skipif(IS_WINDOWS, reason="privilege drop is POSIX-only")
 @pytest.mark.parametrize(
+    "platform_name, gid, initgroups_gid",
+    [
+        ("darwin", 4294967294, -2),
+        ("darwin", 20, 20),
+        ("linux", 4294967294, 4294967294),
+    ],
+)
+def test_demote_passes_initgroups_a_signed_gid_on_macos(
+    monkeypatch, platform_name, gid, initgroups_gid
+):
+    calls = []
+    _record_priv_syscalls(monkeypatch, calls)
+
+    job = _make_job_with_ids(uid=gid, gid=gid, username="nobody")
+    monkeypatch.setattr(sys, "platform", platform_name)
+    job._demote()
+
+    # setgid and setuid reject a negative id, so only initgroups gets one
+    assert calls == [
+        ("initgroups", ("nobody", initgroups_gid)),
+        ("setgid", (gid,)),
+        ("setuid", (gid,)),
+    ]
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="privilege drop is POSIX-only")
+@pytest.mark.parametrize(
     "failing_call, prefix",
     [
         ("initgroups", "setgroups/initgroups:"),

@@ -2882,8 +2882,13 @@ class RunningJob:
         username = self.config.username
         try:
             if username is not None and gid is not None:
+                initgroups_gid = gid
+                if sys.platform == "darwin" and gid > 2**31 - 1:
+                    # os.initgroups takes a C int on macOS, so the gid of
+                    # `nobody` there, 4294967294, has to go in as -2
+                    initgroups_gid = gid - 2**32
                 # gives the target user exactly their own supplementary groups
-                os.initgroups(username, gid)
+                os.initgroups(username, initgroups_gid)
             else:
                 # unknown user/gid: drop all supplementary groups
                 os.setgroups([])
