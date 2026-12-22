@@ -167,6 +167,13 @@
 - At log level `DEBUG`, a job that sets `user` or `group` runs as it does at
   other levels: its stderr holds only the job's own output, and a log line
   can't hang its launch.
+- The Windows and macOS binaries, every `amd64v3` binary and image, and the
+  glibc Linux binaries for `amd64`, `arm64`, `ppc64le`, `s390x`, and `armv7`
+  run CPython 3.15.3. On Windows, a listener stays open when a client resets
+  its connection (gh-93821), and a client that sends TLS control messages
+  without reading the replies can't use up the daemon's memory (gh-160499).
+  The Windows and Linux builds in this list bundle zstd 1.6.0, which fixes
+  CVE-2026-124851.
 - The `speedups` extra requires `uvloop` 0.19.0 or later, but earlier than
   0.24. Under a daemon that runs as root, uvloop 0.24.0 can't start a job
   that sets `user`, and its manylinux wheels fail every job launch on a host

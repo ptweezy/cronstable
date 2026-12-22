@@ -1055,8 +1055,8 @@ jobs:
             runner: ubuntu-26.04
             platform: linux/amd64
             image: quay.io/pypa/manylinux2014_x86_64:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-x86_64-unknown-linux-gnu-install_only.tar.gz'
-            pysha: '182e7adf7e4f0e32dafac5143f00d466afd20eef45918ea170f78884e503ac18'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz'
+            pysha: '77d546b24ce1aa47a12680ce41ed6daab65f55777fe56de6592a1bab71dbe49f'
             floor: '2.17'
             # 64-bit, little-endian, EM_X86_64.
             archspec: elf:2:1:62
@@ -1069,8 +1069,8 @@ jobs:
             runner: ubuntu-26.04
             platform: linux/amd64
             image: quay.io/pypa/manylinux2014_x86_64:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-x86_64_v3-unknown-linux-gnu-install_only.tar.gz'
-            pysha: 'f63f23275c9ab41e59ded3d64f1efe00f51f7a2034f043e029e0c6a521a1e88e'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-x86_64_v3-unknown-linux-gnu-install_only.tar.gz'
+            pysha: 'd4e2f1e768b41dc5dcf4cd58ffbb06b6a6d371cf3d2a825b52145eab26d76991'
             floor: '2.17'
             archspec: elf:2:1:62
             nacl: hard
@@ -1080,8 +1080,8 @@ jobs:
             runner: ubuntu-26.04-arm
             platform: linux/arm64
             image: quay.io/pypa/manylinux2014_aarch64:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-aarch64-unknown-linux-gnu-install_only.tar.gz'
-            pysha: '362378c07e01f1d7b18406760ace75e794c21dfff3693535b1bbffe88eec2e52'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz'
+            pysha: '0d8b85bd41118a9fcb280fd246473671ed0ff97549cdc01908709ccb2f00ba6b'
             floor: '2.17'
             archspec: elf:2:1:183   # 64-bit, little-endian, EM_AARCH64
             nacl: hard
@@ -1094,8 +1094,8 @@ jobs:
             # manylinux_2_28: the only ppc64le cryptography wheel is tagged
             # manylinux_2_28, so the floor here is 2.28 (RHEL 8, Debian 10).
             image: quay.io/pypa/manylinux_2_28_ppc64le:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-ppc64le-unknown-linux-gnu-install_only.tar.gz'
-            pysha: 'd9af6aa7469ddfe82b6f51ad7c32565368aa124cdc83863ccae746c5a0535a73'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-ppc64le-unknown-linux-gnu-install_only.tar.gz'
+            pysha: '39b38baf06fdb425fc0bdf2d1064186628af19cf167c51cc3ff377a18b71ccaf'
             floor: '2.28'
             archspec: elf:2:1:21    # 64-bit, little-endian, EM_PPC64
             nacl: soft
@@ -1106,8 +1106,8 @@ jobs:
             platform: linux/s390x
             qemu: true
             image: quay.io/pypa/manylinux2014_s390x:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-s390x-unknown-linux-gnu-install_only.tar.gz'
-            pysha: 'd5ad8401c18d8d08f27aacf80c37530388f3e64d39be375ff7932273c1215154'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-s390x-unknown-linux-gnu-install_only.tar.gz'
+            pysha: '19f6387b7c46d59e03c9df3d94c1984fd87d59cd0a967011aad3a7653af5b0e7'
             floor: '2.17'
             archspec: elf:2:2:22    # 64-bit, BIG-endian, EM_S390
             nacl: soft
@@ -1123,8 +1123,8 @@ jobs:
             qemu: true
             # No manylinux2014 armv7l image exists; this one sets a 2.31 floor.
             image: quay.io/pypa/manylinux_2_31_armv7l:2026.08.15-1
-            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.15.2+20261110-armv7-unknown-linux-gnueabihf-install_only.tar.gz'
-            pysha: 'fdd489fc5072028cd4d1d353bba4ee33b1eec8fb6c0aa47e7e32e0ea13ed126b'
+            pyurl: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3+20261215-armv7-unknown-linux-gnueabihf-install_only.tar.gz'
+            pysha: '59b8f2ae37a6a709da3ae870a40fa1ef1d0d29d95a7e396b926718e4260e4bbd'
             floor: '2.31'
             archspec: elf:1:1:40    # 32-bit, little-endian, EM_ARM
             # Hard-float, and nothing in the bundle may need above ARMv7.
