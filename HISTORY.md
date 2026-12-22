@@ -109,6 +109,8 @@
   binaries that include uvloop take it under the same limit. An existing
   installation keeps uvloop 0.24.0 until you install the extra again, for
   example with `pip install --upgrade "cronstable[speedups]"`.
+- On macOS, a daemon that runs as root uses Python's standard event loop
+  instead of uvloop, which can't start a job that sets `user` there.
 - Before a release binary bundles uvloop, its build launches a subprocess
   on a uvloop event loop the way the job launcher does, in a new session
   and with pipes for stdout and stderr. A build where that launch fails

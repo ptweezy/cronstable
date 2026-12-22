@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -829,6 +830,25 @@ def test_version_never_builds_an_event_loop(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         main.main_loop()
     assert exc.value.code == 0
+
+
+@pytest.mark.parametrize(
+    "platform_name, euid, expected",
+    [
+        pytest.param("darwin", 0, "stock", id="macos-root"),
+        pytest.param("darwin", 501, "uvloop", id="macos-user"),
+        pytest.param("linux", 0, "uvloop", id="linux-root"),
+    ],
+)
+def test_only_root_on_macos_leaves_an_installed_uvloop_unused(
+    monkeypatch, platform_name, euid, expected
+):
+    fake_uvloop = types.SimpleNamespace(new_event_loop=lambda: "uvloop")
+    monkeypatch.setitem(sys.modules, "uvloop", fake_uvloop)
+    monkeypatch.setattr(asyncio, "new_event_loop", lambda: "stock")
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(os, "geteuid", lambda: euid, raising=False)
+    assert main._new_event_loop() == expected
 
 
 def test_daemon_executor_is_sized_and_named():

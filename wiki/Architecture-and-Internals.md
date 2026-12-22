@@ -109,8 +109,10 @@ loop for the test suite. A loop passed in stays the caller's to close, while
 one built by `_run_daemon` is closed there.
 
 The daemon runs on Windows too. On POSIX the daemon runs on uvloop when the
-`speedups` extra is installed, and on stock asyncio otherwise; Windows uses the
-Proactor loop. POSIX also wires `SIGHUP` to an immediate reload.
+`speedups` extra is installed, and on stock asyncio otherwise. On macOS, a
+daemon that runs as root always uses stock asyncio, because uvloop can't start
+a job that sets `user` there. Windows uses the Proactor loop. POSIX also wires
+`SIGHUP` to an immediate reload.
 `_run_daemon` also installs an explicitly sized,
 named default thread pool (see `executor_workers()`).
 
