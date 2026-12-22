@@ -614,13 +614,13 @@ def test_next_at_reconciles_across_a_minute_boundary(browser, tmp_path):
                     state.fetchedAt = 1000;
                     const job = state.jobs[0];
                     job.running = false;
-                    // The job fires at 12:59:59, then at 13:00:00. The
-                    // browser's clock is 10 ms behind the daemon's.
-                    job.scheduled_in = 3598.99;
+                    // The job fires at 12:55:00, then at 13:00:00. The
+                    // browser's clock is 2 s behind the daemon's.
+                    job.scheduled_in = 3298;
                     perf.renderRows();
                     const before = document.querySelector('.col-nextat span')
                       .getAttribute('title');
-                    job.scheduled_in = 3599.99;
+                    job.scheduled_in = 3598;
                     perf.renderRowsDiff();
                     const after = document.querySelector('.col-nextat span')
                       .getAttribute('title');
@@ -634,17 +634,25 @@ def test_next_at_reconciles_across_a_minute_boundary(browser, tmp_path):
                     perf.renderRows();
                     const later = document.querySelector('.col-nextat span')
                       .getAttribute('title');
-                    return {before, after, later, same: live === fresh};
+                    // a job that fires at 12:59:59, from a response that
+                    // was 900 ms old when it arrived
+                    job.schedule = '59 59 * * * * *';
+                    job.scheduled_in = 3599.9;
+                    perf.renderRows();
+                    const sec59 = document.querySelector('.col-nextat span')
+                      .getAttribute('title');
+                    return {before, after, later, sec59, same: live === fresh};
                   } finally {
                     Date.now = now;
                     performance.now = monotonic;
                   }
                 }"""
             )
-            assert result["before"] == "2026-03-07 12:59 browser time"
+            assert result["before"] == "2026-03-07 12:55 browser time"
             assert result["after"] == "2026-03-07 13:00 browser time"
             assert result["same"]
             assert result["later"] == result["after"]
+            assert result["sec59"] == "2026-03-07 12:59 browser time"
 
 
 def test_reconcile_matches_a_fresh_render_through_every_change(

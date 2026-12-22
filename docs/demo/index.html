@@ -6624,7 +6624,8 @@ var qrcode = function() {
   }
   function saveToken(v) {
     unstoredToken = "";
-    try { if (v) sessionStorage.setItem(TOKEN_KEY, v); else sessionStorage.removeItem(TOKEN_KEY); }
+    // the removal comes first, so a full storage never keeps the old token
+    try { sessionStorage.removeItem(TOKEN_KEY); if (v) sessionStorage.setItem(TOKEN_KEY, v); }
     catch (_) { unstoredToken = v; }
   }
   // Scope-aware chrome. state.auth is the /whoami payload: null means the
@@ -6754,9 +6755,13 @@ var qrcode = function() {
   function nextRunAt(job) {
     // Anchor the absolute target once per response. Recombining Date.now()
     // and performance.now() on every render can drift across a minute edge.
-    // Jobs fire on whole seconds, and the sum can land just before one, so
-    // round it.
-    return job.scheduled_in == null ? null : Math.round(state.fetchedWallAt / 1000 + job.scheduled_in) * 1000;
+    // The two clocks, the network, and the age of the response move the sum,
+    // so take the nearest instant whose second the schedule names.
+    if (job.scheduled_in == null) return null;
+    const at = state.fetchedWallAt / 1000 + job.scheduled_in;
+    const secs = (parseCron(schedOf(job)).second || {}).values || [];
+    const near = secs.length ? secs.map((s) => Math.round((at - s) / 60) * 60 + s) : [Math.round(at)];
+    return near.reduce((a, b) => (Math.abs(b - at) < Math.abs(a - at) ? b : a)) * 1000;
   }
   function queuedEntries(job) { return (job.pool || {}).queued || []; }
   function capturesLogs(job) { return !!(job.captureStdout || job.captureStderr || (job.verification || {}).configured); }

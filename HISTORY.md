@@ -22,7 +22,7 @@
   the default settings, and a token that you enter or a setting that you
   change lasts until you close or reload the page.
 - The dashboard's **Next at** column shows the minute that a job runs in,
-  even when the browser's clock is up to half a second behind the daemon's.
+  even when the browser's clock and the daemon's differ by a few seconds.
 - When you enter or change the access token, the dashboard's header shows
   the daemon's version and job-set ID without a page reload.
 - When you enter or change the access token, the dashboard's open panels

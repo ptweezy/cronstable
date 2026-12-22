@@ -804,7 +804,9 @@ The settings panel (and the command palette) expose:
 - The opt-in **[browser run history](#browser-run-history)**, with its storage stats and **export** and **clear history** buttons.
 
 All preferences are remembered in the browser's `localStorage`, so the dashboard
-comes back the way you left it.
+comes back the way you left it. In a browser that blocks site storage, your
+settings and the access token last until you close or reload the page, and the
+startup check runs on every load.
 
 ### Pair a device
 
