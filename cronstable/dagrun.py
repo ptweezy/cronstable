@@ -223,8 +223,8 @@ class TriggerInputError(ValueError):
 #: event loop.  The payload cap is dag.MAX_MAPPED_XCOM_BYTES (16 MiB), and
 #: parsing a multi-MB list inline would stall every handler and heartbeat for
 #: tens of ms per expansion; below this floor the parse is cheaper than the
-#: thread hop it would buy (a 64 KiB bytes-path parse is a few hundred us,
-#: about the hop's own dispatch cost).
+#: thread hop it would buy (a 64 KiB parse is a few hundred us, about the
+#: hop's own dispatch cost).
 _XCOM_PARSE_OFFLOAD_MIN = 64 * 1024
 
 
@@ -2175,8 +2175,8 @@ class DagScheduler:
             )
             return []
         except ValueError:
-            # undecodable bytes land here too: the bytes-path loads raises
-            # ValueError for both invalid UTF-8 and invalid JSON.
+            # undecodable bytes land here too: loads raises ValueError for
+            # both invalid UTF-8 and invalid JSON.
             logger.warning(
                 "dag %s: xcom %r from %r is not valid JSON; mapping it to an "
                 "empty fan-out",

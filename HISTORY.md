@@ -51,16 +51,20 @@
   leave the exit status at `0`.
 - Each paired device gets a `collapseId` and a `flapId` of its own for an
   alert, so a relay can't tell from them that two devices belong to one
-  installation. The ids cover the device's push token, and every node that
-  shares the device registry derives the same ids for a device.
+  installation. Both IDs cover the device's push token. Every node that
+  shares the device registry derives the same `collapseId` for an alert to
+  a device. The daemon ignores cookies from the relay, which could link the
+  devices the same way.
 - Upgrade every node of a cluster together. While 1.2.78 runs beside an
   earlier version, an alert that nodes of both versions report can reach a
-  device twice. A job that the relay is suppressing for flapping starts a
-  new flap budget after the upgrade.
+  device twice. An alert that a daemon raises again after the upgrade, such
+  as an approval gate that is still waiting, appears beside the earlier
+  notification instead of replacing it. A job that the relay is suppressing
+  for flapping starts a new flap budget after the upgrade.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
-  images leave out `orjson`, because its published vulnerabilities have no
-  fixed release: GHSA-x24x-6cph-g679, GHSA-8w9h-qcf8-jg86,
+  images leave out `orjson`, because four of its published vulnerabilities
+  have no fixed release: GHSA-x24x-6cph-g679, GHSA-8w9h-qcf8-jg86,
   GHSA-gxwc-9pfr-x84p, and GHSA-xx49-6mph-j9xm.
 - A `pip` upgrade leaves an installed `orjson` in place, and cronstable
   doesn't import it. To remove it, run `pip uninstall orjson`.
@@ -69,10 +73,11 @@
 - A deeply nested XCom list can't crash the daemon, whatever the system's
   default thread stack size. The mapped task that reads the list gets an
   empty fan-out.
-- The `speedups` extra requires `uvloop` 0.19.0 or newer and below 0.24.
+- The `speedups` extra requires `uvloop` 0.19.0 or later, but earlier than
+  0.24.
   Under a daemon that runs as root, uvloop 0.24.0 can't start a job that
   sets `user`, and its manylinux wheels fail every job launch on a host
-  with glibc older than 2.26. The container images and the release binaries
+  with glibc earlier than 2.26. The container images and the release binaries
   that include uvloop take it under the same limit. An existing
   installation keeps uvloop 0.24.0 until you install the extra again, for
   example with `pip install --upgrade "cronstable[speedups]"`.

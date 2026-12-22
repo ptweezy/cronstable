@@ -1492,9 +1492,9 @@ def plan_and_claim(
             # plain read.
             return _DOC_KEEP, result
         # deep copy, so the transform stays pure and retryable.  This runs
-        # inside the document flock on every advance, so deepcopy_json
-        # matters for a large run document (up to MAX_MAPPED_ITEMS task
-        # entries).
+        # inside the document flock on every advance, so the cost of the
+        # copy matters for a large run document (up to MAX_MAPPED_ITEMS
+        # task entries).
         working = _json.deepcopy_json(body)
         _propagate_and_claim(
             spec, working, now, proc, host, result, conditions, expansions

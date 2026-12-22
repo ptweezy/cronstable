@@ -183,10 +183,15 @@ Check these differences when migrating:
   the crontab's assignments, the same rule as YAML jobs. A crontab that
   relied on cron's minimal `PATH` behaves the same after it sets `PATH=`
   itself, as most already do.
+- **The day of the month and the day of the week must both match.** For an
+  entry that restricts both fields, cron runs the job on the days that match
+  either one. cronstable runs it on the days that match both, so
+  `0 0 13 * 5` runs on Friday the 13th alone. The
+  [schedule linter](Schedule-Linting) warns about an entry such as this one.
 - **Nicknames are case-insensitive.** cronie matches a nickname in
   lowercase only and rejects an `@REBOOT` entry as a `bad time specifier`.
-  cronstable reads that entry as `@reboot`. A crontab that cron accepts
-  reads the same way in cronstable.
+  cronstable reads that entry as `@reboot`. Every nickname that cronie
+  accepts reads the same way in cronstable.
 
 ## Migrating to YAML
 

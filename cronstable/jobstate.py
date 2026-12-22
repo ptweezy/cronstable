@@ -139,8 +139,7 @@ def _check_size(kind: str, value: Any, max_bytes: int) -> None:
     The check runs against the value in its :data:`_STORE_WRAPPER_DEPTH`
     wrapper, so a nesting-bound verdict here matches the one the write will
     reach.  The size is then measured against the persisted (compact) bytes of
-    the value itself, not a looser stdlib estimate, so the limit means what it
-    says.
+    the value itself, so the limit means what it says.
     """
     try:
         _json.ensure_portable(_as_stored(value))

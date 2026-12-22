@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install ONE optional extra into the current build env and prove it works,
 # with the failure policy the calling lane chose. The release binary lanes
-# bundle uvloop, pynacl, cryptography and zeroconf in per-lane subsets and
-# policies; this replaces their hand-spelled install+verify blocks so the
+# bundle uvloop, isal, pynacl, cryptography and zeroconf in per-lane subsets
+# and policies; this replaces their hand-spelled install+verify blocks so the
 # choreography lives once.
 #
 # Everything here happens in the BUILD env. The lanes that bundle

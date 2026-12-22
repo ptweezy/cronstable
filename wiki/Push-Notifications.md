@@ -8,10 +8,11 @@ The encryption model: the daemon seals each alert to every paired device's
 public key under the device's sealing suite (a libsodium sealed box for
 `x25519`, X-Wing HPKE for `xwing`), so only that device's private key can
 open the payload. That key is generated on the phone and never leaves it.
-The relay forwards alerts to the platform push service (APNs), and sees only
-a device token, a ciphertext, an opaque coalescing hash (keyed with a
-per-installation salt the relay never sees), a priority, and an event flag,
-never job names, hostnames, or log lines.
+The relay forwards alerts to the platform push service (APNs). It receives a
+device token, a sealing suite, a ciphertext, opaque hashes for coalescing and
+flap suppression (keyed with a per-installation salt the relay never sees), a
+priority, and an event flag, never job names, hostnames, or log lines. It also
+sees the network address that each request comes from.
 
 ## Enabling push
 

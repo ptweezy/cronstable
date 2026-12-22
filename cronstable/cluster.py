@@ -1997,9 +1997,9 @@ class ClusterManager(LeadershipBackend):
         try:
             data = _json.loads(raw)
         except (ValueError, RecursionError):
-            # unparseable JSON or a deeply-nested document (RecursionError
-            # is not a ValueError): a failed observation; letting it escape
-            # would skip record_failure and freeze the peer's stale view.
+            # unparseable JSON or a deeply nested document: a failed
+            # observation; letting it escape would skip record_failure and
+            # freeze the peer's stale view.
             self.view.record_failure(
                 host, "invalid JSON in /peer response", untrusted=False
             )

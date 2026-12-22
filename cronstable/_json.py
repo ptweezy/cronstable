@@ -1,9 +1,10 @@
 """JSON for the data cronstable stores, sends to peers, and serves.
 
-The standard library does the parsing and encoding, so bytes from a job, a
-peer, or an HTTP client never reach a third-party native parser.  orjson
-isn't an option, even as an optional extra: its published vulnerabilities,
-heap overflows among them, have no fixed release as of 3.13.0.
+The standard library does the parsing and encoding, so JSON from a job, a
+peer, or an HTTP client never reaches a third-party native parser.  orjson
+isn't an option, even as an optional extra: four of its published
+vulnerabilities, heap overflows among them, have no fixed release as of
+3.13.0.
 
 These helpers add the portable-value contract: what one node writes, every
 node reads back unchanged.  A fleet can include a node on 1.2.77 or
@@ -49,7 +50,7 @@ MAX_DEPTH = 128
 # the integer hook, which costs a call per integer.  A run inside a string or
 # a float costs those calls and never a refusal.  Mapping every digit to ``0``
 # and every other byte to a space finds a run in two memcpy-speed C loops,
-# about 21 times faster than a regex.
+# more than ten times faster than a regex.
 _DIGIT_RUN_TR = bytes.maketrans(
     bytes(range(256)),
     bytes((0x30 if 0x30 <= c <= 0x39 else 0x20) for c in range(256)),
@@ -159,7 +160,7 @@ def ensure_portable(obj: Any, _depth: int = 0) -> None:
 
 
 def _portable_items(obj: Any, _depth: int) -> None:
-    """:func:`ensure_portable`'s dict branch, in the order it always ran.
+    """:func:`ensure_portable`'s dict branch: each key, then its value.
 
     The per-value leaf test is one-sided: it clears only a value that is
     definitely portable (an ASCII str, an in-window int, a finite float,
@@ -243,8 +244,9 @@ _WIDE_INT_DECODER = _stdlib.JSONDecoder(
     parse_int=_checked_parse_int,
     parse_constant=_refuse_constant,
 )
-# No cycle check: it is a tenth of an encode, and a cycle ends in the depth
-# bound of :func:`ensure_portable` or in the encoder's RecursionError.
+# The cycle check is off.  It costs a tenth of an encode, and a cycle ends in
+# the depth bound of :func:`ensure_portable` or in the encoder's
+# RecursionError.
 _ENCODER = _stdlib.JSONEncoder(
     ensure_ascii=False,
     check_circular=False,
@@ -268,9 +270,10 @@ def dumps_bytes(
     ``trusted`` skips the portability walk for a payload that the daemon
     built out of values it computed (a lease record written every few
     seconds is the motivating case): the caller vouches that it holds no
-    out-of-window integer and no non-string key, the two violations that the
-    encoder doesn't refuse by itself.  Never pass it for a stored value that
-    embeds job-supplied or store-read data.
+    out-of-window integer, no non-string key, and no nesting deeper than
+    :data:`MAX_DEPTH`, the violations that the encoder doesn't refuse by
+    itself.  Never pass it for a stored value that embeds job-supplied or
+    store-read data.
     """
     if not trusted:
         ensure_portable(obj)
@@ -285,7 +288,7 @@ def dumps_bytes(
 
 
 def response_bytes(payload: Any) -> bytes:
-    """Serialize a response body, whatever it holds.
+    """Serialize a response body, values outside the contract included.
 
     A response is transient, never a durable record, so a value outside the
     contract must not fail the request.  A non-finite float becomes ``null``,
@@ -306,9 +309,10 @@ def loads(data: bytes | str) -> Any:
     Every number in the result is a finite float or an integer in the 64-bit
     window, and every string has a UTF-8 form.  Text that spells anything
     else raises :class:`UnsupportedValue`, and so does nesting too deep for
-    the interpreter.  Bytes decode as strict UTF-8, because the stdlib's own
-    guess would accept a byte order mark, UTF-16, and UTF-32, which orjson
-    refuses.
+    the interpreter.  Invalid JSON, an integer literal longer than ``int()``
+    takes, and input with no UTF-8 form raise another ``ValueError``.  Bytes
+    decode as strict UTF-8, because the stdlib's own guess would accept a
+    byte order mark, UTF-16, and UTF-32, which orjson refuses.
     """
     if isinstance(data, str):
         text, raw = data, data.encode("utf-8")

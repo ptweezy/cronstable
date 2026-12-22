@@ -86,7 +86,8 @@ defines each construction.
 The relay sees up to two identifiers for each alert to a device, `collapseId`
 and `flapId`. Each is the first 32 hex characters of a SHA-256 digest over a
 salt, the device's push token, and the alert's identity. The salt is 128 bits
-from the operating system.
+from the operating system. The `collapseId` of a test alert is 128 random
+bits instead.
 
 A device key's fingerprint, which an operator compares against the one the
 app shows, is the first 12 hex characters of the SHA-256 digest of the key.
