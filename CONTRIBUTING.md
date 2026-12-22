@@ -232,8 +232,9 @@ python scripts/generate_build_files.py --pin fedora:45@sha256:<digest>
 
 `requirements/min.txt` pins the minimum runtime and test dependency versions
 for `tox -e mindeps`. Each file in `pyinstaller/requirements/` holds one
-optional dependency's minimum version, and the binary build jobs choose which
-of them each platform installs.
+optional dependency's minimum version, and `uvloop.txt` also holds its cap
+from `pyproject.toml`. The binary build jobs choose which of them each
+platform installs.
 
 CI also tests the free-threaded builds, Python 3.14t and 3.15t. With one of
 them installed, run `tox -e py314t-posix` or `tox -e py315t-posix`.

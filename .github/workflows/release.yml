@@ -1231,8 +1231,12 @@ jobs:
               $PIP install -r pyinstaller/build-requirements.txt
               $PIP install .                    # bakes the pinned version into cronstable/version.py
               # Bundle uvloop (the `speedups` extra): a wheel on amd64/arm64,
-              # else a source build. verify_extra.py uninstalls a build that
-              # cannot run a loop (QEMU can miscompile), leaving asyncio.
+              # else a source build. "@" is the requirement generated from
+              # pyproject.toml, with the cap that the extra sets and explains
+              # there. verify_extra.py launches a subprocess on the loop as
+              # the job launcher does, and the soft policy uninstalls a build
+              # that fails, leaving asyncio. QEMU can miscompile a source
+              # build, and a wheel can need a newer glibc than this image has.
               sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
               # Bundle isal (SIMD gzip, from the `speedups` extra) from a wheel
               # on amd64/arm64, never a source build (it needs nasm). Without
@@ -2596,7 +2600,8 @@ jobs:
             $PIP install -r pyinstaller/build-requirements.txt
             $PIP install .                    # bakes the pinned version into cronstable/version.py
 
-            # Bundle uvloop: the pkg_add py3-uvloop already meets the floor.
+            # Bundle uvloop: the pkg_add py3-uvloop already meets the floor
+            # and the cap.
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             # Bundle pynacl against the port libsodium.
             CFLAGS="-I/usr/local/include"
@@ -2708,8 +2713,8 @@ jobs:
             $PIP install -r pyinstaller/build-requirements.txt
             $PIP install .                    # bakes the pinned version into cronstable/version.py
 
-            # pkgsrc provides uvloop above the floor, so it is not a source
-            # build.
+            # pkgsrc provides uvloop above the floor and below the cap, so it is
+            # not a source build.
             sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"
             # Bundle pynacl against the pkgsrc libsodium.
             SODIUM_INSTALL=system \
