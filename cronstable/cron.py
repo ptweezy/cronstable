@@ -1685,22 +1685,12 @@ def _json_response(
     status: int = 200,
     headers: Any | None = None,
 ) -> web.Response:
-    """A JSON ``web.Response`` serialized with the orjson-accelerated encoder.
-
-    A web response is transient, never a durable cross-fleet record, so the
-    encode is ``trusted`` and a non-portable value falls back to the stdlib
-    instead of 500ing; the stdlib flavour raises bare ``ValueError`` on
-    non-finite floats, hence the wide except. The endpoint's own
-    Content-Type wins over configured ``web.headers`` (the _api_error rule).
-    """
-    try:
-        body = _json.dumps_bytes(payload, trusted=True)
-    except (_json.UnsupportedValue, ValueError, TypeError):
-        body = json.dumps(payload, default=str).encode("utf-8")
+    """A JSON ``web.Response``. The endpoint's own Content-Type wins over
+    configured ``web.headers`` (the _api_error rule)."""
     if headers is not None:
         headers = _strip_content_type(headers)
     return web.Response(
-        body=body,
+        body=_json.response_bytes(payload),
         status=status,
         headers=headers,
         content_type="application/json",
@@ -1861,28 +1851,18 @@ def _jobs_response_product(
     mutates ``payload`` in place, which each build owns exclusively
     (single-flight, or one executor hop).
 
-    ``trusted=True`` and SHA-256 deliberately differ from durable-record
-    rules: two builds disagreeing degrades a 304 into a 200, never a wrong
-    answer. The body carries no per-request secret, so BREACH/CRIME has
+    Two builds that disagree on the tag degrade a 304 into a 200, never a
+    wrong answer. The body carries no per-request secret, so BREACH/CRIME has
     nothing to leak; the If-None-Match check stays in the handler because
     one product is shared across every concurrent poller.
     """
     # the body serializes before the swap below, while the rows still hold
     # the relative values it shows
-    try:
-        body = _json.dumps_bytes(payload, trusted=True)
-    except (_json.UnsupportedValue, ValueError, TypeError):
-        body = json.dumps(payload, default=str).encode("utf-8")
+    body = _json.response_bytes(payload)
     for job in payload:
         job["scheduled_in"] = next_fire.get(job["name"])
-    try:
-        raw = _json.dumps_bytes(payload, trusted=True)
-    except (_json.UnsupportedValue, ValueError, TypeError):
-        # the stdlib flavour cannot render a datetime, so a no-orjson
-        # install always lands here; determinism is all the tag needs.
-        raw = json.dumps(payload, separators=(",", ":"), default=str).encode(
-            "utf-8"
-        )
+    # str() renders the datetimes; determinism is all the tag needs
+    raw = json.dumps(payload, separators=(",", ":"), default=str).encode()
     etag = '"' + hashlib.sha256(raw).hexdigest()[:32] + '"'
     if len(body) >= _GZIP_MIN_BYTES:
         return etag, body, _gzip_body(body)
@@ -1948,7 +1928,7 @@ def _cachable_json_response(
     The memoized product still builds both eagerly, and must: it is shared
     across pollers with mixed ``Accept-Encoding`` and ``If-None-Match``.
     """
-    body = _json_body(payload)
+    body = _json.response_bytes(payload)
     etag = (
         '"' + hashlib.sha256(body).hexdigest()[:32] + '"' if use_etag else None
     )
@@ -1982,23 +1962,10 @@ def _cachable_json_product(
     body bytes, so a 304 is served only for a byte-identical
     representation. Built once per memo window, however many pollers land.
     """
-    body = _json_body(payload)
+    body = _json.response_bytes(payload)
     etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
     gz = _gzip_body(body) if len(body) >= _GZIP_MIN_BYTES else None
     return etag, body, gz
-
-
-def _json_body(payload: Any) -> bytes:
-    """A payload's response bytes: the portable encoder, then the fallback.
-
-    The one serialize both the memoized product and the single-caller
-    response take, so the fallback for a payload the portable encoder
-    refuses cannot drift between them.
-    """
-    try:
-        return _json.dumps_bytes(payload, trusted=True)
-    except (_json.UnsupportedValue, ValueError, TypeError):
-        return json.dumps(payload, default=str).encode("utf-8")
 
 
 def _metrics_response_product(
@@ -2018,8 +1985,7 @@ def _metrics_response_product(
 
 # Each frame's bytes up to the encoded line, for every stream name a job
 # publishes (RunningJob's output_prefix makes the verify.* pair). A head
-# plus the line's JSON string is the same bytes the full dict encodes to,
-# on either JSON backend.
+# plus the line's JSON string is the same bytes the full dict encodes to.
 _SSE_LINE_HEADS = {
     name: b'event: line\ndata: {"stream":"' + name.encode() + b'","line":'
     for name in ("stdout", "stderr", "verify.stdout", "verify.stderr")
@@ -2030,8 +1996,8 @@ def _sse_frame(stream_name: str, line: str) -> bytes:
     """One ``event: line`` SSE frame, built in bytes throughout.
 
     ``trusted=True`` is sound by construction rather than by vouching for
-    the job's output: both values are ``str``, and the portability walk only
-    ever rejects non-finite floats.
+    the job's output: both values are ``str``, and the output decoder
+    replaces undecodable bytes, so a line holds no lone surrogate.
     """
     head = _SSE_LINE_HEADS.get(stream_name)
     if head is not None:

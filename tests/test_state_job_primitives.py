@@ -432,10 +432,10 @@ async def test_kv_size_limit(fs_backend):
 
 
 async def test_kv_rejects_non_portable_values(fs_backend):
-    # H9/M26: a NaN/Infinity float or a >64-bit int is written differently (or
-    # unreadably) with vs. without orjson, so on a mixed fleet it corrupts the
-    # store.  It must be refused at the boundary with a clean 400, on every
-    # node, BEFORE any write -- not accepted here and unreadable elsewhere.
+    # H9/M26: some node of a mixed fleet misreads a NaN/Infinity float or a
+    # >64-bit int, or can't read it.  It must be refused at the boundary with
+    # a clean 400, on every node, BEFORE any write -- not accepted here and
+    # unreadable elsewhere.
     backend = fs_backend
     for bad in (float("inf"), float("nan"), 2**64, {"x": float("-inf")}):
         with pytest.raises(JobStateError) as ei:
@@ -450,9 +450,9 @@ async def test_kv_rejects_non_portable_values(fs_backend):
 
 
 async def test_cursor_rejects_non_portable_value(fs_backend):
-    # the exact reported vector: `cursor advance wm 1e400` (-> inf) on a
-    # non-orjson node would persist `{"value":Infinity}` that orjson nodes
-    # cannot read, wedging the cursor.  Refuse it up front.
+    # the exact reported vector: `cursor advance wm 1e400` (-> inf).  A
+    # stored `{"value":Infinity}` is one that a node with orjson can't read,
+    # which wedges the cursor.  Refuse it up front.
     backend = fs_backend
     with pytest.raises(JobStateError) as ei:
         await jobstate.cursor_advance(backend, "etl", "wm", float("1e400"))

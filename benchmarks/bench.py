@@ -5227,76 +5227,20 @@ def _sample_doc():
 @bench(
     "json.roundtrip_3k",
     "json",
-    detail="dumps_bytes + loads of a run document x3k (stdlib backend)",
+    detail="dumps_bytes + loads of a run document x3k",
 )
 def bench_json_roundtrip():
-    """The STDLIB flavour of the shared JSON helpers, pinned.
-
-    The perf venvs now install orjson (production's default backend in the
-    binaries and Docker images), which would silently turn this metric into
-    a duplicate of json.roundtrip_orjson_3k and drop stdlib-fallback
-    coverage -- the flavour every lean architecture without orjson wheels
-    still runs.  So orjson is masked (sys.modules + reload) around the
-    region and restored afterwards; on a venv without orjson this is the
-    plain pre-split metric.
-    """
-    import importlib
-
+    """The shared JSON helpers on a 50-task run document."""
     try:
         from cronstable import _json as json_mod
     except ImportError as exc:
         raise Skip("cronstable._json unavailable: %r" % exc) from None
     doc = _sample_doc()
     n = _n(3000)
-    masked = getattr(json_mod, "orjson", None) is not None
-    saved = None
-    if masked:
-        saved = sys.modules.pop("orjson", None)
-        sys.modules["orjson"] = None  # import now raises ImportError
-        importlib.reload(json_mod)
-    try:
-        if getattr(json_mod, "orjson", None) is not None:
-            raise RuntimeError("orjson mask failed; still on the fast path")
-        dumps_bytes, loads = json_mod.dumps_bytes, json_mod.loads
-        t0 = time.perf_counter()
-        for _ in range(n):
-            loads(dumps_bytes(doc))
-        return time.perf_counter() - t0
-    finally:
-        if masked:
-            if saved is not None:
-                sys.modules["orjson"] = saved
-            else:
-                sys.modules.pop("orjson", None)
-            importlib.reload(json_mod)
-
-
-@bench(
-    "json.roundtrip_orjson_3k",
-    "json",
-    detail="dumps_bytes + loads of a run document x3k (orjson backend)",
-)
-def bench_json_roundtrip_orjson():
-    """The orjson dispatch path, which had never once run on the scale.
-
-    The perf venvs historically installed plain '.', so production's
-    default backend in the binaries and Docker images -- including the
-    _ensure_finite pre-walk and the wrapper paths, the exact regression
-    class the 1.2.25 hardening hit -- had zero coverage.  Skips (never
-    fails) when orjson is absent, e.g. on a lean-architecture local run.
-    """
-    try:
-        from cronstable import _json as json_mod
-    except ImportError as exc:
-        raise Skip("cronstable._json unavailable: %r" % exc) from None
-    if getattr(json_mod, "orjson", None) is None:
-        raise Skip("orjson not installed; the stdlib flavour is "
-                   "json.roundtrip_3k")
-    doc = _sample_doc()
-    n = _n(3000)
+    dumps_bytes, loads = json_mod.dumps_bytes, json_mod.loads
     t0 = time.perf_counter()
     for _ in range(n):
-        json_mod.loads(json_mod.dumps_bytes(doc))
+        loads(dumps_bytes(doc))
     return time.perf_counter() - t0
 
 
@@ -5306,14 +5250,12 @@ def bench_json_roundtrip_orjson():
     detail="loads of a run document carrying one 19-digit integer x2k",
 )
 def bench_json_loads_wide_int():
-    """The verification parse behind an integer the backends disagree on.
+    """The parse of a payload that holds a run of 19 digits.
 
-    A run of 19 digits anywhere in a payload (a nanosecond timestamp, a
-    snowflake id, digits inside a string) makes loads run the stdlib
-    parser with an integer hook as well, because orjson narrows an
-    out-of-window integer to a float in silence.  _sample_doc holds no
-    such run, so json.roundtrip_* never time this arm, which costs about
-    2.7 times a plain orjson load.
+    Such a run (a nanosecond timestamp, a snowflake id, digits inside a
+    string) makes loads check every integer against the portable 64-bit
+    window through a parse hook.  _sample_doc holds no such run, so
+    json.roundtrip_3k never times this arm.
     """
     try:
         from cronstable import _json as json_mod
@@ -12908,8 +12850,7 @@ def bench_push_seal():
     iterative trim loop -- the same iterative-trim class as the fixed
     env-interpolation quadratic -- actually executes; a tail-less event
     times ~90% pinned libsodium C that cronstable code cannot regress.
-    Skips (never fails) when PyNaCl is absent; not in the never-skip net
-    for the same reason as the orjson twin (optional dependency).
+    Skips (never fails) when PyNaCl, an optional dependency, is absent.
     """
     try:
         from cronstable import push as push_mod
@@ -13977,7 +13918,7 @@ def bench_mem_tui_state():
 
 
 def _cronstable_meta():
-    meta = {"version": None, "orjson": False, "uvloop": False, "isal": False}
+    meta = {"version": None, "uvloop": False, "isal": False}
     try:
         from cronstable.version import version as ver
 
@@ -13989,12 +13930,6 @@ def _cronstable_meta():
             meta["version"] = md_version("cronstable")
         except Exception:
             pass
-    try:
-        import orjson  # noqa: F401
-
-        meta["orjson"] = True
-    except ImportError:
-        pass
     # Recorded, not exercised: every shipped Linux binary and Docker image
     # prefers uvloop, while the whole suite runs on stock asyncio (a full
     # uvloop lane is waived in benchmarks/README.md).  Stamping the flag
@@ -14284,7 +14219,6 @@ def main(argv=None):
         "warmups": _warmups(),
         "stabilized": stabilized,
         "cronstable_version": meta["version"],
-        "orjson": meta["orjson"],
         "uvloop": meta["uvloop"],
         "isal": meta["isal"],
         "python": _platform.python_version(),

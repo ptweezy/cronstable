@@ -17,7 +17,7 @@ import types
 import jsonschema
 import pytest
 
-from cronstable import _json, dagrun
+from cronstable import dagrun
 from cronstable import mcp as mcp_mod
 from cronstable.config import _build_mcp_config, parse_config_string
 from cronstable.cron import (
@@ -129,14 +129,10 @@ def _run_info(outcome, *, dur=1.0, exit_code=0):
 
 
 def test_dumps_falls_back_for_nonportable_values():
-    # A transient MCP response encodes trusted, as a REST response does, and
-    # a value the encoder refuses must not 500 it. orjson writes a
-    # non-finite float as null; the stdlib flavour refuses one, and the
-    # stdlib fallback writes it as Infinity.
-    expected = b"Infinity" if _json.orjson is None else b"null"
-    assert mcp_mod._dumps(float("inf")) == expected
+    # A value the encoder refuses must not 500 a transient MCP response, and
+    # a client's JSON parser must be able to read what replaces it.
+    assert mcp_mod._dumps(float("inf")) == b"null"
     assert mcp_mod._dumps({"v": 1}) == b'{"v":1}'
-    # neither encoder takes a set, so the fallback writes its str()
     assert json.loads(mcp_mod._dumps({"v": {1, 2}})) == {"v": "{1, 2}"}
 
 

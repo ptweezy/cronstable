@@ -232,10 +232,7 @@ def _parse_portable_xcom(data: bytes) -> Any:
     """Parse a mapped-task XCom payload; portability-check a usable list.
 
     Factored out of :meth:`DagScheduler._read_xcom_list` so the large-payload
-    branch can run the whole thing on a worker thread.  The bytes go
-    straight to ``_json.loads`` so the parser uses its bytes-branch
-    translate fast path for the wide-int prescan without allocating a decoded
-    str copy.
+    branch can run the whole thing on a worker thread.
     An over-long list skips the portability walk on purpose:
     ``_apply_expansion`` rejects it at its own MAX_MAPPED_ITEMS check, so
     the O(len) walk would be pure waste on a list never embedded in the run
@@ -2162,8 +2159,8 @@ class DagScheduler:
             else:
                 parsed = _parse_portable_xcom(data)
         except _json.UnsupportedValue as exc:
-            # a value that parses but is not fleet-portable (an int outside
-            # the 64-bit window, a non-finite float): embedding it in the
+            # a value that is not fleet-portable (an int outside the 64-bit
+            # window, a non-finite float, deep nesting): embedding it in the
             # run document would make _json.dumps_bytes raise on every
             # advance, wedging the run forever. Treat a mis-published
             # upstream like the not-a-list case: warn and map to empty.

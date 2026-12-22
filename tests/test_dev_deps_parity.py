@@ -16,8 +16,7 @@ def test_playwright_is_installed_where_a_wheel_exists():
     # schedule dialect shipped with nothing comparing it to the first.
     # The dev extra installs playwright wherever a wheel exists;
     # this fails loudly if that line is dropped or its marker stops matching,
-    # instead of degrading back to a silent skip (the same way the orjson
-    # guard in tests/test_json_portability.py works).
+    # instead of degrading back to a silent skip.
     #
     # It deliberately says nothing about the browser: `playwright install
     # chromium` is a separate step pip cannot perform, and the differential

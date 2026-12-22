@@ -418,11 +418,9 @@ async def test_mapped_upstream_nonportable_value_does_not_wedge(
 ):
     # A mapped task whose upstream publishes a value that PARSES but is not
     # fleet-portable (an int outside the 64-bit window) must not wedge the run.
-    # On the stdlib-json baseline the value stays an exact out-of-range int, so
-    # embedding it in the run document would raise UnsupportedValue on EVERY
-    # advance forever; _read_xcom_list now drops it to an empty fan-out. (With
-    # orjson the loader coerces/rejects it first; either way the run must reach
-    # a terminal state, never wedge.)
+    # Embedding it in the run document would raise UnsupportedValue on EVERY
+    # advance forever, so _read_xcom_list reads the value as an empty fan-out
+    # and the run reaches a terminal state.
     yaml = (
         "dags:\n  - name: np\n    tasks:\n"
         "      - id: gen\n        command: 'x'\n"
@@ -3351,10 +3349,7 @@ async def test_read_xcom_list_non_portable_value_is_empty(
     )
 
     # Force the portability check to reject the parsed list, standing in
-    # for an out-of-64-bit-window int / non-finite float that the stdlib
-    # accepts but orjson cannot round-trip. (Such values cannot be
-    # produced as literal bytes on an orjson host, so the branch is driven
-    # by making the collaborating check raise.)
+    # for a value nested too deep for the store.
     def _reject(_value):
         raise dagrun._json.UnsupportedValue("not fleet-portable")
 

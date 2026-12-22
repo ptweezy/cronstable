@@ -180,12 +180,12 @@ audits found the relative gate alone could not deliver them:
   floor-bound metric, so an undersized workload is visible and fixable
   instead of silently ungated.
 - **Comparability.** The two sides must agree on python version, platform,
-  run mode, and the optional-backend state (orjson, uvloop, isal). A pairing
+  run mode, and the optional-backend state (uvloop, isal). A pairing
   that differs is refused outright (exit 2, never a verdict): a one-sided
   backend would report a backend swap as a large code regression, or mask a
-  real one. The CI perf job installs orjson and isal into BOTH venvs, the
-  backends the binaries and Docker images ship, and deliberately NOT uvloop
-  (see the waivers below).
+  real one. The CI perf job installs isal, which the binaries and Docker
+  images ship, into BOTH venvs, and deliberately NOT uvloop (see the waivers
+  below).
 
 `bench.py` also stamps per-benchmark wall clock (fixtures included) into
 every result row and prints its ten slowest benchmarks per run, so the CI

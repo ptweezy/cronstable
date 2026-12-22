@@ -59,45 +59,23 @@ MAX_LOCK_PERMITS = 1024
 # Ceiling on a per-acquire lock TTL, bounding the other caller-supplied
 # dimension of the acquire loop.  ``ttl`` comes straight from the request body
 # (argparse ``type=float`` happily produces ``inf``/``nan``), and a non-finite
-# value is poison: ``expires_at = now + inf`` is ``inf``, which orjson
-# persists as ``expiresAt: null`` in the lease file -- every later read then
-# fails as unreadable, acquire fails CLOSED, release cannot repair it and the
-# sweeper refuses to reclaim it, permanently bricking that lock fleet-wide.
+# value has no JSON form, so the store can't write the lease that holds it.
 # Non-finite is rejected outright; a finite TTL is clamped into
 # [5s, MAX_LOCK_TTL]. The 30-day maximum allows long-running jobs while
 # keeping a crashed holder's lease reclaimable.
 MAX_LOCK_TTL = 30 * 86400.0
 
 
-def _json_response(
-    payload: Any, *, status: int = 200, trusted: bool = False
-) -> web.Response:
-    """A JSON ``web.Response`` serialized with the orjson-accelerated encoder.
+def _json_response(payload: Any, *, status: int = 200) -> web.Response:
+    """A JSON ``web.Response``.
 
     The local twin of :func:`cronstable.cron._json_response` (this module
-    deliberately does not import cron, which imports it): it serializes with
-    :func:`cronstable._json.dumps_bytes` instead of the stdlib ``json.dumps``
-    aiohttp's ``web.json_response`` reaches for, so a response ships compact
-    separators and, where orjson is installed, encodes several times faster.
-    A web response is transient rather than a durable cross-fleet record, so a
-    value the portability gate rejects falls back to the stdlib and never 500s
-    the endpoint.
-
-    ``trusted`` skips that gate, and is for payloads whose every value the
-    daemon computed itself.  It is deliberately NOT set on the handlers that
-    echo store-read or request-supplied values (the kv/cursor reads, the kv and
-    artifact listings): those carry whatever a job wrote, which is exactly the
-    input the gate exists for.
+    deliberately does not import cron, which imports it).
     """
-    try:
-        body = _json.dumps_bytes(payload, trusted=trusted)
-    except (_json.UnsupportedValue, ValueError):
-        # ValueError as well as UnsupportedValue: the no-orjson flavour of
-        # dumps_bytes keeps allow_nan=False, which surfaces a non-finite
-        # float from a trusted caller as the stdlib's bare ValueError.
-        body = json.dumps(payload, default=str).encode("utf-8")
     return web.Response(
-        body=body, status=status, content_type="application/json"
+        body=_json.response_bytes(payload),
+        status=status,
+        content_type="application/json",
     )
 
 
@@ -328,10 +306,8 @@ class JobLockManager:
         else:
             ttl = float(ttl)
             if not math.isfinite(ttl):
-                # inf/nan would flow into expires_at and persist a lease no
-                # code path can ever read, release or reclaim (see
-                # MAX_LOCK_TTL); the lease writer's trusted=True fast path
-                # vouches for exactly this value, so it must be finite here.
+                # the store can't write a non-finite expires_at (see
+                # MAX_LOCK_TTL)
                 raise JobStateError("ttl must be a finite number")
             ttl = min(max(5.0, ttl), MAX_LOCK_TTL)
         block_seconds = float(block_seconds)
@@ -726,7 +702,6 @@ class JobStateAPI:
                         "is in the cronstable log"
                     },
                     status=503,
-                    trusted=True,
                 )
             except Exception:  # noqa: BLE001 - the envelope's last arm
                 # Without this the 500 was the one status a job's client
@@ -745,7 +720,6 @@ class JobStateAPI:
                         "cronstable log"
                     },
                     status=500,
-                    trusted=True,
                 )
 
         return [error_mw]
@@ -874,8 +848,7 @@ class JobStateAPI:
                 "scheduledAt": ctx.scheduled_at,
                 "host": ctx.host,
                 "defaultScope": ctx.default_scope,
-            },
-            trusted=True,
+            }
         )
 
     # --- handlers: kv ----------------------------------------------------
@@ -906,9 +879,7 @@ class JobStateAPI:
             payload.get("value"),
             max_bytes=self._max_value_bytes,
         )
-        return _json_response(
-            {"ok": True, "updatedAt": body["updatedAt"]}, trusted=True
-        )
+        return _json_response({"ok": True, "updatedAt": body["updatedAt"]})
 
     async def _h_kv_delete(self, request: web.Request) -> web.Response:
         ctx = self._run(request)
@@ -916,7 +887,7 @@ class JobStateAPI:
         scope = self._scope(ctx, payload.get("scope"))
         key = self._require(payload.get("key"), "key")
         existed = await jobstate.kv_delete(self._backend(), scope, key)
-        return _json_response({"existed": existed}, trusted=True)
+        return _json_response({"existed": existed})
 
     async def _h_kv_list(self, request: web.Request) -> web.Response:
         ctx = self._run(request)
@@ -981,8 +952,8 @@ class JobStateAPI:
         except (TypeError, ValueError) as ex:
             raise JobStateError("ttl must be a number") from ex
         if not math.isfinite(ttl):
-            # inf would make the claim's expiresAt non-finite, which is not
-            # fleet-portable JSON (orjson rewrites it to null).
+            # inf would make the claim's expiresAt non-finite, which the
+            # store refuses to write.
             raise JobStateError("ttl must be a finite number")
         result = await jobstate.idempotency_claim(
             self._backend(), scope, key, ttl=ttl
@@ -997,7 +968,7 @@ class JobStateAPI:
         released = await jobstate.idempotency_release(
             self._backend(), scope, key
         )
-        return _json_response({"released": released}, trusted=True)
+        return _json_response({"released": released})
 
     # --- handlers: artifact ----------------------------------------------
 
@@ -1014,7 +985,7 @@ class JobStateAPI:
             max_bytes=self._max_artifact_bytes,
         )
         return _json_response(
-            {"sha256": record["sha256"], "size": record["size"]}, trusted=True
+            {"sha256": record["sha256"], "size": record["size"]}
         )
 
     async def _h_artifact_get(
@@ -1103,7 +1074,7 @@ class JobStateAPI:
         payload = await self._json_body(request)
         token = self._require(payload.get("token"), "token")
         released = await self.locks.release(ctx.token, token)
-        return _json_response({"released": released}, trusted=True)
+        return _json_response({"released": released})
 
     # --- handlers: secret ------------------------------------------------
 

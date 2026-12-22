@@ -4433,9 +4433,8 @@ async def test_poll_peer_rejects_deeply_nested_json(no_tls, monkeypatch):
     # frozen, by the malformed round.
     _seed_agree(mgr, "b:1", "node-b")
     assert mgr.view.peers["b:1"].status == STATUS_AGREED
-    # Patch the _json shim (orjson when installed, else stdlib json): that is
-    # what _poll_peer now calls. Injecting RecursionError keeps this test
-    # independent of the active parser's real overflow depth.
+    # Patch the _json shim, which _poll_peer calls. Injecting RecursionError
+    # keeps this test independent of the parser's real overflow depth.
     monkeypatch.setattr(cluster_mod._json, "loads", _raise_recursion)
     session = _peer_session(body=b"[[[]]]")
     await mgr._poll_peer(session, "b:1", "v1:mine")
@@ -4791,8 +4790,7 @@ async def test_handle_reboot_ran_rejects_deeply_nested_json(
         raise RecursionError("maximum recursion depth exceeded")
 
     mgr = _mgr(["b:1"])
-    # Patch the _json shim (orjson when installed, else stdlib json): that is
-    # what the handler now calls.
+    # Patch the _json shim, which the handler calls.
     monkeypatch.setattr(cluster_mod._json, "loads", _raise_recursion)
 
     class _NestedReq:

@@ -652,11 +652,11 @@ async def test_lock_acquire_non_numeric_fields_400(job_api):
 
 
 async def test_lock_acquire_non_finite_ttl_400_lock_not_bricked(job_api):
-    # --ttl inf sails through argparse type=float; expires_at = now + inf
-    # would then be persisted by orjson as expiresAt: null -- an unreadable
-    # lease that acquire, release AND the sweeper all fail closed on,
-    # permanently bricking that lock fleet-wide. Non-finite must be the
-    # caller's clean 400 up front, and the lock must remain acquirable.
+    # --ttl inf sails through argparse type=float, and expires_at = now + inf
+    # has no JSON form. Acquire, release AND the sweeper all fail closed on a
+    # lease with no readable expiresAt, so a node that writes one as null
+    # bricks that lock fleet-wide. Non-finite must be the caller's clean 400
+    # up front, and the lock must remain acquirable.
     api, s = job_api.api, job_api.session
     for bad in ("inf", "-inf", "nan", "1e999"):
         for body in (
@@ -687,7 +687,7 @@ async def test_lock_acquire_non_finite_ttl_400_lock_not_bricked(job_api):
 
 async def test_idempotency_claim_non_finite_ttl_400(job_api):
     # inf would make the claim's expiresAt non-finite, which is not
-    # fleet-portable JSON (orjson rewrites it to null): a clean 400 up front.
+    # fleet-portable JSON: a clean 400 up front.
     for bad in ("inf", "nan"):
         r = await job_api.session.post(
             job_api.url("/v1/idempotency/claim"),
@@ -712,15 +712,13 @@ async def test_lock_acquire_permits_over_cap_400(job_api):
 
 
 def test_json_response_is_compact_and_falls_back():
-    # The orjson-accelerated encoder replaces aiohttp's stdlib json.dumps on
-    # every handler: compact separators, and a value the portability gate
-    # rejects degrades to the stdlib rather than 500ing a transient response.
+    # Compact separators, and a value that JSON has no form for degrades to
+    # null rather than 500ing a transient response.
     resp = jobapi._json_response({"a": 1, "b": "x"})
     assert resp.body == b'{"a":1,"b":"x"}'
     assert resp.content_type == "application/json"
-    # a store-read value the fleet-portability gate refuses (non-finite float)
     fallback = jobapi._json_response({"value": float("inf")})
-    assert fallback.body in (b'{"value":Infinity}', b'{"value": Infinity}')
+    assert fallback.body == b'{"value":null}'
     assert jobapi._json_response({}, status=503).status == 503
 
 

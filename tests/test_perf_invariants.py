@@ -3187,20 +3187,13 @@ def test_mcp_response_encodes_without_a_portability_walk(monkeypatch):
     from cronstable import _json, mcp
 
     walks = []
+    real = _json.ensure_portable
 
-    def counting(name):
-        real = getattr(_json, name)
+    def walk(*args, **kwargs):
+        walks.append(args)
+        return real(*args, **kwargs)
 
-        def walk(*args, **kwargs):
-            walks.append(name)
-            return real(*args, **kwargs)
-
-        return walk
-
-    # the orjson flavour pre-walks with _ensure_finite, the stdlib flavour
-    # with ensure_portable
-    for name in ("ensure_portable", "_ensure_finite"):
-        monkeypatch.setattr(_json, name, counting(name))
+    monkeypatch.setattr(_json, "ensure_portable", walk)
     payload = {
         "rows": [
             {"name": "job%d" % i, "history": [{"ok": True, "secs": 1.5}]}

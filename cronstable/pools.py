@@ -254,8 +254,6 @@ class PoolScheduler:
                     "pool {!r}: not a pool document".format(pool)
                 )
             body = (
-                # current is freshly parsed JSON, so a JSON round trip is a
-                # faithful deep copy
                 _json.deepcopy_json(current)
                 if current is not None
                 else {

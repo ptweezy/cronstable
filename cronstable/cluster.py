@@ -1410,14 +1410,10 @@ class ClusterManager(LeadershipBackend):
     def _encode_peer_body(payload: dict[str, Any]) -> bytes:
         """Serialise a /peer payload to the bytes we will send.
 
-        orjson-accelerated with a stdlib fallback. The ETag hashes a
-        canonical projection of the payload (see :meth:`_peer_etag`), not
-        these bytes, so the encoder choice cannot affect 304 matching.
+        The ETag hashes a canonical projection of the payload (see
+        :meth:`_peer_etag`), not these bytes.
         """
-        try:
-            return _json.dumps_bytes(payload)
-        except _json.UnsupportedValue:
-            return json.dumps(payload).encode("utf-8")
+        return _json.response_bytes(payload)
 
     @staticmethod
     def _peer_etag(

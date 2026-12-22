@@ -57,6 +57,15 @@
   earlier version, an alert that nodes of both versions report can reach a
   device twice. A job that the relay is suppressing for flapping starts a
   new flap budget after the upgrade.
+- cronstable reads and writes JSON with Python's standard library on every
+  platform. The `speedups` extra, the release binaries, and the container
+  images leave out `orjson`, because its published vulnerabilities have no
+  fixed release: GHSA-x24x-6cph-g679, GHSA-8w9h-qcf8-jg86,
+  GHSA-gxwc-9pfr-x84p, and GHSA-xx49-6mph-j9xm.
+- A `pip` upgrade leaves an installed `orjson` in place, and cronstable
+  doesn't import it. To remove it, run `pip uninstall orjson`.
+- An API or MCP response that holds a non-finite number gives it as `null`
+  on every platform.
 
 ## 1.2.77
 
