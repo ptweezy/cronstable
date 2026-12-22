@@ -335,6 +335,19 @@ LOG_TAIL_MAX_LINES = 40
 
 _FIELD_LIMITS = {"name": 64, "platform": 32, "pushToken": 512}
 
+#: The fields of a stored device record.  Pairing writes text in each, or
+#: null in ``createdBy`` when no token authenticated the pairing.
+_RECORD_FIELDS = (
+    "id",
+    "name",
+    "platform",
+    "pushToken",
+    "publicKey",
+    "suite",
+    "createdAt",
+    "createdBy",
+)
+
 
 # urlsplit deletes exactly these three characters from a URL before it
 # parses (urllib.parse._UNSAFE_URL_BYTES_TO_REMOVE), so a userinfo read
@@ -1102,7 +1115,8 @@ def public_device(device: dict[str, Any]) -> dict[str, Any]:
         "sealableHere": suite in sealable_suites(),
         "fingerprint": key_fingerprint(device.get("publicKey")),
         "pushToken": "…" + token[-6:] if token else "",
-        "createdAt": device.get("createdAt"),
+        # an emptied field (see _usable_records) is no date
+        "createdAt": device.get("createdAt") or None,
         "createdBy": device.get("createdBy"),
     }
 
@@ -1584,6 +1598,8 @@ class PushService:
         # standing mismatch costs one warning per change of the set
         # rather than one per refresh.
         self._warned_unsealable: set[str] = set()
+        # The damaged records already logged, as (id, damaged fields).
+        self._warned_damaged: set[tuple[str, tuple[str, ...]]] = set()
 
     async def start(self) -> None:
         """Warm the device mirror; never fatal (the store may be down)."""
@@ -1696,7 +1712,7 @@ class PushService:
                 )
                 raise
             self._registry_error = None
-            self._devices = {d["id"]: d for d in devices if d.get("id")}
+            self._devices = self._usable_records(devices)
             self._warn_about_unsealable_records()
             self._mirror_fresh_until = (
                 asyncio.get_running_loop().time() + REGISTRY_REFRESH_SECONDS
@@ -1712,6 +1728,43 @@ class PushService:
                         "registry store recovers)",
                         exc,
                     )
+
+    def _usable_records(
+        self, records: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """The registry's records by id, with each damaged field emptied.
+
+        Whatever reads the mirror takes a field for text, so one value of
+        another type can break the device list or every alert.  The rest
+        of the record stays in use: a phone with a damaged ``createdAt``
+        still gets alerts, and one with a damaged ``pushToken`` stays
+        listed, to be revoked.  Each damaged record is logged once, by id
+        and field names only.
+        """
+        usable: dict[str, dict[str, Any]] = {}
+        damaged: set[tuple[str, tuple[str, ...]]] = set()
+        for record in records:
+            fields = tuple(
+                field
+                for field in _RECORD_FIELDS
+                if not isinstance(record.get(field), str | None)
+            )
+            if fields:
+                record = {**record, **dict.fromkeys(fields, "")}
+                damaged.add((record.get("id") or "", fields))
+            if record.get("id"):
+                usable[record["id"]] = record
+        for device_id, fields in sorted(damaged - self._warned_damaged):
+            logger.warning(
+                "push: damaged device record %r in %s (%s must be text). "
+                "Alerts might not reach this device until you remove the "
+                "record and pair the device again.",
+                device_id,
+                self.store.describe(),
+                ", ".join(fields),
+            )
+        self._warned_damaged = damaged
+        return usable
 
     def _warn_about_unsealable_records(self) -> None:
         """Name the mirrored devices this node cannot seal to.

@@ -2427,6 +2427,69 @@ async def test_one_bad_registry_key_does_not_break_the_fanout(
 
 
 @requires_pynacl
+@pytest.mark.parametrize(
+    "field",
+    [
+        "id",
+        "name",
+        "platform",
+        "pushToken",
+        "publicKey",
+        "suite",
+        "createdAt",
+        "createdBy",
+    ],
+)
+async def test_a_damaged_record_costs_no_other_device_its_alerts(
+    tmp_path, caplog, field
+):
+    # A value of the wrong type in one record: the healthy device is still
+    # listed and paged, and the damaged one stays listed, to be revoked.
+    _, public_b64 = _device_keypair()
+    damaged, healthy = (
+        _pair_body(public_b64)
+        | {"id": device_id, "pushToken": "tok-" + device_id}
+        for device_id in ("damaged", "healthy")
+    )
+    damaged[field] = ["leak"]
+    path = tmp_path / "devices.json"
+    path.write_text(
+        json.dumps({"version": 1, "devices": [damaged, healthy]}),
+        encoding="utf-8",
+    )
+    cron = _cron()
+    async with _RelayServer() as relay:
+        await cron.start_stop_push(
+            {
+                "relay": {"url": relay.url, "timeout": 5.0},
+                "devicesFile": str(path),
+            }
+        )
+        try:
+            service = push.get_service()
+            assert service is not None
+            await service.send_report(_FakeJobCtx(), False, {"enabled": True})
+            response = await cron._web_push_devices(_Req())
+        finally:
+            await cron.start_stop_push(None)
+    assert "tok-healthy" in [r["device"] for r in relay.requests]
+    listed = json.loads(response.body)["devices"]
+    ids = ["healthy"] if field == "id" else ["damaged", "healthy"]
+    assert [d["id"] for d in listed] == ids
+    # null, because the API declares a date here
+    assert [d["createdAt"] for d in listed] == [None] * len(ids)
+    # said once over the two reads of the registry, and without the value
+    logged = [
+        r.getMessage()
+        for r in caplog.records
+        if "damaged device record" in r.getMessage()
+    ]
+    assert len(logged) == 1
+    assert "({} must be text)".format(field) in logged[0]
+    assert "leak" not in caplog.text + json.dumps(listed)
+
+
+@requires_pynacl
 async def test_send_report_relay_5xx_is_logged_not_raised(tmp_path, caplog):
     _, public_b64 = _device_keypair()
     async with _RelayServer(status=500) as relay:

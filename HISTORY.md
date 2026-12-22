@@ -75,6 +75,10 @@
   job whose overdue retry fails right away. An approval gate that still
   waits is announced again after each restart, on the devices as through
   every other reporter.
+- A damaged record in the push device registry affects only its own device.
+  A field that holds a value of the wrong type reads as empty, and the other
+  devices stay listed and get their alerts. The log names the record and the
+  field once, without the value.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities
