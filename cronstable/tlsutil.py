@@ -296,7 +296,7 @@ def file_signature(path: str) -> tuple[int, int] | None:
     """
     try:
         st = os.stat(path)
-    except OSError:
+    except (OSError, ValueError):
         return None
     return (st.st_mtime_ns, st.st_size)
 

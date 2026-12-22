@@ -822,16 +822,28 @@ async def test_cron_jobapi_disabled(tmp_path):
             await cron.state_backend.stop()
 
 
-async def test_a_host_that_idna_refuses_stops_only_the_job_api(
-    tmp_path, caplog
+@pytest.mark.parametrize(
+    "listen, more",
+    [
+        ("http://a..b:9", "    allowNonLoopbackBind: true\n"),
+        ("http://a\\0b:9", "    allowNonLoopbackBind: true\n"),
+        (
+            "https://127.0.0.1:0",
+            '    tls:\n      cert: "a\\0b"\n      key: k\n',
+        ),
+    ],
+)
+async def test_a_value_the_system_refuses_stops_only_the_job_api(
+    tmp_path, caplog, listen, more
 ):
     # The rehydrate follows the job API's start, so a raise would skip it.
     cron = Cron(None, config_yaml=_ONE_JOB.format(path=tmp_path))
     await start_state(
         cron,
         _state_cfg(
-            "state:\n  path: {}\n  jobApi:\n    listen: http://a..b:9\n"
-            "    allowNonLoopbackBind: true\n".format(tmp_path)
+            'state:\n  path: {}\n  jobApi:\n    listen: "{}"\n{}'.format(
+                tmp_path, listen, more
+            )
         ),
     )
     assert "job API failed to start" in caplog.text

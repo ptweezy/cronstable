@@ -9105,8 +9105,9 @@ class Cron:
         )
         try:
             await asyncio.wait_for(api.start(), timeout=STATE_OP_TIMEOUT)
-        except (TimeoutError, OSError, UnicodeError) as ex:
-            # UnicodeError: a `listen` host that idna refuses, such as a..b
+        except (TimeoutError, OSError, ValueError) as ex:
+            # ValueError: a `listen` host that idna refuses, such as a..b,
+            # or a host or TLS path that a system call can't take
             logger.error(
                 "state: job API failed to start (jobs will run without the "
                 "loopback state endpoint): %s",
