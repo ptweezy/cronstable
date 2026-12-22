@@ -153,6 +153,9 @@ line. Inserting or removing lines renumbers the entries below the edit, which
 cronstable treats the same way as renaming a YAML job: the old name's run
 history ends and the new name starts fresh.
 
+A byte of the file name that isn't valid UTF-8 appears in the job name as an
+escape, such as `\udce9`.
+
 ## Deviations from cron
 
 Check these differences when migrating:

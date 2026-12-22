@@ -5473,6 +5473,22 @@ def test_advertised_job_summaries_caps_deterministically(no_tls):
     assert overlong not in block
 
 
+def test_a_job_name_that_is_not_utf8_keeps_the_peer_body_readable(no_tls):
+    # A peer refuses a body with a lone surrogate, so the name would cost the
+    # node its cluster.
+    from cronstable import _json
+
+    names = ["backup", "caf\udce9"]
+    mgr = _mgr(["b:1"])
+    mgr.set_job_summaries_provider(lambda: {name: {} for name in names})
+    mgr._ran_reboot_jobs.update(names)
+    body = _json.loads(mgr._encode_peer_body(mgr._peer_payload()))
+    assert list(body["job_summaries"]) == ["backup"]
+    assert body["ran_reboot_jobs"] == ["backup"]
+    # The node's own row in the fleet view lists every job.
+    assert list(mgr.fleet_view()["nodes"][0]["jobs"]) == names
+
+
 def test_job_summaries_survive_failed_poll_and_old_build():
     # Observability data prefers last-known-aged-by-last_seen over blanking:
     # a failed round keeps the snapshot (the status still flips, so the fleet

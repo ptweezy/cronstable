@@ -328,6 +328,12 @@ def test_names_use_basename_and_line_numbers():
     assert conf.jobs[0].name == "crontab:1"
 
 
+def test_a_file_name_that_is_not_utf8_gives_a_usable_job_name():
+    # The file system API reads a Latin-1 byte as a lone surrogate.
+    jobs = crontabs.parse_crontab("H * * * * true\n", "/etc/caf\udce9.cron")
+    assert jobs[0]["name"] == "caf\\udce9.cron:1"
+
+
 def test_system_crontab_user_column_is_not_stripped():
     # /etc/crontab and /etc/cron.d files carry a sixth "user" column.
     # There is no reliable way to tell that apart from a command's first

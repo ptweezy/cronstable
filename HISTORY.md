@@ -81,6 +81,11 @@
   this cost out.
 - An API or MCP response that holds a non-finite number gives it as `null`
   on every platform.
+- A classic crontab whose file name isn't valid UTF-8 can't end the daemon or
+  keep a cluster from electing a leader. The job names show each invalid byte
+  as an escape, for example `caf\udce9.cron:1`. After the upgrade, these jobs
+  start a new run history, an `@reboot` job among them runs once more, and
+  the job-set ID changes.
 - A deeply nested XCom list can't crash the daemon, whatever the system's
   default thread stack size. The mapped task that reads the list gets an
   empty fan-out.

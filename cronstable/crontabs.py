@@ -199,7 +199,12 @@ def parse_crontab(data: str, path: str) -> list[dict[str, Any]]:
     :raise CrontabError: on the first unparsable line (or the first live
         line carrying a control character), with a ``path:line`` prefix.
     """
-    label = os.path.basename(path) or CRONTAB_BASENAME
+    # A file name that isn't UTF-8 reads as lone surrogates, which the state
+    # store, the metrics, and other nodes refuse.
+    label = (
+        os.path.basename(path).encode("utf-8", "backslashreplace").decode()
+        or CRONTAB_BASENAME
+    )
     prefix = path or label  # what every ``file:line`` below opens with
     environment: dict[str, str] = {}
     jobs: list[dict[str, Any]] = []

@@ -1371,8 +1371,13 @@ class ClusterManager(LeadershipBackend):
             # (see MAX_ADVERTISED_CANDIDATE_NAMES).
             "quorate_vouched": self._capped_vouched(),
             # per-job run summaries for the poller's fleet view.
-            # Observability only, never an election input; capped.
-            "job_summaries": job_summaries,
+            # Observability only, never an election input; capped, and
+            # filtered like advertised_ran_jobs().
+            "job_summaries": {
+                name: summary
+                for name, summary in job_summaries.items()
+                if name.isprintable()
+            },
             "job_summaries_truncated": summaries_truncated,
         }
         # node stats deliberately do not ride this body: they travel as the
@@ -2195,14 +2200,17 @@ class ClusterManager(LeadershipBackend):
                 and peer.ran_reboot_jobs
             ):
                 jobs |= peer.ran_reboot_jobs
-        return jobs
+        # A peer ignores an unprintable name, and refuses the whole message
+        # over one with a lone surrogate, which a YAML escape can give.
+        return {job for job in jobs if job.isprintable()}
 
     def reboot_ran(self, job_name: str) -> bool:
         """Whether ``job_name`` already ran in the cluster (this config).
 
         The same question :meth:`advertised_ran_jobs` answers, under
         identical gates, as a membership test that stops at the first hit
-        instead of materialising the whole union.
+        instead of materialising the whole union.  It answers for an
+        unprintable name too, which that method leaves out.
         """
         my_id = self.get_job_set_id()
         ran_id = self._ran_jobs_job_set_id
