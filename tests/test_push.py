@@ -251,6 +251,19 @@ class _CookieRelayServer(_FloorCapRelayServer):
         return response
 
 
+class _RedirectRelayServer(_RelayServer):
+    """A relay that redirects every POST to ``location``."""
+
+    def __init__(self, status: int, location: str) -> None:
+        super().__init__(status)
+        self.location = location
+
+    async def _handle(self, request: web.Request) -> web.Response:
+        return web.Response(
+            status=self.status, headers={"Location": self.location}
+        )
+
+
 class _UndecodableRelayServer(_RelayServer):
     """A relay whose error body is not the utf-8 its header claims."""
 
@@ -2232,6 +2245,25 @@ async def test_the_relay_cannot_link_requests_with_a_cookie(tmp_path):
             _alert_over_the_floor(), priority="time-sensitive"
         )
     assert relay.cookies == [{}, {}]
+
+
+@requires_pynacl
+@pytest.mark.parametrize("status", [301, 307])
+async def test_a_redirect_from_the_relay_is_a_failed_delivery(
+    tmp_path, status
+):
+    # A client that follows a 301 turns the POST into a GET, which loses the
+    # alert.  One that follows a 307 posts wherever the relay says.
+    _, public_b64 = _device_keypair()
+    async with _RelayServer() as target:
+        async with _RedirectRelayServer(status, target.url) as relay:
+            service, _ = await _paired_service(tmp_path, relay.url, public_b64)
+            (outcome,) = await service._send_payload(
+                _alert_over_the_floor(), priority="time-sensitive"
+            )
+    assert target.requests == []
+    assert outcome["status"] == status
+    assert "push.relay.url" in outcome["error"]
 
 
 @requires_pynacl

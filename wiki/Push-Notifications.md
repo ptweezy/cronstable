@@ -155,7 +155,7 @@ and under `notify.report`:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `relay.url` | str (required) | none | The relay endpoint the daemon POSTs alerts to. Must be an http(s) URL. The daemon never posts ciphertext anywhere the config did not spell out. |
+| `relay.url` | str (required) | none | The relay endpoint the daemon POSTs alerts to. Must be an http(s) URL. The daemon never posts ciphertext anywhere the config did not spell out, so a redirect counts as a failed delivery. Give the relay's final address. |
 | `relay.timeout` | float (Opt) | `10` | Total timeout in seconds for each relay request. Must be greater than 0. Device POSTs go out together, so this is also the worst case a whole fan-out adds to a report, whatever the fleet size. |
 | `devicesFile` | str (Opt) | unset | Path of a local JSON file holding the paired-device registry. Required when no `state:` section is configured. When set, the daemon uses it even with a `state:` section. |
 | `allowUnauthenticated` | bool (Opt) | `false` | Serve the `/push/devices` pairing endpoints on a routable (non-loopback, non-socket) listener even with no `web.authToken`. The default fails closed: with no token the web app has no auth middleware at all, so a `push:` section alongside a routable listener raises a `ConfigError` at load. An `https://` listener with `web.tls.clientCa` set is exempt without this flag (mutual TLS authenticates the caller). Plain `https://` is not exempt. Set true only when the endpoints are protected by other means (an mTLS-terminating proxy, a network policy). |

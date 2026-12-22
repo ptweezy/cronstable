@@ -2100,8 +2100,18 @@ class PushService:
 
         outcome["error"] = None
         try:
-            async with session.post(self.relay_url, json=body) as resp:
+            # allow_redirects=False: the relay is untrusted, and a redirect
+            # could steer this POST into a service that only the daemon can
+            # reach, its own control API included.
+            async with session.post(
+                self.relay_url, json=body, allow_redirects=False
+            ) as resp:
                 outcome["status"] = resp.status
+                if 300 <= resp.status < 400:
+                    outcome["error"] = (
+                        "relay HTTP {}: a redirect isn't followed; set "
+                        "push.relay.url to the relay's final address"
+                    ).format(resp.status)
                 if resp.status >= 400:
                     # Body text only; the URL stays out of logs (webhook
                     # reporter convention).

@@ -251,6 +251,7 @@ outdated. The alert still reaches the phone with fewer log lines.
 | Status | Meaning | Daemon behavior |
 | --- | --- | --- |
 | 2xx | Accepted. The relay has taken responsibility for forwarding, or has folded the alert into a digest (see [Digests](#digests)). | Success. |
+| 3xx | A redirect, such as a proxy's from `http` to `https`. | Not followed. Logged per device; no retry. |
 | 429 | Too many requests: an edge limiter is refusing the client's address (the response carries `Retry-After`), or APNs is throttling notifications to the device (the body carries APNs's `reason`, with no `Retry-After`). | Logged per device (up to 512 bytes of the response body); no retry. |
 | Other 4xx | Rejected (malformed body, unknown or unroutable device token). | Logged per device; no retry. |
 | 5xx | Relay-side failure. | Logged per device; no retry. |
@@ -505,11 +506,10 @@ transaction once per push token, so the relay clears the device.
 - The devices of one installation get unrelated `collapseId` and `flapId`
   values for the same alert, and a device gets new values when its push token
   rotates, so neither ID links devices. The daemon ignores cookies from the
-  relay. The relay also sees the source address, arrival time, headers, and
-  size of each request, and the daemon posts an alert to all of its devices at
-  once. A relay that correlates those can infer that devices share an
-  installation. The transaction ID links the devices that prove one
-  subscription.
+  relay. The relay also sees the source address, timing, headers, and size of
+  each request, and the daemon posts an alert to all of its devices at once. A
+  relay that correlates those can infer that devices share an installation. The
+  transaction ID links the devices that prove one subscription.
 - Sealing is anonymous-sender under every suite: a fresh ephemeral sender
   key per message under `x25519`, a fresh encapsulation per message under
   `xwing`, so the daemon holds no long-lived sending secret worth stealing.

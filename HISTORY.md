@@ -58,9 +58,14 @@
 - Upgrade every node of a cluster together. While 1.2.78 runs beside an
   earlier version, an alert that nodes of both versions report can reach a
   device twice. An alert that a daemon raises again after the upgrade, such
-  as an approval gate that is still waiting, appears beside the earlier
-  notification instead of replacing it. A job that the relay is suppressing
-  for flapping starts a new flap budget after the upgrade.
+  as one for a late run, appears beside the earlier notification instead of
+  replacing it. A job that the relay is suppressing for flapping starts a
+  new flap budget after the upgrade.
+- A redirect from the push relay counts as a failed delivery: the alert
+  doesn't reach the device, and the log and the test alert say so. Following
+  one could post an alert to a service that only the daemon can reach. If
+  `push.relay.url` names an address that redirects, set it to the relay's
+  final address before you upgrade.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities
