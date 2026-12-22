@@ -68,17 +68,22 @@
   GHSA-gxwc-9pfr-x84p, and GHSA-xx49-6mph-j9xm.
 - A `pip` upgrade leaves an installed `orjson` in place, and cronstable
   doesn't import it. To remove it, run `pip uninstall orjson`.
+- Large JSON documents take two to four times as long to read and write as
+  they do with `orjson`. Encoding a 1,000-task run document measures 1.1 ms
+  locally against 0.3 ms, parsing it 0.8 ms against 0.3 ms, and a
+  `GET /jobs` response for 500 jobs 2.2 ms against 1.0 ms. The performance
+  report of this release runs both versions without `orjson`, so it leaves
+  this cost out.
 - An API or MCP response that holds a non-finite number gives it as `null`
   on every platform.
 - A deeply nested XCom list can't crash the daemon, whatever the system's
   default thread stack size. The mapped task that reads the list gets an
   empty fan-out.
 - The `speedups` extra requires `uvloop` 0.19.0 or later, but earlier than
-  0.24.
-  Under a daemon that runs as root, uvloop 0.24.0 can't start a job that
-  sets `user`, and its manylinux wheels fail every job launch on a host
-  with glibc earlier than 2.26. The container images and the release binaries
-  that include uvloop take it under the same limit. An existing
+  0.24. Under a daemon that runs as root, uvloop 0.24.0 can't start a job
+  that sets `user`, and its manylinux wheels fail every job launch on a host
+  with glibc earlier than 2.26. The container images and the release
+  binaries that include uvloop take it under the same limit. An existing
   installation keeps uvloop 0.24.0 until you install the extra again, for
   example with `pip install --upgrade "cronstable[speedups]"`.
 - Before a release binary bundles uvloop, its build launches a subprocess
