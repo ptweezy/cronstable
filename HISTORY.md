@@ -53,8 +53,9 @@
   alert, so a relay can't tell from them that two devices belong to one
   installation. Both IDs cover the device's push token. Every node that
   shares the device registry derives the same `collapseId` for an alert to
-  a device. The daemon ignores cookies from the relay, which could link the
-  devices the same way.
+  a device. The daemon ignores cookies from the relay and opens a separate
+  connection for each request, because a cookie or a shared connection could
+  link the devices too.
 - Upgrade every node of a cluster together. While 1.2.78 runs beside an
   earlier version, an alert that nodes of both versions report can reach a
   device twice. An alert that a daemon raises again after the upgrade, such

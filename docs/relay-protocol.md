@@ -506,10 +506,11 @@ transaction once per push token, so the relay clears the device.
 - The devices of one installation get unrelated `collapseId` and `flapId`
   values for the same alert, and a device gets new values when its push token
   rotates, so neither ID links devices. The daemon ignores cookies from the
-  relay. The relay also sees the source address, timing, headers, and size of
-  each request, and the daemon posts an alert to all of its devices at once. A
-  relay that correlates those can infer that devices share an installation. The
-  transaction ID links the devices that prove one subscription.
+  relay and opens a separate connection for each request. The relay also sees
+  the source address, timing, headers, and size of each request, and the
+  daemon posts an alert to all of its devices at once. A relay that correlates
+  those can infer that devices share an installation. The transaction ID links
+  the devices that prove one subscription.
 - Sealing is anonymous-sender under every suite: a fresh ephemeral sender
   key per message under `x25519`, a fresh encapsulation per message under
   `xwing`, so the daemon holds no long-lived sending secret worth stealing.

@@ -237,15 +237,17 @@ class _FloorCapRelayServer(_RelayServer):
         return web.json_response({"v": 1, "outcome": "forwarded"}, status=202)
 
 
-class _CookieRelayServer(_FloorCapRelayServer):
-    """A relay that sets a cookie in every reply."""
+class _LinkingRelayServer(_FloorCapRelayServer):
+    """A relay that sets a cookie and keeps every connection open."""
 
     def __init__(self) -> None:
         super().__init__()
         self.cookies: list[dict[str, str]] = []
+        self.connections: list[Any] = []
 
     async def _handle(self, request: web.Request) -> web.Response:
         self.cookies.append(dict(request.cookies))
+        self.connections.append(request.transport)
         response = await super()._handle(request)
         response.set_cookie("seen", "1")
         return response
@@ -2240,10 +2242,10 @@ async def test_send_refits_to_a_relay_enforcing_the_floor_cap(
 
 
 @requires_pynacl
-async def test_the_relay_cannot_link_requests_with_a_cookie(tmp_path):
+async def test_the_relay_cannot_link_two_requests(tmp_path):
     # The re-fitted post is a second request on the alert's session.
     _, public_b64 = _device_keypair()
-    async with _CookieRelayServer() as relay:
+    async with _LinkingRelayServer() as relay:
         # aiohttp's default cookie jar ignores a host that is an IP address.
         url = relay.url.replace("127.0.0.1", "localhost")
         service, _ = await _paired_service(tmp_path, url, public_b64)
@@ -2251,6 +2253,8 @@ async def test_the_relay_cannot_link_requests_with_a_cookie(tmp_path):
             _alert_over_the_floor(), priority="time-sensitive"
         )
     assert relay.cookies == [{}, {}]
+    first, second = relay.connections
+    assert first is not second
 
 
 @requires_pynacl

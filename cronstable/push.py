@@ -1944,9 +1944,10 @@ class PushService:
         async with aiohttp.ClientSession(
             timeout=timeout,
             # The requests of one alert share this session.  A cookie that
-            # the relay set on one of them would come back with the rest and
-            # link the devices.
+            # the relay set on one of them, or a connection that it kept
+            # open, would come back with another and link the devices.
             cookie_jar=aiohttp.DummyCookieJar(),
+            connector=aiohttp.TCPConnector(force_close=True),
         ) as session:
             # All devices at once, not one after another.  The POSTs are
             # independent, and serially a relay that black-holes packets
