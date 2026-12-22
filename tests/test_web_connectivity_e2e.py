@@ -384,6 +384,34 @@ def test_a_live_panel_reads_again_after_a_failed_read(
             page.wait_for_selector(chart)
 
 
+@pytest.mark.parametrize(
+    "tab,path,content",
+    [
+        ("resources", r"/jobs/done/resources", "#resCharts svg"),
+        ("history", r"/jobs/done/runs", "#historyPane .stats"),
+    ],
+)
+def test_a_read_that_fails_late_leaves_newer_data(
+    browser, tmp_path, tab, path, content
+):
+    done = e2e.job("done", "sleep 1", monitorResources={"interval": 0.1})
+    with e2e.Daemon(tmp_path, jobs=[done]) as daemon:
+        daemon.run_and_wait("done")
+        with e2e.open_page(browser, daemon.url) as page:
+            parked = page.faults.hang(path)
+            page.click('#rows [data-logs="done"]')
+            page.click('#dTabs button[data-tab="' + tab + '"]')
+            e2e.wait_until(lambda: len(parked) == 1, page)
+            page.click('#dTabs button[data-tab="logs"]')
+            page.click('#dTabs button[data-tab="' + tab + '"]')
+            e2e.wait_until(lambda: len(parked) == 2, page)
+            parked[1].fallback()
+            page.wait_for_selector(content)
+            parked[0].fulfill(status=503)
+            page.wait_for_timeout(300)
+            assert page.is_visible(content)
+
+
 def test_slow_main_poll_is_never_overlapped(browser, tmp_path):
     with e2e.Daemon(tmp_path) as daemon:
         with e2e.open_page(

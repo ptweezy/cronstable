@@ -8606,16 +8606,17 @@ var qrcode = function() {
   }
 
   // GET path -> parsed JSON, or null after painting "could not load <what>"
-  // into the pane. A 401 is silent and gives undefined: apiFetch's modal
-  // drives re-auth, and tokenChanged loads the panel again.
-  async function fetchJsonInto(path, pane, what) {
+  // into the pane, unless current() says that a newer read replaced this one.
+  // A 401 is silent and gives undefined: apiFetch's modal drives re-auth, and
+  // tokenChanged loads the panel again.
+  async function fetchJsonInto(path, pane, what, current) {
     try {
       const res = await apiFetch(path);
       if (!res.ok) throw new Error("HTTP " + res.status);
       return await res.json();
     } catch (e) {
       if (e.message === "unauthorized") return undefined;
-      pane.innerHTML = '<div class="term-empty">could not load ' + what + "</div>";
+      if (!current || current()) pane.innerHTML = '<div class="term-empty">could not load ' + what + "</div>";
       return null;
     }
   }
@@ -8783,7 +8784,7 @@ var qrcode = function() {
     const seq = ++historySeq;
     state.historyKey = historyKey(state.byName[name]);
     if (!quiet) { box.innerHTML = '<div class="term-empty">loading run history…</div>'; historyBody = null; }
-    const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/runs", quiet ? el("div") : box, "history");
+    const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/runs", quiet ? el("div") : box, "history", () => seq === historySeq);
     if (seq !== historySeq) return;
     if (data == null) { state.historyKey = null; return; }  // the next poll retries
     if (state.drawerJob !== name) return; // drawer changed while loading
@@ -9021,7 +9022,7 @@ var qrcode = function() {
     const box = $("resourcesPane");
     if (!resPane.data || resPane.data.name !== name) box.innerHTML = '<div class="term-empty">loading resource data…</div>';
     const seq = ++resPane.seq;
-    const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/resources", box, "resource data");
+    const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/resources", box, "resource data", () => seq === resPane.seq);
     // stale guard: the drawer moved on (or the tab changed) while loading
     if (seq !== resPane.seq || state.drawerJob !== name || state.tab !== "resources") return;
     if (data === null) resPane.timer = setTimeout(() => renderResources(name), Math.max(500, prefs.resMs || 2000));
