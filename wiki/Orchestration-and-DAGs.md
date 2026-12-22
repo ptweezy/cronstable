@@ -309,8 +309,9 @@ let a downstream task run after a skipped gate.
 You can be paged when a gate begins waiting: configure the
 [`notify:` block](Reporting#daemon-event-notifications-notify) with the
 `approval_waiting` event. The daemon then fires a reporter (webhook, mail, …)
-the first time each gate parks awaiting a decision. A whole DAG run reaching
-`failed` similarly fires the `dag_failure` event.
+when a gate parks awaiting a decision. It fires again for a gate that still
+waits after a restart, or when another node takes over the run. A whole DAG
+run reaching `failed` similarly fires the `dag_failure` event.
 
 ## Conditional branching
 

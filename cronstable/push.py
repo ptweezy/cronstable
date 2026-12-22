@@ -1665,6 +1665,11 @@ class PushService:
                 reason,
             )
 
+    def inherit(self, old: "PushService") -> None:
+        """Use what ``old`` knew until the registry can be read."""
+        self._devices = old._devices
+        self._local_salt = old._collapse_salt or old._local_salt
+
     async def refresh(self, force: bool = False) -> None:
         """Re-read the registry unless the mirror is still fresh.
 
@@ -1722,10 +1727,9 @@ class PushService:
                     self._collapse_salt = await self.store.ensure_salt()
                 except PushError as exc:
                     logger.warning(
-                        "push: no persistent collapse salt yet (%s); "
-                        "using a process-local one (alerts still send; "
-                        "cross-node coalescing resumes when the "
-                        "registry store recovers)",
+                        "push: the persistent collapse salt is unavailable "
+                        "(%s); using the last-known one, or a process-local "
+                        "one if there is none (alerts still send)",
                         exc,
                     )
 

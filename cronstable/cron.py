@@ -4436,7 +4436,12 @@ class Cron:
             # follow the node name of whichever manager is running.
             node=self._cluster_node_name,
         )
-        await service.start()
+        if self._push_service is not None:
+            service.inherit(self._push_service)
+        if self._push_service is None or self._applied_push_config is not None:
+            # After a reopen, the next alert reads the registry instead: one
+            # that hangs must not stall the scheduler.
+            await service.start()
         self._push_service = service
         # A deep copy, never the caller's dict: the convergence guard
         # above compares by equality, and holding an alias would make a
@@ -9052,7 +9057,7 @@ class Cron:
             # revert those jobs to the records they supersede.
             self._replay_pending_pause_writes()
             # The device registry may ride this store, so push starts after
-            # the open, and a running service is rebuilt to read it afresh.
+            # the open, and a running service is replaced to read it afresh.
             if push_config is not None:
                 self._applied_push_config = None
                 await self.start_stop_push(push_config)

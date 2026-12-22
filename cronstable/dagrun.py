@@ -2273,7 +2273,7 @@ class DagScheduler:
     def _notify_pending_approvals(
         self, dagcfg: Any, ref: RunRef, run_id: str, body: dict[str, Any]
     ) -> None:
-        """Fire ``approval_waiting`` once per gate that has begun waiting.
+        """Fire ``approval_waiting`` once per process for a waiting gate.
 
         ``_do_advance`` re-reads the run body every pass, so a parked gate is
         observed repeatedly; :attr:`_approval_notified` dedups to one alert per

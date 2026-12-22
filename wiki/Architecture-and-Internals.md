@@ -211,7 +211,9 @@ often.
 
    The same `try` block then reconciles the observability overlay
    (`start_stop_observability`), the state backend (`start_stop_state`), and
-   push (`start_stop_push`).
+   push (`start_stop_push`). When `start_stop_state` opens a store, it starts
+   push and the job API before the rehydrate, which can raise alerts and
+   launch runs.
 
 3. **Web app start/stop.**
    `await self.start_stop_web_app(config.web_config, config.mcp_config)`

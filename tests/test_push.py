@@ -782,8 +782,8 @@ def test_flap_id_drops_dag_run_fields():
 
 def test_approval_gates_have_no_flap_id():
     # Each gate is a one-shot request for a decision that the daemon
-    # notifies once, so no gate may count toward another's suppression.
-    # The collapse id still names each run's gate.
+    # notifies once per start, so no gate may count toward another's
+    # suppression.  The collapse id still names each run's gate.
     def gate(run_key, run_id, taskkey):
         return _event_payload(
             "approval_waiting",
@@ -2157,8 +2157,8 @@ async def test_send_test_carries_no_flap_id(tmp_path):
 
 @requires_pynacl
 async def test_send_report_posts_no_flap_id_for_an_approval_gate(tmp_path):
-    # The daemon notifies each gate once, so a gate the relay suppressed
-    # would wait unannounced.  Other events keep their flap id.
+    # The daemon notifies each gate once per start, so a gate the relay
+    # suppressed would wait unannounced.  Other events keep their flap id.
     _, public_b64 = _device_keypair()
 
     def event(name, **fields):
@@ -3868,7 +3868,7 @@ async def test_start_stop_push_state_store_tracks_backend(tmp_path):
 @requires_pynacl
 @pytest.mark.parametrize("store_was_down", [False, True])
 async def test_an_alert_raised_while_the_daemon_starts_is_sent(
-    tmp_path, store_was_down
+    tmp_path, monkeypatch, store_was_down
 ):
     # Opening the store picks up the workflow runs that an earlier process
     # left, which can raise alerts.  Push starts in between: after the
@@ -3901,6 +3901,15 @@ async def test_an_alert_raised_while_the_daemon_starts_is_sent(
         if store_was_down:
             # an earlier pass started push and could read no registry
             await cron.start_stop_push(loaded.push_config)
+        push_was_up = []
+        rehydrate = cron._rehydrate_from_state
+
+        async def _rehydrate():
+            # an overdue retry can fail before the runs are picked up
+            push_was_up.append(push.get_service() is not None)
+            await rehydrate()
+
+        monkeypatch.setattr(cron, "_rehydrate_from_state", _rehydrate)
         task = asyncio.create_task(cron.run())
         try:
             await _wait_until(lambda: relay.requests, tries=1000)
@@ -3908,11 +3917,86 @@ async def test_an_alert_raised_while_the_daemon_starts_is_sent(
             cron.signal_shutdown()
             await asyncio.wait_for(task, timeout=30)
             await cron.start_stop_push(None)
+    assert push_was_up == [True]
     (request,) = relay.requests
     opened = _open_sealed(private, request["ciphertext"])
     assert (opened["event"], opened["run_key"]) == (
         "approval_waiting",
         "run-1",
+    )
+
+
+@requires_pynacl
+async def test_push_starts_on_a_daemon_without_a_state_section(tmp_path):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "push:\n  relay:\n    url: http://127.0.0.1:1/unused\n"
+        "  devicesFile: {}\n".format(tmp_path / "devices.json"),
+        encoding="utf-8",
+    )
+    cron = Cron(str(cfg))
+    task = asyncio.create_task(cron.run())
+    try:
+        await _wait_until(lambda: push.get_service() is not None, tries=1000)
+    finally:
+        cron.signal_shutdown()
+        await asyncio.wait_for(task, timeout=30)
+        await cron.start_stop_push(None)
+
+
+@requires_pynacl
+@pytest.mark.parametrize("timeout", [5.0, 6.0])
+async def test_a_reload_keeps_the_last_known_devices(tmp_path, timeout):
+    # An edit of `state:` opens the store again, and an edit of `push:`
+    # builds a new service. If the registry can't be read then, an alert
+    # still goes to the devices known before it, under the same relay id.
+    _, public_b64 = _device_keypair()
+    devices = tmp_path / "devices.json"
+    state: Any = {
+        "path": str(tmp_path / "state"),
+        "jobApi": {"enabled": False},
+    }
+    cron = _cron()
+    async with _RelayServer() as relay:
+        push_config = {
+            "relay": {"url": relay.url, "timeout": 5.0},
+            "devicesFile": str(devices),
+        }
+
+        async def alert():
+            service = push.get_service()
+            assert service is not None
+            await service.send_report(_FakeJobCtx(), False, {"enabled": True})
+
+        await cron.start_stop_state(state, push_config)
+        try:
+            service = push.get_service()
+            assert service is not None
+            await service.pair(
+                push.validate_pairing(_pair_body(public_b64)), None
+            )
+            await alert()
+            known = json.loads(devices.read_text(encoding="utf-8"))
+            devices.write_text("{", encoding="utf-8")
+            push_config["relay"]["timeout"] = timeout
+            await cron.start_stop_state(
+                state | {"maxRunsPerJob": 7}, push_config
+            )
+            await alert()
+            # the registry's own salt wins once it can be read
+            devices.write_text(
+                json.dumps(known | {"collapseSalt": "s"}), encoding="utf-8"
+            )
+            await cron.start_stop_state(state, push_config)
+            await alert()
+        finally:
+            await cron.start_stop_state(None)
+            await cron.start_stop_push(None)
+    before, after, reread = relay.requests
+    assert after["collapseId"] == before["collapseId"]
+    assert reread["collapseId"] == push.collapse_id(
+        push.build_payload(_FakeJobCtx(), False, True),
+        push.device_salt("s", "tok-abcdef"),
     )
 
 
@@ -4233,3 +4317,59 @@ async def test_notify_fanout_reaches_push(stub_service):
     handed_ctx, success, push_config = stub_service.calls[0]
     assert handed_ctx is ctx
     assert push_config["enabled"] is True
+
+
+@requires_pynacl
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_moved_store_outruns_a_read_of_the_old_one(
+    tmp_path, monkeypatch, fails
+):
+    # An alert can still be reading the old store, such as one on a mount
+    # that hangs, when `state.path` moves.  The next alert reads the new
+    # store at once, and the late result changes nothing.
+    _, public_b64 = _device_keypair()
+    old, new = (
+        {"path": str(tmp_path / name), "jobApi": {"enabled": False}}
+        for name in ("old", "new")
+    )
+    started, ended = asyncio.Event(), asyncio.Event()
+
+    async def slow(_namespace):
+        started.set()
+        await ended.wait()
+        if fails:
+            raise OSError("stale file handle")
+        return []
+
+    async def alert():
+        service = push.get_service()
+        assert service is not None
+        await service.send_report(_FakeJobCtx(), False, {"enabled": True})
+
+    cron: Any = _cron()
+    async with _RelayServer() as relay:
+        push_config = {
+            "relay": {"url": relay.url, "timeout": 5.0},
+            "devicesFile": None,
+        }
+        try:
+            await cron.start_stop_state(new)
+            await push.StateDeviceStore(lambda: cron.state_backend).upsert(
+                _pair_body(public_b64) | {"id": "d1"}
+            )
+            await cron.start_stop_state(old, push_config)
+            cron.state_backend.list_documents = slow
+            cron._push_service._mirror_fresh_until = 0.0
+            reading = asyncio.create_task(alert())
+            await started.wait()
+            # start() waits for the registry, which would stall the scheduler
+            monkeypatch.setattr(push.PushService, "start", None)
+            await cron.start_stop_state(new, push_config)
+            await alert()
+            ended.set()
+            await reading
+            await alert()
+        finally:
+            await cron.start_stop_state(None)
+            await cron.start_stop_push(None)
+    assert len(relay.requests) == 2

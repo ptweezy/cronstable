@@ -614,7 +614,7 @@ the same six reporters:
 | Event | Fires when |
 | --- | --- |
 | `dag_failure` | A [DAG](Orchestration-and-DAGs) run reaches a terminal `failed` state. |
-| `approval_waiting` | An [approval gate](Orchestration-and-DAGs#approval-gates) begins awaiting a decision (fired once per gate, and again after a restart). |
+| `approval_waiting` | An [approval gate](Orchestration-and-DAGs#approval-gates) begins awaiting a decision (fired once per gate, and again after a restart or when another node takes over the run). |
 | `leader_change` | This node acquires or loses scheduled-job [leadership](Clustering-and-Leader-Election). |
 | `quorum_loss` | This node leaves quorum, so its `Leader` jobs stand down. |
 

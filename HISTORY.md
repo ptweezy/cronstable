@@ -73,9 +73,10 @@
 - Upgrade every node of a cluster together. While 1.2.78 runs beside an
   earlier version, an alert that nodes of both versions report can reach a
   device twice. An alert that a daemon raises again after the upgrade, such
-  as one for a late run, appears beside the earlier notification instead of
-  replacing it. A job that the relay is suppressing for flapping starts a
-  new flap budget after the upgrade.
+  as one for a late run or for an approval gate that still waits, appears
+  beside the earlier notification instead of replacing it. A job that the
+  relay is suppressing for flapping starts a new flap budget after the
+  upgrade.
 - A redirect from the push relay counts as a failed delivery: the alert
   doesn't reach the device, and the log and the test alert say so. Following
   one could post an alert to a service that only the daemon can reach. If
@@ -84,11 +85,13 @@
 - The daemon keeps only the start of an error reply from the push relay, so
   a relay can't use up the daemon's memory or fill its log with a large one.
   The log quotes the reply, so a relay can't write log lines of its own.
-- A push alert that cronstable raises while it starts reaches the paired
-  devices, such as one for a workflow run that a crash interrupted or for a
-  job whose overdue retry fails right away. An approval gate that still
-  waits is announced again after each restart, on the devices as through
-  every other reporter.
+- A push alert that cronstable raises while it starts, such as one for a
+  workflow run that a crash interrupted or for a job whose overdue retry
+  fails right away, reaches the paired devices. An approval gate that still
+  waits is announced again after a restart, or when another node takes over
+  its run, on the devices as through every other reporter.
+- If the push device registry can't be read after you edit `push:` or
+  `state:`, alerts go to the devices that the daemon already knew.
 - A damaged record in the push device registry affects only its own device.
   A field that holds a value of the wrong type reads as empty, and the other
   devices stay listed and get their alerts. The log names the record and the
