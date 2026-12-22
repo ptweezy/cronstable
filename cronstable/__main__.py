@@ -724,11 +724,14 @@ def _install_default_executor(loop) -> None:
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    if sys.version_info < (3, 14):
-        # Python 3.12 and 3.13 limit recursion in C by a count that assumes a
-        # large stack.  A worker thread that parses deeply nested JSON
-        # overflows the small default stack of musl or a BSD first, which
-        # kills the process.  8 MiB is the default on glibc.
+    # CPython bounds recursion in C, such as parsing nested JSON, by a fixed
+    # count (3.12 and 3.13).  Later versions guess the stack size on systems
+    # such as musl and OpenBSD.  Both limits can exceed the stack that a
+    # thread gets there by default.  Then a deep enough document overflows
+    # it and kills the process.  8 MiB is the default on glibc.  On macOS,
+    # CPython gives a thread 16 MiB.  Windows is safe at its default, and it
+    # would commit the full 8 MiB for every thread.
+    if sys.platform not in ("darwin", "win32"):
         threading.stack_size(8 << 20)
     loop.set_default_executor(
         ThreadPoolExecutor(

@@ -849,14 +849,19 @@ def test_daemon_executor_is_sized_and_named():
 
 def test_deep_json_in_an_executor_thread_does_not_kill_the_process():
     # In a subprocess, because the failure is a stack overflow.  512 KiB is
-    # OpenBSD's default thread stack.
+    # OpenBSD's default thread stack.  Python 3.14 and later survive it on
+    # glibc, so the size is asserted too.
     code = """
-import asyncio, threading
+import asyncio, sys, threading
 from cronstable import _json, __main__ as main
 
-threading.stack_size(512 << 10)
+expected = 0  # the default, which is enough on macOS and Windows
+if sys.platform not in ("darwin", "win32"):
+    threading.stack_size(512 << 10)
+    expected = 8 << 20
 loop = asyncio.new_event_loop()
 main._install_default_executor(loop)
+assert threading.stack_size() == expected
 for depth in (9_000, 200_000):
     text = b"[" * depth + b"]" * depth
     try:
