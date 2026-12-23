@@ -3457,6 +3457,10 @@ class DagScheduler:
                 # the abandoned create can still land
                 lease = None
                 raise
+            if created:
+                # as in _create_run_doc: the key can have held a run before
+                self._terminal_run_keys.get(name, set()).discard(key)
+                self._dag_summary_cache.get(name, {}).pop(key, None)
         finally:
             if lease is not None:
                 await asyncio.wait_for(
