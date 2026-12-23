@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import aiohttp
@@ -19,6 +20,7 @@ import aiosmtplib
 import pytest
 from sentry_sdk.utils import Dsn
 
+import cronstable.__main__ as main
 import cronstable.config
 import cronstable.job
 import cronstable.platform
@@ -4950,7 +4952,7 @@ class _FakeEsmtp(asyncio.Protocol):
         self._drain()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def smtp_client_name(monkeypatch):
     """Pin the dotted host name mail reports give in EHLO.
 
@@ -4990,6 +4992,58 @@ async def test_mail_report_ehlo_names_the_host(
     assert server.ehlo_names == [ehlo_name]
     assert looked_up == lookups
     assert len(server.messages) == 1
+
+
+@pytest.mark.parametrize("own_name", ["client.test", "client"])
+def test_mail_reports_hold_up_no_other_lookup_or_thread(monkeypatch, own_name):
+    # While a name server is down, more mail reports wait than any pool has
+    # threads.  A host whose name has no dot is looked up before the server.
+    job_config, report = _mail_report_config()
+    job = _mail_job_mock(job_config)
+    answer = threading.Event()
+    waiting = []
+
+    def wait():
+        waiting.append(1)
+        answer.wait()
+        raise socket.gaierror
+
+    def getaddrinfo(host, *args, **kwargs):
+        return [host] if host == "hooks.test" else wait()
+
+    monkeypatch.setattr(cronstable.job, "gethostname", lambda: own_name)
+    monkeypatch.setattr(socket, "getfqdn", wait)
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        blocked = [
+            loop.create_task(
+                cronstable.job.MailReporter().report(False, job, report)
+            )
+            for _ in range(main._MAX_EXECUTOR_WORKERS + 1)
+        ]
+        threads = main.executor_workers()
+        try:
+            async with asyncio.timeout(10):
+                while len(waiting) < threads:
+                    await asyncio.sleep(0.01)
+                await asyncio.to_thread(bool)
+                # A full default pool doesn't hold up a lookup either.
+                for _ in range(threads):
+                    blocked.append(loop.run_in_executor(None, answer.wait))
+                found = await loop.getaddrinfo("hooks.test", 80)
+            assert found == ["hooks.test"]
+        finally:
+            answer.set()
+            await asyncio.gather(*blocked, return_exceptions=True)
+
+    loop = asyncio.new_event_loop()
+    cron = SimpleNamespace(config_arg=None, run=run)
+    try:
+        main._run_daemon(cron, loop, shutdown_handlers=False)
+    finally:
+        loop.close()
 
 
 @pytest.mark.parametrize("starttls", [False, True])

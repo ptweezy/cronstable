@@ -187,7 +187,7 @@ Notes on behavior:
   reporter logs an error and gives up on it.
 - When the system hostname contains a dot, such as `build-01.example.com`, the
   `EHLO` greeting gives that name as is and skips the DNS lookup. For a
-  hostname without a dot, `aiosmtplib` looks up the full name with Python's
+  hostname without a dot, the reporter looks up the full name with Python's
   `socket.getfqdn()`, and that lookup counts toward the 60 seconds. If the host
   can't resolve its own name, give it a hostname that includes its domain.
 - `html: true` uses `set_content(body, subtype="html")`, which sets the correct

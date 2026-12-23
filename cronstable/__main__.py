@@ -690,7 +690,7 @@ def main_loop(loop=None):
 #: ``min(32, cpu_count + 4)``, i.e. 5-6 slots on the 1-2 vCPU containers
 #: cronstable is routinely deployed in; that pool carries the config
 #: reparse, the leadership lease read/write, the per-completion archive redact
-#: and ResourceMonitor.stop(), the /jobs serialize, and every getaddrinfo.  Its
+#: and ResourceMonitor.stop(), and the /jobs serialize.  Its
 #: queue is unbounded, so a minute boundary that finishes hundreds of jobs can
 #: park a lease renewal behind them until its renewDeadlineSeconds expires and
 #: the node drops leadership.  A floor of 8 keeps 1-2 vCPU deployments from
@@ -791,6 +791,7 @@ def _run_daemon(cron, loop=None, *, shutdown_handlers: bool = True) -> None:
         loop = _new_event_loop()
     try:
         _install_default_executor(loop)
+        _separate_name_lookups(loop)
         remove_shutdown_handlers = (
             platform.install_shutdown_handlers(loop, cron.signal_shutdown)
             if shutdown_handlers
@@ -849,30 +850,29 @@ def _new_event_loop():  # pragma: no cover
         except ImportError:
             pass
         else:
-            loop = uvloop.new_event_loop()
-            _separate_name_lookups(loop)
-            return loop
+            return uvloop.new_event_loop()
     return asyncio.new_event_loop()
 
 
 def _separate_name_lookups(loop) -> None:
-    """Give ``loop.getaddrinfo()`` of a uvloop loop threads of its own.
+    """Keep mail reports that wait for a name server from holding up the rest.
 
-    uvloop looks up two names at a time.  Mail reports that wait for a dead
-    name server would use up the timeout of webhook reports, push alerts, and
-    requests to cluster peers.  Those call this method, and mail reports
-    don't.
+    asyncio looks names up in the default pool, which the scheduler needs to
+    check its config.  uvloop makes only two lookups at a time.  In either
+    queue, webhook reports, push alerts, and requests to cluster peers could
+    use up their timeouts.  With uvloop, mail reports and statsd endpoints
+    don't call the loop's ``getaddrinfo()``.
     """
     import functools
     import socket
     from concurrent.futures import ThreadPoolExecutor
 
-    threads = ThreadPoolExecutor(
-        max_workers=_MAX_EXECUTOR_WORKERS,
-        thread_name_prefix="cronstable-names",
-    )
+    from cronstable.job import LOOKUP_THREADS
+
+    usual = ThreadPoolExecutor(_MAX_EXECUTOR_WORKERS, "cronstable-names")
 
     async def getaddrinfo(*args, **kwargs):
+        threads = LOOKUP_THREADS.get() or usual
         lookup = functools.partial(socket.getaddrinfo, *args, **kwargs)
         return await loop.run_in_executor(threads, lookup)
 

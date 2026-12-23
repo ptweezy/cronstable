@@ -6,7 +6,6 @@ import subprocess
 import sys
 import threading
 import types
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -851,26 +850,6 @@ def test_only_root_on_macos_leaves_an_installed_uvloop_unused(
     monkeypatch.setattr(sys, "platform", platform_name)
     monkeypatch.setattr(os, "geteuid", lambda: euid, raising=False)
     assert main._new_event_loop() is loops[expected]
-
-
-def test_mail_reports_do_not_hold_up_other_name_lookups(monkeypatch):
-    # Like uvloop, this loop looks up two names at a time.
-    loop = asyncio.new_event_loop()
-    loop.set_default_executor(ThreadPoolExecutor(2))
-    fake_uvloop = types.SimpleNamespace(new_event_loop=lambda: loop)
-    monkeypatch.setitem(sys.modules, "uvloop", fake_uvloop)
-    monkeypatch.setattr(sys, "platform", "linux")
-    answer = threading.Event()
-    try:
-        assert main._new_event_loop() is loop
-        for _ in range(2):  # two mail reports with a dead name server
-            loop.run_in_executor(None, answer.wait)
-        lookup = loop.getaddrinfo("127.0.0.1", 80)
-        assert loop.run_until_complete(asyncio.wait_for(lookup, 5))
-    finally:
-        answer.set()
-        loop.run_until_complete(loop.shutdown_default_executor())
-        loop.close()
 
 
 def test_daemon_executor_is_sized_and_named():

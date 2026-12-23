@@ -152,9 +152,9 @@
   `100 Continue` responses.
 - Push alerts that go out at the same moment share one name lookup, as webhook
   reports do, so a slow name server doesn't use up the timeout of each alert.
-- With uvloop, the name lookups of webhook reports, push alerts, and requests
-  to cluster peers don't wait for those of mail reports, which can take long
-  when a name server is down.
+- Mail reports that wait for a name server, for example while it's down, don't
+  use up the timeouts of webhook reports, push alerts, and requests to cluster
+  peers. They also don't delay the start of jobs.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities
