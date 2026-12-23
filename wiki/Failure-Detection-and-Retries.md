@@ -159,7 +159,7 @@ The delay sequence depends only on the retry configuration and attempt number. A
   - Otherwise the pending retry is **abandoned**. The retry state is canceled and discarded, a `WARNING` is logged, and the abandonment is recorded in the run history as `cancelled`. The failed attempt does not run again elsewhere, and the new owner picks up only the job's *future scheduled firings*.
 
   Neither path fires `onPermanentFailure`. Retries for `@reboot` jobs belong to the host's current boot and are never handed off. An `@reboot` one-shot has no future scheduled run because its boot run is already recorded. An abandoned `@reboot` keep-alive therefore ends cluster-wide even when resume is active. `EveryNode` retry sequences also stay on their original nodes. See [clustering and leader election](Clustering-and-Leader-Election).
-- On shutdown, all pending retries are canceled before cronstable exits. Without a `state:` section, that ends the sequence for good. With one, the graceful-shutdown cancellation deliberately does *not* settle the durable pending record, so the next start re-arms it (see the next section).
+- On shutdown, cronstable starts no more retries. Without a `state:` section, that ends every retry sequence for good. With one, a pending retry stays on record, a run that fails during the shutdown saves its next retry, and the next start continues each sequence (see the next section).
 
 ### Restart-surviving retries
 
@@ -170,7 +170,7 @@ With `state:` configured, jobs with a nonzero `maximumRetries` persist retry rec
 - When a retry is scheduled, cronstable asynchronously appends a *pending* record to the job's durable retry stream. It contains the attempt number, the **absolute** `notBefore` deadline, and the job's configuration digest (`cronstable.fingerprint.job_digest`). If the write fails, the retry remains in memory but cannot survive a restart. A job that never needs a retry writes no retry records.
 - When a pending retry is resolved, cronstable appends a *settled* record so the next startup will not restore that attempt. Reasons include `launched` (the write described next), `succeeded` (the run succeeded), `superseded` (a fresh scheduled run reset the sequence), `cancelled` (for example, a run canceled from the dashboard), `exhausted` (`maximumRetries` reached), `replaced` (under `Replace`, a run outside the sequence took the place of the retry's attempt; see [Retry lifecycle](#retry-lifecycle)), `owner-moved` (ownership changed without cross-node resume), `superseded-by-run` (a claim scan found a newer durable run), and `job-removed` (the job was removed while the retry waited). Startup validation can also settle a record, as described below. On a shared store, an ownership change writes a `handoff` record instead; see "Cross-node retry resume".
 - Just before launching a retry, cronstable settles its pending record with reason `launched`. Writing this first prevents a restart from replaying an attempt that already launched. Under the default `onStoreUnavailable: degrade`, a failed write still allows the retry to launch, so a subsequent crash could cause that attempt to run again after restart. Under `onStoreUnavailable: fail-closed`, cronstable defers the launch and checks again later.
-- A graceful shutdown does **not** settle. The shutdown drain cancels the in-process retry tasks but leaves the pending record on top of the stream, and the next boot re-arms exactly that record.
+- A graceful shutdown does **not** settle. The shutdown drain cancels the in-process retry tasks but leaves the pending record on top of the stream, and the next boot re-arms exactly that record. A run that fails during the shutdown gets a pending record too.
 - At startup, a job whose newest retry record is pending resumes from the saved attempt number and backoff delay. It waits only for the time remaining until `notBefore`; if that time has passed, the retry is due immediately. It uses the ordinary `schedule_retry_job` task, with the same leadership checks, cleanup for removed jobs, and shutdown behavior. A job already retrying or running when the store becomes available keeps its current state.
 - A pending record is *settled instead of re-armed* (invalidation) when:
   - The job's configuration digest changed. This check covers only that job's fingerprinted settings, so editing an *unrelated* job does not discard the retry.
@@ -180,7 +180,7 @@ With `state:` configured, jobs with a nonzero `maximumRetries` persist retry rec
   - For an `@reboot` job, the machine itself rebooted, so the new boot run supersedes the previous retry sequence.
 
   Any ambiguous case also settles: the bias is always no-run over double-run.
-- `@reboot` keep-alive continuity: if an `@reboot` job with `maximumRetries: -1` has a durable boot marker showing its boot run already happened during *this* OS boot, its pending retry is re-armed instead of a fresh boot run. A keep-alive supervisor (see "Restart a long-running process" later) therefore survives daemon restarts.
+- `@reboot` keep-alive continuity: if an `@reboot` job with `maximumRetries: -1` has a durable boot marker showing its boot run already happened during *this* OS boot, its pending retry is re-armed instead of a fresh boot run. An `@reboot` run that a crash of the daemon interrupts counts as failed, and its next retry is due at the next start. A keep-alive supervisor (see "Restart a long-running process" later) therefore survives daemon restarts.
 
 ### Cross-node retry resume
 
@@ -234,7 +234,11 @@ jobs:
         backoffMultiplier: 2
 ```
 
-By default the keep-alive lasts only as long as the cronstable process: a daemon restart runs the `@reboot` job afresh and loses any pending retry. With a `state:` section configured, both halves become durable: the boot run is deduplicated to once per OS boot, and a pending retry is re-armed across daemon restarts, so the supervisor pattern survives them (see "Restart-surviving retries" earlier).
+By default the keep-alive lasts only as long as the cronstable process: a daemon restart runs the `@reboot` job afresh and loses any pending retry. With a `state:` section configured, both halves become durable: the boot run is deduplicated to once per OS boot, and a pending retry is re-armed across daemon restarts, so the supervisor pattern survives them (see "Restart-surviving retries" earlier). The process also comes back when it ends together with the daemon, during a graceful shutdown or in a crash. Under [leader election](Clustering-and-Leader-Election#reboot-jobs-under-leader-election), set `clusterPolicy: EveryNode` for the job, because a `Leader` or `PreferLeader` process can stay down after a restart.
+
+A graceful shutdown waits for every running job, including this process. If the service manager signals only cronstable, as the packaged systemd unit does, the stop lasts until the service manager's timeout expires and ends both.
+
+A process that exits with `0` has succeeded, so cronstable doesn't start it again, even after a restart. To relaunch the process after every exit, for example a server that exits with `0` when it receives `SIGTERM`, set `failsWhen.always` to `true`.
 
 For `@reboot` semantics, see [schedules and timezones](Schedules-and-Timezones).
 
@@ -277,4 +281,4 @@ If an `onSuccess` mail has an empty rendered body (after `strip()`), it is suppr
 - `nonzeroReturn` checks `retcode != 0`, so both the synthetic `127` (launch failure) and `-100` (timeout) codes count as nonzero failures under the default.
 - The `failsWhen` evaluation runs once per completed run, including each retried run, so a retry that still produces stderr (with `producesStderr: true`) fails again and continues the backoff sequence.
 - Output-based failure (`producesStdout`/`producesStderr`) depends on stream capturing. Without `captureStdout`/`captureStderr`, the corresponding condition can never trigger, because nothing is captured.
-- During shutdown, `handle_job_failure` returns early if the stop event is set. A job that finishes failing while cronstable is shutting down is *not* reported (`onFailure`/`onPermanentFailure` do not fire) and is not retried. A job that finishes successfully during shutdown still cancels its retries and fires `onSuccess`.
+- During shutdown, `handle_job_failure` returns early if the stop event is set. A job that finishes failing while cronstable is shutting down is *not* reported (`onFailure`/`onPermanentFailure` do not fire). With a `state:` section, the next start runs its next retry. Without one, it is not retried. A job that finishes successfully during shutdown still cancels its retries and fires `onSuccess`.

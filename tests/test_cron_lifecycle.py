@@ -1459,7 +1459,7 @@ async def test_inflight_record_moves_to_a_live_run_ahead_of_an_ended_one(
 
 
 async def test_inflight_record_of_a_run_left_stays_open_while_it_runs(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
     # The first of two runs under Allow is recorded while the second still
     # runs.  The open record that follows names the second, with the
@@ -1487,6 +1487,13 @@ async def test_inflight_record_of_a_run_left_stays_open_while_it_runs(
         assert (named["kind"], named["pid"]) == ("open", second.proc.pid)
         assert named["startedAt"] == second.started_at.isoformat()
         # the daemon is killed here, and the second run goes on
+        started = platform.process_start_time
+        monkeypatch.setattr(
+            platform,
+            "process_start_time",
+            # the next daemon starts after the run
+            lambda pid: time.time() if pid == os.getpid() else started(pid),
+        )
         beside = cronstable.cron.Cron(None, config_yaml=config)
         await start_state(beside, _no_job_api(tmp_path))
         await _drain_state_writes(beside)
@@ -5364,15 +5371,23 @@ _RETRY_DRAIN_JOB = (
 )
 
 
-async def test_run_drains_pending_retry_on_shutdown(run_cron):
+@pytest.mark.parametrize("durable", [False, True])
+async def test_run_drains_pending_retry_on_shutdown(
+    tmp_path, run_cron, durable
+):
     # the @reboot job fails at once and schedules a retry with a long delay,
     # so a pending (sleeping) retry task sits in retry_state when we shut down.
-    cron = cronstable.cron.Cron(None, config_yaml=_RETRY_DRAIN_JOB)
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(
+        "state:\n  path: {}\n".format(tmp_path) * durable + _RETRY_DRAIN_JOB
+    )
+    cron = cronstable.cron.Cron(str(config))
 
     task = run_cron(cron)
     await _wait_until(
         lambda: any(
-            state.task is not None for state in cron.retry_state.values()
+            state.next_retry_at is not None
+            for state in cron.retry_state.values()
         )
     )
     retry_task = cron.retry_state["test"].task
@@ -5382,8 +5397,8 @@ async def test_run_drains_pending_retry_on_shutdown(run_cron):
     await asyncio.wait_for(task, timeout=5)
 
     # graceful shutdown must cancel and drain the pending retry, not orphan a
-    # task or leave retry_state populated.
-    assert cron.retry_state == {}
+    # task. Only the next daemon can go on with the ladder, from the store.
+    assert ("test" in cron.retry_state) == durable
     assert retry_task.cancelled()
 
 

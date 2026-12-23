@@ -2993,15 +2993,7 @@ class Cron:
             await self._sleep_until_wake(sleep_interval)
 
         logger.info("Shutting down (after currently running jobs finish)...")
-        while self.retry_state:
-            # settle=None: a graceful stop must NOT settle the durable
-            # ladder records; re-arming on the next boot is the point of
-            # restart-durable retries.
-            cancel_all = [
-                self.cancel_job_retries(name, settle=None)
-                for name in self.retry_state
-            ]
-            await asyncio.gather(*cancel_all)
+        await self._stop_retries()
         # Stop the launch-adjacent background work before the drain: a
         # Replace pursuit could otherwise LAUNCH a job mid-shutdown, and
         # the retry claim scan could arm a ladder nobody will run.
@@ -3087,6 +3079,18 @@ class Cron:
         # cannot hold the exit open. Its joins run on the default executor,
         # which is idle by now because the state backend stopped above.
         await close_event_log_writers()
+
+    async def _stop_retries(self) -> None:
+        """Start no more retries.
+
+        With a store, the next daemon goes on with the ladders, so only
+        their timers end here (see :meth:`handle_job_failure`).
+        """
+        for name, state in list(self.retry_state.items()):
+            if self.state_backend is None:
+                await self.cancel_job_retries(name, settle=None)
+            elif state.task is not None:
+                state.task.cancel()
 
     async def _drain_late_launches(self) -> None:
         """Drain the jobs that were still starting when the reaper ended.
@@ -13289,6 +13293,7 @@ class Cron:
         pid = proc.pid if proc is not None else None
         if started_at is None:
             started_at = get_now(datetime.UTC)
+        ladder = getattr(running_job, "retry_state", None)
         record = {
             "kind": "open",
             "host": self._state_host,
@@ -13296,6 +13301,8 @@ class Cron:
             "pid": pid,
             "startedAt": started_at.isoformat(),
             "jobDigest": job_digest_cached(job),
+            # null for a run that no retry follows
+            "attempt": None if ladder is None else ladder.count,
         }
         values = getattr(running_job, "params", None)
         if values is not None:
@@ -13521,7 +13528,7 @@ class Cron:
                 # record, typically). The recorded run cannot still be
                 # running, so close it like any other crash instead of
                 # leaving it open behind a stranger forever.
-                self._reconcile_open_record(name, job, rec, "reconciled-crash")
+                await self._reconcile_crashed_run(name, job, rec)
                 return None
             if isinstance(job.schedule, str) and job.schedule == "@reboot":
                 # remembered for the @reboot boot gate and the deferred
@@ -13538,8 +13545,55 @@ class Cron:
                 pid,
             )
             return None
-        self._reconcile_open_record(name, job, rec, "reconciled-crash")
+        await self._reconcile_crashed_run(name, job, rec)
         return None
+
+    async def _reconcile_crashed_run(
+        self, name: str, job: JobConfig, rec: dict[str, Any]
+    ) -> None:
+        """Close the record of a run that ended with the previous daemon.
+
+        The boot marker keeps an @reboot job from starting again, so an
+        interrupted run of one counts as failed: its next retry goes on
+        record first, and _rehydrate_retries arms it. A pooled run needs
+        one only if its queue entry doesn't start it again.
+        """
+        # older versions record no attempt
+        attempt = rec.get("attempt", 0)
+        guard = None
+        if (
+            isinstance(attempt, int)
+            and isinstance(job.schedule, str)
+            and job.schedule == "@reboot"
+            # with a store that comes up late, this daemon can have run it
+            and name not in self._sla_last_start
+            and not self._ended_on_record(job, rec)
+            and (
+                job.pool is None
+                or (guard := await self._pools.interrupted_retry(job))
+            )
+        ):
+            due = get_now(datetime.UTC)
+            if job.concurrencyScope == "cluster":
+                # until then, the crashed daemon can hold the slot
+                due += datetime.timedelta(seconds=self._slot_ttl)
+            write = self._persist_retry_pending(job, attempt + 1, due, guard)
+            if write is not None:
+                await asyncio.wait({write}, timeout=STATE_OP_TIMEOUT)
+        self._reconcile_open_record(name, job, rec, "reconciled-crash")
+
+    def _ended_on_record(self, job: JobConfig, rec: dict[str, Any]) -> bool:
+        """Whether the ledger has the run that ``rec`` names, so that only
+        its closed record is missing."""
+        last = self.last_run.get(job.name)
+        started = _parse_iso_utc(rec.get("startedAt"))
+        return (
+            last is not None
+            and last.started_at is not None
+            and last.finished_at is not None
+            and started is not None
+            and last.started_at <= started <= last.finished_at
+        )
 
     @staticmethod
     def _pid_could_be_record(
@@ -13547,14 +13601,19 @@ class Cron:
     ) -> bool:
         """False only when the pid's process provably postdates ``rec``.
 
-        A genuine survivor started before its record was written; a
-        recycled pid's process started after it. Compared with
-        :data:`BOOT_TIME_TOLERANCE` slack, since process start times ride
-        the wall clock. Unreadable on either side -> True, keeping the
-        leave-the-record-open direction pid probes err toward.
+        A genuine survivor started before its record was written, and
+        before this daemon; a recycled pid's process started after it.
+        Compared with :data:`BOOT_TIME_TOLERANCE` slack, since process start
+        times ride the wall clock. Unreadable on either side -> True,
+        keeping the leave-the-record-open direction pid probes err toward.
         """
         if started is None:
             return True
+        # a restarted container gives this daemon's threads and jobs the
+        # same pids again
+        own = platform.process_start_time(os.getpid())
+        if own is not None and started > own:
+            return False
         raw = rec.get("startedAt")
         if not isinstance(raw, str):
             return True
@@ -15322,8 +15381,23 @@ class Cron:
         self._completion_tasks.add(task)
         task.add_done_callback(self._completion_tasks.discard)
 
+    @staticmethod
+    def _retries_used_up(job: RunningJob, state: JobRetryState) -> bool:
+        maximum: int = job.config.onFailure["retry"]["maximumRetries"]
+        return maximum != -1 and state.count >= maximum
+
     async def handle_job_failure(self, job: RunningJob) -> None:
         if self._stop_event.is_set():
+            # The failure goes unreported, and the next daemon retries it.
+            state = job.retry_state
+            if (
+                state is not None
+                and not state.cancelled
+                and not self._retries_used_up(job, state)
+            ):
+                await self.schedule_retry_job(
+                    job.config.name, state.next_delay(), state.count
+                )
             return
         if job.stdout:
             logger.info(
@@ -15363,11 +15437,7 @@ class Cron:
                 self._reap_retry_task(job.config.name, state.task)
             else:
                 state.task.cancel()
-        retry = job.config.onFailure["retry"]
-        if (
-            state.count >= retry["maximumRetries"]
-            and retry["maximumRetries"] != -1
-        ):
+        if self._retries_used_up(job, state):
             await self.cancel_job_retries(job.config.name, settle="exhausted")
             self.metrics.job_permanent_failure(job.config.name)
             await job.report_permanent_failure()
@@ -15405,6 +15475,8 @@ class Cron:
                 armed_state.next_retry_at = not_before
                 armed_state.scheduled_delay = delay
                 armed_state.armed_at = now_arm
+        if self._stop_event.is_set():
+            return  # the next daemon re-arms it
         # Event-loop timers may wake one clock tick early (notably on
         # Windows before Python 3.13, where the loop clock ticks every
         # 15.6 ms). Preserve the minimum delay using a high-resolution
@@ -15594,6 +15666,7 @@ class Cron:
         job: JobConfig,
         attempt: int,
         not_before: datetime.datetime,
+        guard: dict[str, str] | None = None,
     ) -> asyncio.Task | None:
         """Fire-and-forget append of a pending-retry record for ``job``.
 
@@ -15616,8 +15689,10 @@ class Cron:
             "at": get_now(datetime.UTC).isoformat(),
         }
         state = self.retry_state.get(job.name)
-        if state is not None and state.pool_retry is not None:
-            record["poolRetry"] = state.pool_retry
+        if state is not None:
+            guard = state.pool_retry
+        if guard is not None:
+            record["poolRetry"] = guard
         return self._queue_retry_write(job.name, record)
 
     def _persist_retry_settled(
@@ -16552,9 +16627,8 @@ class Cron:
         if state is not None:
             state.cancelled = True
         # Settle the durable ladder record so a pending retry is not
-        # re-armed on the next boot. Skipped when settle is None (the
-        # graceful-shutdown path: surviving the restart is the point) and
-        # when count == 0 (nothing durable was written).
+        # re-armed on the next boot. Skipped when settle is None and when
+        # count == 0 (nothing durable was written).
         if settle is not None and state is not None and state.count > 0:
             self._persist_retry_settled(name, settle, state.count)
         if state is not None and state.task is not None:

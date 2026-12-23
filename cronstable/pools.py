@@ -405,6 +405,43 @@ class PoolScheduler:
             json.dumps(parts, sort_keys=True).encode()
         ).hexdigest()
 
+    async def _entries_here(self, job):
+        """The entries of ``job`` that are not another host's."""
+        body = await self._change(job.pool, _read_body)
+        return [
+            entry
+            for entry in body["entries"].values()
+            if entry["job"] == job.name
+            and entry["payload"].get("targetHost")
+            in (None, self.cron._state_host)
+        ]
+
+    def _still_runs(self, job, entry):
+        """Whether the run of ``entry`` is under way or still to come."""
+        if entry["digest"] != job_digest_cached(job):
+            return False  # the dispatcher cancels it
+        if entry["state"] == "running":
+            # The entry of a run that a crash interrupted returns to the
+            # queue when its lease ends, and expires if its deadline passed.
+            return (job.pool, entry["id"]) in self.held or (
+                entry["leaseUntil"] < entry["expiresAt"]
+            )
+        return entry["state"] == "queued"
+
+    async def interrupted_retry(self, job):
+        """The guard for a retry of the run of ``job`` that a crash
+        interrupted, or None if the queue starts that run again."""
+        entries = [
+            entry
+            for entry in await self._entries_here(job)
+            if entry["payload"].get("retryGuard")
+        ]
+        if not entries or any(self._still_runs(job, e) for e in entries):
+            return None
+        return max(entries, key=lambda e: e["queuedAt"])["payload"][
+            "retryGuard"
+        ]
+
     def catchup_key(self, job, watermark, index):
         host = (
             self.cron._state_host if job.clusterPolicy == "EveryNode" else None

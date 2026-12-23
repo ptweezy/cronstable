@@ -472,10 +472,10 @@ instead of a silent gap:
 
 * **Open and closed records.** When a run starts and the job has no live
   instance on the node, an `open` record that names the run (host, a
-  per-process token, pid, start instant, job digest) lands in the job's
-  `inflight/<job>` stream. While a run of the job on the node is still to be
-  recorded, the node's newest record is an `open` record that names one of
-  those runs. When the daemon records the run that the record names and
+  per-process token, pid, start instant, job digest, retry attempt) lands in
+  the job's `inflight/<job>` stream. While a run of the job on the node is
+  still to be recorded, the node's newest record is an `open` record that names
+  one of those runs. When the daemon records the run that the record names and
   other runs of the job remain, it writes another `open` record for one of
   them, a run that is still live ahead of one that has ended, with that
   run's pid and the instant it started. A `closed` record follows the last
@@ -498,11 +498,23 @@ instead of a silent gap:
   The pid guard checks identity, not bare existence. It compares the start
   time of the process that holds the recorded pid with the record's
   `startedAt` plus 60 seconds: a process that started later is a recycled
-  pid, not that run, and the record is closed like any other crash. An
-  `open` record written when a run starts carries the instant it is written
-  as `startedAt`. One written when the daemon records the run that the
-  previous record named carries the instant the run that it names started.
+  pid, not that run, and the record is closed like any other crash. A process
+  that started after the daemon is a recycled pid too: a restarted container
+  hands out the same pids again. An `open` record written when a run starts
+  carries the instant it is written as `startedAt`. One written when the
+  daemon records the run that the previous record named carries the instant
+  the run that it names started.
 
+* **An interrupted boot run is retried.** The
+  [boot marker](#reboot-once-per-os-boot) keeps an `@reboot` job from
+  starting twice during one OS boot. Same-host reconciliation therefore
+  counts the job's interrupted run as a failed attempt. If the job has
+  [`onFailure.retry`](Failure-Detection-and-Retries#retries-onfailureretry),
+  its next retry is saved and is due at once. With `concurrencyScope: cluster`,
+  the retry is due after `slotTtlSeconds`, when the slot of the crashed daemon
+  is free. A manual start that carries no retry state isn't retried, as when it
+  fails. The run of a [pooled](Resource-Pools) job starts again from its queue
+  entry instead, unless its queue deadline has passed.
 * **Cross-host reconciliation on a slot takeover.** For a
   [`concurrencyScope: cluster`](Clustering-and-Leader-Election) job, the node
   that wins the job's slot lease fresh also closes a foreign holder's
@@ -624,7 +636,8 @@ option:
   sequence, and its success or cancellation settles nothing (see the
   [retry lifecycle](Failure-Detection-and-Retries#retry-lifecycle)).
 * **A graceful shutdown deliberately does *not* settle.** The pending record
-  is exactly what the next boot re-arms.
+  is exactly what the next boot re-arms. A run that fails during the shutdown
+  saves its next retry as a pending record too.
 
 On boot, a pending record **resumes the retry sequence at its saved position**:
 the task sleeps only the *remaining* time to `notBefore` (zero if the
@@ -663,7 +676,14 @@ retry was lost with the old process). With a store, when the
 [boot marker](#reboot-once-per-os-boot) shows the boot run already happened
 during *this* OS boot, the pending retry is re-armed instead of superseded,
 so the supervised process keeps getting restarted across cronstable's own
-restarts.
+restarts. That includes a process that ends together with the daemon: one that
+fails during a graceful shutdown, and one that a crash or a `SIGKILL`
+[interrupts](#in-flight-runs-and-crash-reconciliation). Under
+[leader election](Clustering-and-Leader-Election#reboot-jobs-under-leader-election),
+the job needs `clusterPolicy: EveryNode`: the boot run of a `Leader` or
+`PreferLeader` job has no boot marker, so its process can stay down after a
+restart. A process that exits with `0` has succeeded and stays down (see
+[restart a long-running process](Failure-Detection-and-Retries#restart-a-long-running-process)).
 
 **Cross-node retry resume.** A shared store also lets another node resume
 pending retries after a failure or ownership change. Resume is active only
@@ -767,8 +787,10 @@ and every `@reboot` job runs again. With `state` configured, a standalone
   may predate this build, or the boot instant may be unknowable), because the
   one-shot is still running. The remembered pid is pinned to its process
   start time, so a pid the OS recycled never counts as the survivor. The skip
-  leaves the marker stream exactly as it was, so if the survivor dies before
-  the next daemon start, the marker alone decides then, erring at-least-once.
+  leaves the marker stream exactly as it was, and the daemon doesn't watch the
+  survivor. If it dies, the next daemon start decides, erring at-least-once:
+  the job runs again when no marker covers this boot, or as a
+  [retry of the interrupted run](#in-flight-runs-and-crash-reconciliation).
 * **Store trouble follows the policy.** When the marker cannot be read or
   written, the daemon runs the job anyway under the default `degrade`
   (at-least-once, exactly the stateless behavior). Under

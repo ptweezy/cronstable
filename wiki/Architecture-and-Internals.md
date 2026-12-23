@@ -327,11 +327,12 @@ backend's `reboot_ran` path.
 When `_stop_event` is set the `while` loop exits and `Cron.run` logs
 `"Shutting down (after currently running jobs finish)..."`, then:
 
-1. Drains pending retries: while `self.retry_state` is nonempty, it
-   `cancel_job_retries(name)` for every entry concurrently with
-   `asyncio.gather`, passing `settle=None`. With a `state:` section configured,
-   a graceful stop leaves each pending durable retry record in place for the
-   next boot's re-arm (see "Retry state machine").
+1. Cancels pending retries (`_stop_retries`). Without a state backend, it
+   calls `cancel_job_retries(name)` for every entry of `self.retry_state`. With
+   one, it cancels only the timer tasks. Each pending durable retry record
+   stays in place for the next boot's re-arm, and a running job keeps its retry
+   state, from which `handle_job_failure` saves its next retry (see "Retry
+   state machine").
 2. If a leadership backend is running, logs `"Stopping cluster manager"` and
    `await self.cluster_manager.stop()` (which releases leadership best-effort
    for fast failover: gossip cancels the poll loop and tears down the mTLS
@@ -359,9 +360,9 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
 
 `signal_shutdown` calls `self._stop_event.set()`. The platform shutdown handler
 invokes it (`SIGINT`/`SIGTERM` on POSIX, Ctrl-C/Ctrl-Break on Windows; see "The
-event loop"). `handle_job_failure` early-returns when `_stop_event.is_set()`, so
-jobs that finish during shutdown are not reported as failures and do not
-schedule new retries.
+event loop"). When `_stop_event.is_set()`, `handle_job_failure` reports nothing
+and only saves the next retry: `schedule_retry_job` returns once the retry is on
+record.
 
 ## Configuration hot reload
 
@@ -1128,8 +1129,7 @@ Flow:
 - **`cancel_job_retries(name)`** pops the state (no-op if absent), sets
   `cancelled = True`, and awaits or cancels the pending `task`. It takes a
   `settle` reason (default `"superseded"`) for the durable retry state described
-  next; the shutdown drain passes `settle=None` so a graceful stop settles
-  nothing.
+  next; `settle=None` settles nothing.
 
 With a `state:` section configured, the machine gains a durable half (without
 one, the preceding flow is complete and retries die with the process):
@@ -1181,8 +1181,10 @@ one, the preceding flow is complete and retries die with the process):
     sequence).
 
   Conversely, a *covered* marker re-arms the pending retry, which is what lets
-  an `@reboot` `maximumRetries: -1` keep-alive survive daemon restarts. Every
-  ambiguous case settles: the bias is no-run over double-run.
+  an `@reboot` `maximumRetries: -1` keep-alive survive daemon restarts. For a
+  boot run that a crash interrupted, `_reconcile_crashed_run` records that
+  retry before the re-arm. Every ambiguous case settles: the bias is no-run
+  over double-run.
 
 For the operator-facing options, see
 [failure detection and retries](Failure-Detection-and-Retries).

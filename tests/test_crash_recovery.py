@@ -160,6 +160,45 @@ def test_kill_mid_reboot_run_does_not_fire_it_again(daemon):
     assert len(daemon.records("reboot/boot")) == 1
 
 
+def test_keep_alive_runs_again_after_a_kill_and_a_stop(daemon):
+    hold = daemon.script("hold.py", HOLD_JOB)
+    daemon.configure(
+        "jobs:\n"
+        + _job(
+            "svc",
+            command_yaml(hold, "svc"),
+            'schedule: "@reboot"\n',
+            extra=(
+                "    onFailure:\n      retry:\n        maximumRetries: -1\n"
+            ),
+        )
+    )
+
+    def launched(times):
+        return len(daemon.job_pids("svc")) == times and _open_inflight(
+            daemon, "svc"
+        )
+
+    daemon.start()
+    daemon.wait("launching the job", lambda: launched(1))
+    daemon.kill()
+    _kill_job(daemon, "svc")
+
+    daemon.start()
+    daemon.wait("launching it after the kill", lambda: launched(2))
+    # now the job ends while the daemon waits for it
+    daemon.request("/shutdown", method="POST")
+    _kill_job(daemon, "svc")
+    daemon.process.wait(timeout=WAIT)
+
+    daemon.start()
+    daemon.wait("launching it after the stop", lambda: launched(3))
+    opened = [
+        r for r in daemon.records("inflight/svc") if r["kind"] == "open"
+    ]
+    assert [r["attempt"] for r in opened] == [0, 1, 2]
+
+
 # --- 2. the job child that outlived its daemon ------------------------------
 
 

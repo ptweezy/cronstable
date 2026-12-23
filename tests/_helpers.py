@@ -315,7 +315,12 @@ async def _newest(cron, stream):
 
 
 async def _seed_orphan_open(
-    cron, name, *, pid=None, started_at="2026-07-01T10:00:00+00:00"
+    cron,
+    name,
+    *,
+    pid=None,
+    started_at="2026-07-01T10:00:00+00:00",
+    **fields,
 ):
     # an open in-flight record left by a PREVIOUS daemon on this host (same
     # host, a different proc token): exactly what the boot reconciliation
@@ -329,6 +334,7 @@ async def _seed_orphan_open(
             "proc": "a-dead-daemon",
             "pid": pid,
             "startedAt": started_at,
+            **fields,
         },
     )
 

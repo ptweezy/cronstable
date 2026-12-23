@@ -8,7 +8,13 @@ import pytest
 
 from cronstable.job import JobRetryState
 from cronstable.pools import NAMESPACE, PoolError, PoolScheduler
-from tests._helpers import _drain_pending, _reap_running, _settle_dag_cron
+from tests._helpers import (
+    _drain_pending,
+    _newest,
+    _reap_running,
+    _seed_orphan_open,
+    _settle_dag_cron,
+)
 from tests.test_pools import CONFIG, make
 
 SENSOR = (
@@ -177,6 +183,31 @@ async def test_catchup_waits_for_each_receipt_before_closing(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("deadline, saved", [(0, 1), (2e10, None)])
+async def test_interrupted_boot_run_of_a_pool(
+    dag_cron, monkeypatch, deadline, saved
+):
+    # until its queue deadline, the queue starts the run again
+    cron = await make(dag_cron, monkeypatch)
+    state = cron.retry_state["one"] = JobRetryState(1, 1, 1)
+    key = (await cron._pools.enqueue_job(cron.cron_jobs["one"]))["id"]
+    del cron.retry_state["one"]
+
+    def run(body):
+        body["entries"][key].update(
+            state="running", leaseUntil=1e10, expiresAt=deadline
+        )
+        return body, None
+
+    await cron.state_backend.mutate_document(NAMESPACE, "database", run)
+    await _seed_orphan_open(cron, "one", attempt=0)
+    await cron._reconcile_inflight()
+    await _drain_pending(cron)
+    rec = await _newest(cron, "retries/one")
+    assert (rec and rec["attempt"]) == saved
+    assert not rec or rec["poolRetry"] == state.pool_retry
 
 
 async def test_catchup_shutdown_preserves_one_receipt(dag_cron, monkeypatch):

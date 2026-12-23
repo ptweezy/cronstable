@@ -18,6 +18,7 @@ import asyncio
 import datetime
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -185,9 +186,7 @@ async def test_retry_settled_on_success(stateful_cron):
     assert rec["reason"] == "succeeded"
 
 
-async def test_shutdown_cancel_does_not_settle(stateful_cron):
-    # settle=None (the graceful-shutdown path) leaves the pending record on
-    # top: surviving the restart is the point of durable retries.
+async def test_cancel_without_a_reason_does_not_settle(stateful_cron):
     cron = await stateful_cron(_RETRY_JOB)
     state = JobRetryState(1, 2, 60)
     state.next_delay()
@@ -195,6 +194,28 @@ async def test_shutdown_cancel_does_not_settle(stateful_cron):
     await cron.cancel_job_retries("j", settle=None)
     await _drain_state_writes(cron)
     assert await _newest(cron, "retries/j") is None
+
+
+@pytest.mark.parametrize(
+    "count, cancelled, saved",
+    [(0, False, 1), (3, False, None), (1, True, None)],
+    ids=["retries-left", "used-up", "cancelled"],
+)
+async def test_failure_during_a_stop_saves_the_next_retry(
+    stateful_cron, count, cancelled, saved
+):
+    cron = await stateful_cron(_RETRY_JOB)
+    state = JobRetryState(1, 2, 60)
+    state.count, state.cancelled = count, cancelled
+    cron.retry_state["j"] = state
+    cron.signal_shutdown()
+    await cron.handle_job_failure(
+        SimpleNamespace(config=cron.cron_jobs["j"], retry_state=state)
+    )
+    assert not cron.running_jobs
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "retries/j")
+    assert (rec and rec["attempt"]) == saved
 
 
 async def test_settle_skipped_when_no_retry_was_scheduled(stateful_cron):
@@ -473,6 +494,54 @@ async def test_rearm_reboot_keepalive_continuity(monkeypatch, stateful_cron):
     await _drain_state_writes(cron)
     rec = await _newest(cron, "retries/r")
     assert rec["reason"] == "superseded-by-reboot"
+
+
+@pytest.mark.parametrize(
+    "recorded, changes, saved, wait",
+    [
+        ({"attempt": 4}, {}, 5, 0),
+        ({}, {}, 1, 0),  # a record of an older version
+        ({"attempt": None}, {}, None, 0),  # a start by hand
+        ({"attempt": 0}, {"schedule": "0 0 * * *"}, None, 0),
+        # the crashed daemon can hold the slot for one more lease
+        ({"attempt": 0}, {"concurrencyScope": "cluster"}, 1, 30),
+    ],
+)
+async def test_interrupted_boot_run_counts_as_failed(
+    monkeypatch, stateful_cron, recorded, changes, saved, wait
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    for name, value in changes.items():
+        monkeypatch.setattr(cron.cron_jobs["r"], name, value)
+    await _seed_orphan_open(cron, "r", **recorded)
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "retries/r")
+    assert (rec and rec["attempt"]) == saved
+    if rec:
+        due = datetime.datetime.fromisoformat(rec["notBefore"]) - _now_utc()
+        assert wait - 5 < due.total_seconds() <= wait
+    assert (await _newest(cron, "inflight/r"))["kind"] == "closed"
+
+
+async def test_interrupted_boot_run_that_is_on_record(stateful_cron):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    now = _now_utc()
+    cron.last_run["r"] = SimpleNamespace(started_at=now, finished_at=now)
+    await _seed_orphan_open(cron, "r", attempt=0, started_at=now.isoformat())
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    assert await _newest(cron, "retries/r") is None
+
+
+async def test_interrupted_boot_run_that_this_daemon_ran_again(stateful_cron):
+    # it ran the job before the store came up
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    cron._sla_last_start["r"] = _now_utc()
+    await _seed_orphan_open(cron, "r", attempt=0)
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    assert await _newest(cron, "retries/r") is None
 
 
 async def test_rearm_superseded_by_newer_run(stateful_cron):
@@ -1210,6 +1279,19 @@ async def test_reconcile_closes_record_whose_pid_was_recycled(stateful_cron):
     rec = await _newest(cron, cron._inflight_stream("r"))
     assert rec is not None
     assert rec["kind"] == "closed"
+
+
+async def test_reconcile_closes_record_whose_pid_this_daemon_uses(
+    monkeypatch, stateful_cron
+):
+    # a restarted container hands out the same pids within seconds
+    cron = await stateful_cron(_REBOOT_JOB)
+    pid, started = os.getppid(), {os.getpid(): 1e9, os.getppid(): 1e9 + 1}
+    monkeypatch.setattr(platform_mod, "process_start_time", started.get)
+    now = _now_utc().isoformat()
+    await _seed_orphan_open(cron, "r", pid=pid, started_at=now)
+    await cron._reconcile_inflight()
+    assert cron._boot_survivors == {}
 
 
 async def test_recycled_pid_at_the_gate_releases_the_survivor(
