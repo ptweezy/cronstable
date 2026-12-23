@@ -46,6 +46,7 @@ import json
 import logging
 import os
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -2274,11 +2275,19 @@ def report_connector(loop: asyncio.AbstractEventLoop) -> Any:
                 )
             return connection
 
+    def open_socket(info: Any) -> socket.socket:
+        sock = socket.socket(*info[:3])
+        # uvloop goes on reading while the data fills its buffer of 256 KB.  A
+        # server that sends without a pause, for example 1xx responses, could
+        # use up the daemon's memory before the request can time out.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
+        return sock
+
     # Each request closes its connection.  Through one that stays open, a
     # webhook's receiver could fill the daemon's memory, and the relay could
     # link the devices.  With aiohttp's limit of 100 connections, receivers
     # that hang could hold up every other report.
-    return Connector(force_close=True, limit=0)
+    return Connector(force_close=True, limit=0, socket_factory=open_socket)
 
 
 async def close_report_connector() -> None:

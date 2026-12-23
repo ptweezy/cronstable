@@ -1593,6 +1593,29 @@ async def test_a_receiver_can_read_a_report_for_30_seconds_more(
     assert not [r for r in caplog.records if r.name == "asyncio"]
 
 
+async def test_a_report_connection_has_a_small_receive_buffer(monkeypatch):
+    # uvloop goes on reading while the data fills its buffer of 256 KB, so a
+    # server that sends without a pause could use up the daemon's memory.
+    loop = asyncio.get_running_loop()
+    connect = loop.sock_connect
+    sizes = []
+
+    async def sock_connect(sock, address):
+        sizes.append(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+        await connect(sock, address)
+
+    monkeypatch.setattr(loop, "sock_connect", sock_connect)
+    server = _WebhookServer()
+    async with server as url:
+        job_config, job = _webhook_setup(_url_value(url))
+        await cronstable.job.WebhookReporter().report(
+            False, job, job_config.onFailure["report"]
+        )
+    assert len(server.requests) == 1
+    (size,) = sizes
+    assert size <= 32 * 1024  # Linux doubles the 16 KB
+
+
 async def test_webhook_reports_share_one_name_lookup(monkeypatch):
     loop = asyncio.get_running_loop()
     lookup = loop.getaddrinfo
