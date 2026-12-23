@@ -849,8 +849,34 @@ def _new_event_loop():  # pragma: no cover
         except ImportError:
             pass
         else:
-            return uvloop.new_event_loop()
+            loop = uvloop.new_event_loop()
+            _separate_name_lookups(loop)
+            return loop
     return asyncio.new_event_loop()
+
+
+def _separate_name_lookups(loop) -> None:
+    """Give ``loop.getaddrinfo()`` of a uvloop loop threads of its own.
+
+    uvloop looks up two names at a time.  Mail reports that wait for a dead
+    name server would use up the timeout of webhook reports, push alerts, and
+    requests to cluster peers.  Those call this method, and mail reports
+    don't.
+    """
+    import functools
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+
+    threads = ThreadPoolExecutor(
+        max_workers=_MAX_EXECUTOR_WORKERS,
+        thread_name_prefix="cronstable-names",
+    )
+
+    async def getaddrinfo(*args, **kwargs):
+        lookup = functools.partial(socket.getaddrinfo, *args, **kwargs)
+        return await loop.run_in_executor(threads, lookup)
+
+    loop.getaddrinfo = getaddrinfo
 
 
 def _flush_stdout() -> None:
