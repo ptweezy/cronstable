@@ -24,10 +24,6 @@ ENDPOINT_MAX_AGE_SECONDS = 60.0
 #: would be the very flood being shed.
 MAX_QUEUED_BYTES = 1 << 20
 
-#: How long the daemon's stop waits for the sends in flight.  A name lookup
-#: takes 5 seconds while the first name server is down.
-FLUSH_TIMEOUT_SECONDS = 6.0
-
 
 class StatsdClientProtocol(asyncio.DatagramProtocol):
     """The datagram protocol behind one pooled statsd endpoint.
@@ -113,9 +109,7 @@ async def _endpoint(host, port, message):
 
     Opening one endpoint per datagram cost a socket, a connect, a
     protocol/transport object graph and a close for every metric, and,
-    for a non-numeric host, one ``getaddrinfo`` per datagram, dispatched to
-    the shared default executor that the config reload and every other
-    ``to_thread`` caller share.
+    for a non-numeric host, one ``getaddrinfo`` per datagram.
     """
     loop = asyncio.get_running_loop()
     endpoints = _ENDPOINTS.get(loop)
@@ -190,23 +184,26 @@ def in_background(send: Coroutine[Any, Any, None]) -> asyncio.Task:
 async def close_endpoints() -> None:
     """Close every pooled endpoint of the running loop (daemon shutdown).
 
-    The sends in flight get :data:`FLUSH_TIMEOUT_SECONDS` to finish.  Safe
-    to call more than once; the next emit reopens whatever it needs.
+    The sends in flight finish first.  A limit would save no time, because
+    the exit waits for a name lookup in flight anyway.  Safe to call more
+    than once; the next emit reopens whatever it needs.
     """
     if _SENDS:
-        await asyncio.wait(_SENDS, timeout=FLUSH_TIMEOUT_SECONDS)
-    if _SENDS:
-        logger.warning(
-            "Dropped %d statsd datagram(s) still waiting for a name lookup",
-            len(_SENDS),
-        )
+        await asyncio.wait(_SENDS)
     opens = list(_ENDPOINTS.pop(asyncio.get_running_loop(), {}).values())
-    for task in [*_SENDS, *opens]:
+    for task in opens:
         task.cancel()
-    await asyncio.gather(*_SENDS, *opens, return_exceptions=True)
+    await asyncio.gather(*opens, return_exceptions=True)
     for task in opens:
         if not task.cancelled() and task.exception() is None:
-            task.result()[0].close()
+            transport = task.result()[0]
+            # On Windows, one datagram goes out per turn of the loop, and a
+            # failed one can leave the rest queued for good.
+            for _ in range(10_000):
+                if not transport.get_write_buffer_size():
+                    break
+                await asyncio.sleep(0)
+            transport.close()
 
 
 #: statsd wire-format metacharacters (CR, LF, ':', '|'), deleted from a

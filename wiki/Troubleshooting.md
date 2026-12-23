@@ -575,9 +575,8 @@ check that the host resolves and is reachable from the daemon. See
 **Symptom.** Expected metrics never reach statsd. The daemon emits four per job:
 `start`, `stop`, and `success` as gauges (`|g`) and `duration` as a timer
 (`|ms`), prefixed by the job's `statsd.prefix`. The log shows at most a warning
-`Job <name>: failed to send statsd … metric`, an error
-`UDP error received: <exc>`, or, when the daemon stops, a warning
-`Dropped <count> statsd datagram(s) still waiting for a name lookup`.
+`Job <name>: failed to send statsd … metric` or an error
+`UDP error received: <exc>`.
 
 **Cause.** statsd is best-effort: metrics go out over fire-and-forget UDP, and an
 `OSError` on send (for example an unresolvable host) is logged as a warning rather than

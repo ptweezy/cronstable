@@ -2771,6 +2771,7 @@ async def test_cancel_during_verification_ends_the_run(monkeypatch):
     assert job.ended_at is ended_at
     # a repeated cancel sends no second set of stop metrics
     await job.cancel()
+    await cronstable.statsd.close_endpoints()
     assert stops == [True]
     assert job.ended_at is ended_at
 
@@ -3299,8 +3300,8 @@ async def test_statsd_failure_does_not_crash(monkeypatch):
 
     job = _statsd_job()
 
-    await job.start()  # _on_start must swallow the OSError
-    await job.wait()  # _on_stop must swallow the OSError
+    await job.start()
+    await job.wait()
     assert job.retcode == 0
 
 
@@ -3435,14 +3436,17 @@ async def _slow_statsd(error=None):
             server.close()
 
 
-async def test_a_run_does_not_wait_for_its_statsd_metrics():
+async def test_a_run_does_not_wait_for_its_statsd_metrics(monkeypatch):
     # While a name server is down, the lookup of the statsd host takes
     # seconds.  The run ends meanwhile, and its metrics go out later.
     async with _slow_statsd() as slow:
-        # the lookup is already under way for another run
-        other = asyncio.create_task(
-            cronstable.statsd.send_to_statsd("127.0.0.1", slow.port, "other")
-        )
+        # the lookup is already under way for other runs
+        others = [
+            asyncio.create_task(
+                cronstable.statsd.send_to_statsd("127.0.0.1", slow.port, "x")
+            )
+            for _ in range(10)
+        ]
         job = _statsd_job(port=slow.port)
         began = time.perf_counter()
         await job.start()
@@ -3450,15 +3454,19 @@ async def test_a_run_does_not_wait_for_its_statsd_metrics():
         await asyncio.sleep(0)
         took = time.perf_counter() - began
         assert slow.received == []
-        # a stop of the daemon waits for them
-        asyncio.get_running_loop().call_later(0.2, slow.answer.set)
+        # a stop of the daemon waits for them, even if it takes a minute
+        loop, skipped = asyncio.get_running_loop(), []
+        clock = loop.time
+        monkeypatch.setattr(loop, "time", lambda: clock() + sum(skipped))
+        loop.call_later(0.1, skipped.append, 60)
+        loop.call_later(60.2, slow.answer.set)
         cron = cronstable.cron.Cron(None)
         cron.signal_shutdown()
         await cron.run()
-        assert other.done()
-        await _wait_until(lambda: len(slow.received) == 3)
-    assert slow.received[:2] == ["other", "the.prefix.start:1|g\n"]
-    stop = dict(line.split(":") for line in slow.received[2].splitlines())
+        assert all(other.done() for other in others)
+        await _wait_until(lambda: len(slow.received) == 12)
+    assert slow.received[:11] == ["x"] * 10 + ["the.prefix.start:1|g\n"]
+    stop = dict(line.split(":") for line in slow.received[11].splitlines())
     assert stop["the.prefix.stop"] == "1|g"
     # the time that the run took, without the wait for the lookup
     duration = int(stop["the.prefix.duration"].removesuffix("|ms"))
@@ -3499,20 +3507,6 @@ async def test_a_run_that_ends_with_its_statsd_lookup_keeps_the_order():
             await job.wait()
         kinds = [data.split(":")[0] for data in slow.received]
         assert kinds == ["0", "the.prefix.start", "the.prefix.stop"], turns
-
-
-async def test_a_stop_of_the_daemon_gives_up_on_statsd_metrics(
-    monkeypatch, caplog
-):
-    monkeypatch.setattr(cronstable.statsd, "FLUSH_TIMEOUT_SECONDS", 0.05)
-    async with _slow_statsd() as slow:
-        job = _statsd_job(port=slow.port)
-        await job.start()
-        await asyncio.wait_for(job.wait(), 30)
-        await asyncio.wait_for(cronstable.statsd.close_endpoints(), 30)
-    # no task is left for the loop to destroy
-    assert asyncio.all_tasks() == {asyncio.current_task()}
-    assert "Dropped 2 statsd datagram(s)" in caplog.text
 
 
 @pytest.mark.parametrize("failing", ["connect", "send_message"])

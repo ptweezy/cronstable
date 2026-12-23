@@ -3084,7 +3084,7 @@ class Cron:
             logger.info("Stopping http server")
             self._web_held.retain(())
             await self.web_runner.cleanup()
-        # finish the last metrics (bounded), then close the pooled statsd UDP
+        # finish the last metrics, then close the pooled statsd UDP
         # endpoints (otherwise reclaimed only at loop GC, with a
         # ResourceWarning). Safe to call twice.
         await statsd.close_endpoints()

@@ -1257,9 +1257,8 @@ send on an endpoint waits for the lookup of the statsd host. `job_stopped` gets
 the `job_started` task and awaits it before it sends, so the start datagram
 goes first. Both tasks catch any `Exception` and log a warning, so telemetry
 never crashes the scheduler. At shutdown, `Cron.run` awaits
-`statsd.close_endpoints()`, which gives the sends in flight up to six seconds,
-cancels the rest, and closes the endpoints. See
-[metrics with statsd](Metrics-with-Statsd).
+`statsd.close_endpoints()`, which waits for the sends in flight and closes the
+endpoints. See [metrics with statsd](Metrics-with-Statsd).
 
 ## Prometheus metrics
 
