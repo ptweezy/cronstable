@@ -637,7 +637,8 @@ option:
   [retry lifecycle](Failure-Detection-and-Retries#retry-lifecycle)).
 * **A graceful shutdown deliberately does *not* settle.** The pending record
   is exactly what the next boot re-arms. A run that fails during the shutdown
-  saves its next retry as a pending record too.
+  saves its next retry as a pending record too, and a retry whose launch the
+  shutdown cancels is saved again.
 
 On boot, a pending record **resumes the retry sequence at its saved position**:
 the task sleeps only the *remaining* time to `notBefore` (zero if the

@@ -218,6 +218,59 @@ async def test_failure_during_a_stop_saves_the_next_retry(
     assert (rec and rec["attempt"]) == saved
 
 
+async def test_retry_armed_as_the_stop_begins_is_saved(stateful_cron):
+    cron = await stateful_cron(_RETRY_JOB)
+    state = cron.retry_state["j"] = JobRetryState(1, 2, 60)
+
+    async def report_failure():
+        cron.signal_shutdown()
+
+    await cron.handle_job_failure(
+        SimpleNamespace(
+            config=cron.cron_jobs["j"],
+            retry_state=state,
+            stdout="",
+            stderr="",
+            report_failure=report_failure,
+        )
+    )
+    await cron._stop_retries()  # in the same turn of the event loop
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "retries/j"))["attempt"] == 1
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+async def test_retry_cut_at_its_launch(stateful_cron, stopped):
+    cron = await stateful_cron(_RETRY_JOB)
+    launching = asyncio.Event()
+
+    async def launch(job):
+        launching.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0.05)  # it hands its slot back
+
+    cron.maybe_launch_job = launch
+    state = cron.retry_state["j"] = JobRetryState(1, 2, 60)
+    state.count = 1
+    state.task = asyncio.create_task(cron.schedule_retry_job("j", 0, 1))
+    await launching.wait()
+    assert (await _newest(cron, "retries/j"))["reason"] == "launched"
+    if stopped:
+        cron.signal_shutdown()
+        await cron._stop_retries()
+    else:
+        await cron._begin_retry_sequence(cron.cron_jobs["j"])
+    # what the exit waits for
+    await asyncio.wait(cron._pending_state_writes)
+    await asyncio.wait({state.task})
+    rec = await _newest(cron, "retries/j")
+    assert (rec["kind"], rec.get("reason"), rec["attempt"]) == (
+        ("pending", None, 1) if stopped else ("settled", "superseded", 1)
+    )
+
+
 async def test_settle_skipped_when_no_retry_was_scheduled(stateful_cron):
     # a ladder armed at launch but never used (count == 0) has nothing
     # durable to settle -- and must not add a write to every successful run.

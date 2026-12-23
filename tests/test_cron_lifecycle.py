@@ -46,6 +46,7 @@ from tests._cron_helpers import (
 )
 from tests._helpers import (
     _UTC,
+    _backend,
     _drain_state_writes,
     _newest,
     _seed_orphan_open,
@@ -5400,6 +5401,43 @@ async def test_run_drains_pending_retry_on_shutdown(
     # task. Only the next daemon can go on with the ladder, from the store.
     assert ("test" in cron.retry_state) == durable
     assert retry_task.cancelled()
+
+
+@pytest.mark.parametrize("stored", [True, False])
+async def test_stop_during_a_failure_report_keeps_the_retry(
+    tmp_path, monkeypatch, run_cron, stored
+):
+    reports = []
+
+    async def report_failure(job):
+        reports.append("failure")
+        cron.signal_shutdown()
+        await asyncio.sleep(0.2)  # the stop goes on
+
+    async def report_permanent_failure(job):
+        reports.append("permanent failure")
+
+    monkeypatch.setattr(RunningJob, "report_failure", report_failure)
+    monkeypatch.setattr(
+        RunningJob, "report_permanent_failure", report_permanent_failure
+    )
+    config = tmp_path / "cronstable.yaml"
+    # a store in a file never comes up
+    config.write_text(
+        "state:\n  path: {}\n".format(tmp_path if stored else config)
+        + _RETRY_DRAIN_JOB
+    )
+    cron = cronstable.cron.Cron(str(config))
+    await asyncio.wait_for(run_cron(cron), timeout=5)
+    if not stored:
+        assert reports == ["failure", "permanent failure"]
+        return
+    assert reports == ["failure"]
+    backend = _backend(tmp_path)
+    await backend.start()
+    (record,) = await backend.list_records("retries/test")
+    await backend.stop()
+    assert record["kind"] == "pending"
 
 
 @pytest.mark.parametrize("workflow", [False, True])

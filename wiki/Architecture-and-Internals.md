@@ -1156,7 +1156,8 @@ one, the preceding flow is complete and retries die with the process):
   launch (at-least-once, a bounded one-attempt replay window); under
   `fail-closed` the launch defers and re-checks, exactly like a closed cluster
   gate. A graceful shutdown deliberately does *not* settle: the surviving
-  pending record is the restart handoff.
+  pending record is the restart handoff. A retry whose launch the shutdown
+  cancels gets a new pending record (`_keep_cut_retry`).
 
 - **Boot re-arm** (`_rehydrate_retries`). When the backend first comes up,
   each configured retry-enabled job whose newest retry record is `pending`

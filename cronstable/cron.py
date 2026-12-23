@@ -28,6 +28,7 @@ import time
 import zlib
 from collections import defaultdict, deque
 from collections.abc import (
+    AsyncIterator,
     Awaitable,
     Callable,
     Collection,
@@ -3091,6 +3092,12 @@ class Cron:
                 await self.cancel_job_retries(name, settle=None)
             elif state.task is not None:
                 state.task.cancel()
+                # the exit waits for one that saves its retry again (see
+                # _keep_cut_retry)
+                self._pending_state_writes.add(state.task)
+                state.task.add_done_callback(
+                    self._pending_state_writes.discard
+                )
 
     async def _drain_late_launches(self) -> None:
         """Drain the jobs that were still starting when the reaper ended.
@@ -15395,9 +15402,7 @@ class Cron:
                 and not state.cancelled
                 and not self._retries_used_up(job, state)
             ):
-                await self.schedule_retry_job(
-                    job.config.name, state.next_delay(), state.count
-                )
+                await self._arm_next_retry(job.config.name, state)
             return
         if job.stdout:
             logger.info(
@@ -15442,12 +15447,18 @@ class Cron:
             self.metrics.job_permanent_failure(job.config.name)
             await job.report_permanent_failure()
         else:
-            retry_delay = state.next_delay()
-            state.task = asyncio.create_task(
-                self.schedule_retry_job(
-                    job.config.name, retry_delay, state.count
-                )
-            )
+            await self._arm_next_retry(job.config.name, state)
+
+    async def _arm_next_retry(self, name: str, state: JobRetryState) -> None:
+        """Start the timer of ``name``'s next retry, or only save the retry
+        during a stop."""
+        delay = state.next_delay()
+        retry = self.schedule_retry_job(name, delay, state.count)
+        if self._stop_event.is_set():
+            # the stop could cancel a task before its first step
+            await retry
+        else:
+            state.task = asyncio.create_task(retry)
 
     async def schedule_retry_job(
         self, job_name: str, delay: float, retry_num: int
@@ -15504,7 +15515,10 @@ class Cron:
                 self._persist_retry_settled(job_name, "job-removed", retry_num)
                 return
             decision = "defer"
-            async with self._retry_launch_lock(job):
+            async with (
+                self._retry_launch_lock(job),
+                self._keep_cut_retry(job, retry_num),
+            ):
                 # A held retry DEFERS: the attempt fires once the hold
                 # lifts, never consumed by it (see _retry_hold_reason).
                 # Covers boot-rehydrated ladders too (they re-arm through
@@ -15632,6 +15646,28 @@ class Cron:
         if job.pool is None and job.concurrencyPolicy == "Forbid":
             return self._retry_launch_locks[job.name]
         return contextlib.nullcontext()
+
+    @contextlib.asynccontextmanager
+    async def _keep_cut_retry(
+        self, job: JobConfig, retry_num: int
+    ) -> AsyncIterator[None]:
+        """Save a retry again whose launch the stop cancels.
+
+        Its record can already say ``launched``, and the next daemon starts
+        only a pending retry.
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            state = self.retry_state.get(job.name)
+            # whatever else cancels the task ends or advances the ladder
+            if state is not None and state.count == retry_num:
+                write = self._persist_retry_pending(
+                    job, retry_num, get_now(datetime.UTC)
+                )
+                if write is not None:
+                    await asyncio.wait({write})
+            raise
 
     def _retry_hold_reason(self, job: JobConfig) -> str | None:
         """Why ``job``'s due retry has to wait, or ``None`` when it may go.
