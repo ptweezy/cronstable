@@ -596,10 +596,11 @@ class PoolScheduler:
             return None, False
         owner = self.cron._proc_token + ":" + uuid.uuid4().hex
         backend = self.cron.state_backend
+        cut = False
 
         def claim(body, now):
             entry = body["entries"].get(key)
-            if entry is None or entry["state"] != "queued":
+            if cut or entry is None or entry["state"] != "queued":
                 return None, False
             target = entry["payload"].get("targetHost")
             if target is not None and target != self.cron._state_host:
@@ -619,12 +620,21 @@ class PoolScheduler:
             return copy.deepcopy(entry), False
 
         started = time.monotonic()
-        entry, queued = await self._change(
-            pool, claim, backend=backend, strict=True
-        )
+        ticket = Ticket(pool, key, owner, backend, started + LEASE_SECONDS)
+        try:
+            entry, queued = await self._change(
+                pool, claim, backend=backend, strict=True
+            )
+        except (asyncio.CancelledError, TimeoutError):
+            # The store can still grant the claim, for example after a stop,
+            # and the entry would wait for the end of its lease.
+            cut = True
+            self.cron._track_state_write(
+                self.finish(ticket, "queued", "launch interrupted", wake=False)
+            )
+            raise
         if entry is None:
             return None, queued
-        ticket = Ticket(pool, key, owner, backend, started + LEASE_SECONDS)
         ticket.payload = entry["payload"]
         self.held[(pool, key)] = ticket
         return ticket, False

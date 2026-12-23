@@ -20,6 +20,7 @@ import json
 import os
 import signal
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -200,25 +201,34 @@ async def test_cancel_without_a_reason_does_not_settle(stateful_cron):
 
 
 @pytest.mark.parametrize(
-    "count, cancelled, saved",
-    [(0, False, 1), (3, False, None), (1, True, None)],
-    ids=["retries-left", "used-up", "cancelled"],
+    "count, cancelled, stored, saved",
+    [
+        (0, False, True, 1),
+        (0, False, False, None),
+        (3, False, True, None),
+        (1, True, True, None),
+    ],
+    ids=["retries-left", "no-store", "used-up", "cancelled"],
 )
 async def test_failure_during_a_stop_saves_the_next_retry(
-    stateful_cron, count, cancelled, saved
+    stateful_cron, monkeypatch, caplog, count, cancelled, stored, saved
 ):
     cron = await stateful_cron(_RETRY_JOB)
     state = JobRetryState(1, 2, 60)
     state.count, state.cancelled = count, cancelled
     cron.retry_state["j"] = state
     cron.signal_shutdown()
-    await cron.handle_job_failure(
-        SimpleNamespace(config=cron.cron_jobs["j"], retry_state=state)
-    )
+    with caplog.at_level("INFO"), monkeypatch.context() as patch:
+        if not stored:
+            patch.setattr(cron, "state_backend", None)
+        await cron.handle_job_failure(
+            SimpleNamespace(config=cron.cron_jobs["j"], retry_state=state)
+        )
     assert not cron.running_jobs
     await _drain_state_writes(cron)
     rec = await _newest(cron, "retries/j")
     assert (rec and rec["attempt"]) == saved
+    assert ("(#1) after the next start" in caplog.text) == bool(saved)
 
 
 async def test_retry_armed_as_the_stop_begins_is_saved(stateful_cron):
@@ -276,10 +286,27 @@ async def test_supervised_retry_is_saved_before_the_report(
     assert (rec and (rec["kind"], rec["attempt"])) == newest
 
 
-@pytest.mark.parametrize("stopped", [True, False])
-async def test_retry_cut_at_its_launch(stateful_cron, stopped):
+@pytest.mark.parametrize(
+    "stopped, recording", [(True, False), (True, True), (False, False)]
+)
+async def test_retry_cut_at_its_launch(
+    monkeypatch, stateful_cron, stopped, recording
+):
     cron = await stateful_cron(_RETRY_JOB)
-    launching = asyncio.Event()
+    launching, landed = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    append = cron.state_backend._append_sync
+
+    def slow_append(stream, record, *args, **kwargs):
+        if not recording or record.get("reason") != "launched":
+            return append(stream, record, *args, **kwargs)
+        loop.call_soon_threadsafe(launching.set)
+        time.sleep(0.1)  # the stop comes before the record lands
+        name = append(stream, record, *args, **kwargs)
+        loop.call_soon_threadsafe(landed.set)
+        return name
+
+    monkeypatch.setattr(cron.state_backend, "_append_sync", slow_append)
 
     async def launch(job):
         launching.set()
@@ -293,7 +320,8 @@ async def test_retry_cut_at_its_launch(stateful_cron, stopped):
     state.count = 1
     state.task = asyncio.create_task(cron.schedule_retry_job("j", 0, 1))
     await launching.wait()
-    assert (await _newest(cron, "retries/j"))["reason"] == "launched"
+    if not recording:
+        assert (await _newest(cron, "retries/j"))["reason"] == "launched"
     if stopped:
         cron.signal_shutdown()
         await cron._stop_retries()
@@ -302,6 +330,8 @@ async def test_retry_cut_at_its_launch(stateful_cron, stopped):
     # what the exit waits for
     await asyncio.wait(cron._pending_state_writes)
     await asyncio.wait({state.task})
+    if recording:
+        await landed.wait()
     rec = await _newest(cron, "retries/j")
     assert (rec["kind"], rec.get("reason"), rec["attempt"]) == (
         ("pending", None, 1) if stopped else ("settled", "superseded", 1)

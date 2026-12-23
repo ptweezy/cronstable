@@ -791,7 +791,8 @@ class _TokenBucket:
             if self._tokens >= 1.0:
                 self._tokens -= 1.0
                 return waited
-            need = (1.0 - self._tokens) / self.rate
+            # at most a second, because the limit can end (lift_rate_limit)
+            need = min(1.0, (1.0 - self._tokens) / self.rate)
             waited += need
             await asyncio.sleep(need)
 
@@ -819,6 +820,10 @@ class StateBackend(abc.ABC):
     @abc.abstractmethod
     async def stop(self) -> None:
         """Release any resources (best-effort; the store itself persists)."""
+
+    def lift_rate_limit(self) -> None:
+        """End ``maxOpsPerSecond``, for the last operations before the exit."""
+        return None
 
     # --- durable immutable records ---------------------------------------
 
@@ -1728,6 +1733,10 @@ class FilesystemStateBackend(StateBackend):
         # Nothing to tear down: no background tasks, no long-lived open
         # handles.  Present for symmetry with the ABC.
         return None
+
+    def lift_rate_limit(self) -> None:
+        if self._rate_limit is not None:
+            self._rate_limit.rate = self._rate_limit.burst = 1e9
 
     # --- record store ----------------------------------------------------
 

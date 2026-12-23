@@ -678,8 +678,10 @@ option:
   [retry lifecycle](Failure-Detection-and-Retries#retry-lifecycle)).
 * **A graceful shutdown deliberately does *not* settle.** The pending record
   is exactly what the next boot re-arms. A run that fails during the shutdown
-  saves its next retry as a pending record too, and a retry whose launch the
-  shutdown cancels is saved again.
+  saves its next retry as a pending record too. A retry whose launch the
+  shutdown cancels is saved again, except one that waits under `Replace` for
+  another node to give up the cluster-wide slot. If the retry's process is
+  already starting, the shutdown waits for that run instead.
 
 On boot, a pending record **resumes the retry sequence at its saved position**:
 the task sleeps only the *remaining* time to `notBefore` (zero if the
@@ -1019,7 +1021,9 @@ Lease operations bypass the bucket deliberately: a lease renew queued behind
 a burst of bulk writes could overshoot its TTL, expiring a live holder's
 lease and double-running the very job the lease exists to fence. The
 coordination traffic is a handful of small operations per running slot-gated
-job, so exempting it costs little.
+job, so exempting it costs little. At a stop, the limit ends after the current
+scheduling pass, because the last records have to be in the store before the
+exit.
 
 A low cap slows workflow
 [run retention](Orchestration-and-DAGs#retention-and-gc). A retention batch

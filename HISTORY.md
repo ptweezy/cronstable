@@ -148,6 +148,11 @@
   was down. To limit how late that can be, set `startingDeadlineSeconds`. A
   stop while the job's `onFailure` report goes out or while a retry starts
   keeps the retry too, and no `onPermanentFailure` report goes out.
+- With a `state:` section, set `maximumRetries: 0` for a job that restarts
+  cronstable or the computer. The stop can make such a job fail, for example
+  because it signals the job or because the job runs into its
+  `executionTimeout`. Its retry then restarts cronstable or the computer
+  again.
 - With `onMissed: run-all`, catch-up counts every run that a job missed
   between its last run and the start of the daemon, even if this node runs the
   job again or an earlier leader runs it on schedule before the count. With
@@ -155,13 +160,15 @@
   run. A scheduled run that waits in a pool when cronstable stops runs once
   after the next start. If a job's last catch-up run succeeds while cronstable
   stops, the next start doesn't repeat it.
-- When cronstable stops while it starts a job with
-  `concurrencyScope: cluster`, it gives the job's cluster-wide slot back at
-  once. The next daemon can then start a run that it owes, such as a missed
-  run or a retry.
+- When a stop cancels the launch of a job, cronstable gives back the job's
+  cluster-wide slot and its pool slots at once. The next daemon can then
+  start a run that it owes, such as a missed run or a retry, without waiting
+  up to 30 seconds.
 - If the state store refuses to record the end of a pooled job or a workflow
   task, a daemon that stops tries once more before it exits. The next daemon
-  then doesn't run the job again or fail the task.
+  then doesn't run the job again or fail the task. The last records of a stop
+  don't count against `maxOpsPerSecond`, so a low limit can't keep them out of
+  the store.
 - A webhook report doesn't follow a redirect, and the log shows an error. If
   `webhook.url` names an address that only redirects, for example from `http`
   to `https` or to the same path with a slash at the end, set it to the final

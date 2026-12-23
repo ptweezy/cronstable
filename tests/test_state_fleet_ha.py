@@ -956,20 +956,29 @@ async def test_phantom_release_cleans_a_true_phantom(fleet_cron):
     assert await backend.read_lease("slots/j") is None
 
 
-@pytest.mark.parametrize("step", ["_acquire_sync", "_list_sync"])
+@pytest.mark.parametrize(
+    "step, fails",
+    [("_acquire_sync", False), ("_acquire_sync", True), ("_list_sync", False)],
+)
 async def test_a_canceled_launch_hands_its_slot_back(
-    fleet_cron, monkeypatch, step
+    fleet_cron, monkeypatch, step, fails
 ):
     # the store finishes the claim, or the read that follows it, on its own
     cron = await fleet_cron(_FORBID_JOB)
     backend = cron.state_backend
     began, finish, finished = (threading.Event() for _ in range(3))
     real = getattr(backend, step)
+    unhandled = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: unhandled.append(context)
+    )
 
     def slow(*args, **kwargs):
         began.set()
         finish.wait(10)
         try:
+            if fails:
+                raise OSError
             return real(*args, **kwargs)
         finally:
             finished.set()
@@ -985,6 +994,7 @@ async def test_a_canceled_launch_hands_its_slot_back(
     await _wait_until(finished.is_set)
     await _drain_pending(cron)
     assert await backend.read_lease("slots/j") is None
+    assert not unhandled
 
 
 async def test_claim_dropped_when_local_ladder_armed_during_claim(fleet_cron):

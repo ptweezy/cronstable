@@ -2679,6 +2679,9 @@ class Cron:
         # the tasks that are making the launch of a scheduled fire for a
         # job with no pool (see launch_scheduled_job).
         self._fire_tasks: set[asyncio.Task | None] = set()
+        # task that is starting a job's process -> set when it has (see
+        # _spawn)
+        self._spawning: dict[asyncio.Task | None, asyncio.Event] = {}
         self.web_runner: web.AppRunner | None = None
         self.web_config: WebConfig | None = None
         # http:// listeners outlive the runner; see _HeldListeners.
@@ -3009,6 +3012,7 @@ class Cron:
             await self._sleep_until_wake(sleep_interval)
 
         logger.info("Shutting down (after currently running jobs finish)...")
+        self._lift_rate_limits()
         await self._stop_retries()
         # Stop the launch-adjacent background work before the drain: a
         # Replace pursuit could otherwise LAUNCH a job mid-shutdown, and
@@ -3016,9 +3020,9 @@ class Cron:
         self._cancel_coordination_tasks()
         # Release leadership BEFORE the unbounded running-job drain, or
         # every Leader job cluster-wide would stall until the slowest
-        # local job finishes. Retries were all cancelled above. Cost: the
-        # new owner may start a still-draining job (same overlap a crash
-        # produces).
+        # local job finishes. No retry consults the manager anymore (see
+        # _stop_retries). Cost: the new owner may start a still-draining
+        # job (same overlap a crash produces).
         if self.cluster_manager is not None:
             logger.info("Stopping cluster manager")
             await self.cluster_manager.stop()
@@ -3075,6 +3079,8 @@ class Cron:
                         self._pending_state_writes | self._notify_tasks
                     ):
                         await asyncio.wait(pending)
+            for task in self._notify_tasks:
+                task.cancel()
             # release held DAG advance leases while the backend is still
             # up, so a peer adopts the runs at once rather than waiting
             # out a lease TTL; the runs' tasks drained above.
@@ -3105,35 +3111,56 @@ class Cron:
         # which is idle by now because the state backend stopped above.
         await close_event_log_writers()
 
+    def _lift_rate_limits(self) -> None:
+        """End ``maxOpsPerSecond``, for the last records of a stop.
+
+        A pooled job's end goes to the store that granted its slot.
+        """
+        granted = {ticket.backend for ticket in self._pools.held.values()}
+        for backend in granted | {self.state_backend}:
+            if backend is not None:
+                backend.lift_rate_limit()
+
     async def _stop_retries(self) -> None:
         """Start no more retries.
 
         With a store, the next daemon goes on with the ladders, so only
-        their timers end here (see :meth:`handle_job_failure`).
+        their timers end here (see :meth:`handle_job_failure`). A retry
+        whose process can already run goes on, and the exit waits for it
+        (see :meth:`_drain_late_launches`).
         """
         for name, state in list(self.retry_state.items()):
+            if state.task in self._spawning:
+                continue
             if self.state_backend is None:
                 await self.cancel_job_retries(name, settle=None)
             elif state.task is not None:
-                state.task.cancel()
-                # the exit waits for one that saves its retry again (see
-                # _keep_cut_retry)
-                self._pending_state_writes.add(state.task)
-                state.task.add_done_callback(
-                    self._pending_state_writes.discard
-                )
+                self._cancel_launch(state.task)
+
+    def _cancel_launch(self, task: asyncio.Task) -> None:
+        """Cancel a launch. The exit waits while it saves its retry again
+        (see :meth:`_keep_cut_retry`) or gives its cluster slot back."""
+        task.cancel()
+        self._pending_state_writes.add(task)
+        task.add_done_callback(self._pending_state_writes.discard)
 
     async def _drain_late_launches(self) -> None:
         """Drain the jobs that were still starting when the reaper ended.
 
         Shutdown can wake an idle reaper while a job is still inside
         start(), before it enters running_jobs. The scheduler has finished
-        launching by this point, but a workflow pass may not have.
+        launching by this point, but other launches may not have.
         """
-        await self._dag.finish_passes()
-        while self.running_jobs:
-            await self._wait_for_running_jobs()
+
+        async def finish_launches() -> None:
+            for started in list(self._spawning.values()):
+                await started.wait()
             await self._dag.finish_passes()
+
+        await finish_launches()
+        while self.running_jobs or self._spawning:
+            await self._wait_for_running_jobs()
+            await finish_launches()
         # The last run of these backfills has ended. The next daemon repeats
         # one that failed, because the stop can be the cause. A pool doesn't.
         now = get_now(datetime.UTC)
@@ -3157,15 +3184,16 @@ class Cron:
         # Nothing watches a later launch, so cancel those that catch-up and
         # the pools still prepare. The next daemon makes them.
         for task in list(self._catchup_running.values()):
-            task.cancel()
+            self._cancel_launch(task)
         await self._pools.close()
         # a stopping pool launches nothing, but it repeats a failed write
         self._pools.service()
 
     def _cancel_coordination_tasks(self) -> None:
-        """Cancel the launch-adjacent background work: Replace pursuits, the
-        retry claim scan and the pause refresh; and the boot's last-run
-        scans, which feed only the badges.
+        """Cancel the launch-adjacent background work: Replace pursuits
+        whose process isn't starting yet (see :meth:`_spawn`), the retry
+        claim scan and the pause refresh; and the boot's last-run scans,
+        which feed only the badges.
 
         All are scoped to the current state backend; the pause refresh is
         cancelled rather than awaited because it mutates the pause gate map,
@@ -3174,7 +3202,8 @@ class Cron:
         tasks, and the next daemon would fail them.
         """
         for task in list(self._slot_pursuits.values()):
-            task.cancel()
+            if task not in self._spawning:
+                task.cancel()
         self._slot_pursuits.clear()
         self._slot_pursuit_launch.clear()
         if self._retry_claim_task is not None:
@@ -12584,7 +12613,7 @@ class Cron:
             async with self._spawn_gate:
                 if pool_ticket is not None:
                     self._pools.check_ticket(pool_ticket)
-                await running_job.start()
+                await self._spawn(running_job)
         except BaseException:
             self._hand_back_retry_ladder(reclaimed)
             # start() handles expected spawn failures itself; anything
@@ -12631,6 +12660,23 @@ class Cron:
         ):
             self.metrics.job_retry_launched(job.name)
         return True
+
+    async def _spawn(self, run: RunningJob) -> None:
+        """Start ``run``'s process, which a stop doesn't interrupt.
+
+        The process can have begun, and the next daemon would start it
+        again (see :meth:`_drain_late_launches`).
+        """
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            # Python 3.11's wait_for can swallow the cancel
+            raise asyncio.CancelledError
+        started = self._spawning[task] = asyncio.Event()
+        try:
+            await run.start()
+        finally:
+            del self._spawning[task]
+            started.set()
 
     async def _replace_running(
         self, job: JobConfig, supplied: bool, live: list[RunningJob]
@@ -12796,26 +12842,29 @@ class Cron:
         decides. Never raises (bar cancellation): an escaped store error
         here would terminate the whole scheduler loop.
         """
-        claim = asyncio.ensure_future(
-            asyncio.wait_for(
-                backend.acquire_lease(
-                    self._slot_name(name), self._slot_holder(), self._slot_ttl
-                ),
-                timeout=STATE_OP_TIMEOUT,
-            )
-        )
+
+        async def acquire() -> Lease | None:
+            try:
+                return await asyncio.wait_for(
+                    backend.acquire_lease(
+                        self._slot_name(name),
+                        self._slot_holder(),
+                        self._slot_ttl,
+                    ),
+                    timeout=STATE_OP_TIMEOUT,
+                )
+            except Exception:  # noqa: BLE001 - a raised store error is as
+                # ambiguous as a timeout; fail closed via the read-back path
+                # rather than letting it escape and crash the loop.
+                return None
+
+        claim = asyncio.create_task(acquire())
         try:
             return await asyncio.shield(claim)
         except asyncio.CancelledError:
             # the store can still grant the slot
             self._track_state_write(self._release_phantom_slot(name, claim))
             raise
-        except TimeoutError:
-            return None
-        except Exception:  # noqa: BLE001 - a raised store error is as
-            # ambiguous as a timeout; fail closed via the read-back path
-            # rather than letting it escape and crash the loop.
-            return None
 
     async def _claim_launch_slot(
         self,
@@ -15716,6 +15765,7 @@ class Cron:
             if (
                 state is not None
                 and not state.cancelled
+                and self.state_backend is not None
                 and not self._retries_used_up(job, state)
             ):
                 await self._arm_next_retry(job.config.name, state)
@@ -15793,10 +15843,12 @@ class Cron:
         self, job_name: str, delay: float, retry_num: int
     ) -> None:
         logger.info(
-            "Cron job %s scheduled to be retried (#%i) in %.1f seconds",
+            "Cron job %s scheduled to be retried (#%i) %s",
             job_name,
             retry_num,
-            delay,
+            "after the next start"
+            if self._stop_event.is_set()
+            else "in {:.1f} seconds".format(delay),
         )
         # Persist the pending retry with its ABSOLUTE deadline so a
         # restart re-arms only the remaining delay (_rehydrate_retries).
@@ -16323,18 +16375,38 @@ class Cron:
             "at": get_now(datetime.UTC).isoformat(),
         }
         stream = self._retry_stream(job_name)
-        try:
-            # prune_keep rides the append, applied only after it LANDED,
-            # so it cannot affect the settle decision below.
-            await asyncio.wait_for(
-                backend.append_record(
+        failure: Exception | None = None
+
+        async def settle() -> None:
+            nonlocal failure
+            try:
+                # prune_keep rides the append, applied only after it LANDED,
+                # so it cannot affect the settle decision below.
+                await backend.append_record(
                     stream,
                     record,
                     **self._records_kept(job_name, RETRY_STREAM_KEEP),
-                ),
-                timeout=STATE_OP_TIMEOUT,
+                )
+            except Exception as ex:  # noqa: BLE001 - policy decides below
+                failure = ex
+
+        # A stop doesn't end this write, and a retry that it cuts is saved
+        # behind it (see _keep_cut_retry).
+        write = self._install_tail_task(
+            self._retry_write_tail,
+            job_name,
+            settle,
+            spawn=asyncio.create_task,
+            after=(),
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(write), timeout=STATE_OP_TIMEOUT
             )
-        except Exception as ex:  # noqa: BLE001 - policy decides below
+        except TimeoutError as ex:
+            write.cancel()
+            failure = ex
+        if failure is not None:
             self.metrics.state_write_dropped("retry")
             if fail_closed:
                 if not quiet:
@@ -16344,7 +16416,7 @@ class Cron:
                         "is fail-closed",
                         job_name,
                         retry_num,
-                        ex,
+                        failure,
                     )
                 return False
             logger.warning(
@@ -16353,7 +16425,7 @@ class Cron:
                 "attempt after a restart)",
                 job_name,
                 retry_num,
-                ex,
+                failure,
             )
             return True
         return True

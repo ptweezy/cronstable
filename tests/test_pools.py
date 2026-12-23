@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import sys
+import threading
 
 import pytest
 
@@ -8,7 +9,11 @@ from cronstable import pools as pools_mod
 from cronstable.config import ConfigError, _validate_cross_sections, parse_config_string
 from cronstable.pools import NAMESPACE, PoolError
 from cronstable.job import JobRetryState
-from tests._helpers import _drain_pending, _reap_running
+from tests._helpers import (
+    _drain_pending,
+    _drain_state_writes,
+    _reap_running,
+)
 
 
 CONFIG = '''
@@ -158,6 +163,40 @@ async def test_two_daemons_cannot_claim_same_ticket(dag_cron, monkeypatch):
     for cron, ticket in zip((a, b), tickets):
         if ticket:
             await cron._pools.finish(ticket)
+
+
+@pytest.mark.parametrize("step", ["_mutate_document_sync", "_atomic_write"])
+async def test_a_claim_that_a_stop_cuts_off(dag_cron, monkeypatch, step):
+    # it lands before or after the entry goes back to the queue
+    cron = await make(dag_cron, monkeypatch)
+    pools, backend = cron._pools, cron.state_backend
+    entry = await pools.enqueue(cron.cron_jobs["one"])
+    real, calls = getattr(backend, step), []
+    begun, go, ended = (threading.Event() for _ in range(3))
+
+    def write(*args, **kwargs):
+        calls.append(args)
+        if len(calls) > 1:
+            return real(*args, **kwargs)
+        begun.set()
+        go.wait(5)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(backend, step, write)
+    claim = asyncio.create_task(pools.acquire("database", entry["id"]))
+    await asyncio.to_thread(begun.wait, 5)
+    claim.cancel()
+    await asyncio.wait({claim})
+    if step == "_atomic_write":
+        go.set()
+    await _drain_state_writes(cron)
+    go.set()
+    await asyncio.to_thread(ended.wait, 5)
+    (pool,) = await pools.snapshot()
+    assert [e["state"] for e in pool["entries"]] == ["queued"]
 
 
 async def test_queue_survives_new_daemon_and_honors_priority(dag_cron, monkeypatch):

@@ -329,9 +329,11 @@ backend's `reboot_ran` path.
 When `_stop_event` is set the `while` loop exits and `Cron.run` logs
 `"Shutting down (after currently running jobs finish)..."`, then:
 
-1. Cancels pending retries (`_stop_retries`). Without a state backend, it
-   calls `cancel_job_retries(name)` for every entry of `self.retry_state`. With
-   one, it cancels only the timer tasks. Each pending durable retry record
+1. Lifts the limit of `state.maxOpsPerSecond` (`_lift_rate_limits`) and cancels
+   pending retries (`_stop_retries`). Without a state backend, it calls
+   `cancel_job_retries(name)` for every entry of `self.retry_state`. With
+   one, it cancels only the timer tasks. Either way, a retry whose process is
+   already starting (`Cron._spawn`) goes on. Each pending durable retry record
    stays in place for the next boot's re-arm, and a running job keeps its retry
    state, from which `handle_job_failure` saves its next retry (see "Retry
    state machine").
@@ -345,8 +347,9 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    is unbounded, and holding leadership through it would stall every `Leader`
    job cluster-wide until the slowest local job finishes. The trade-off is
    confined to the still-draining jobs: the new owner may start one of those
-   while it finishes here, the same overlap a crash produces. (Retries were all
-   canceled in step 1, so no retry task consults the stopped manager.)
+   while it finishes here, the same overlap a crash produces. (No retry task
+   consults the stopped manager: step 1 canceled them all, except one whose
+   process is already starting, which has passed the leadership check.)
 3. `await self._wait_for_running_jobs_task` awaits the reaper, which returns
    only after `self.running_jobs` is empty and the stop event is set. A job
    that was still starting then is drained the same way
@@ -354,7 +357,8 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    later workflow pass claims no task, a pass under way gives back each task
    that it hasn't started (`DagScheduler._may_launch`), and the launches that
    catch-up and the pools still prepare are canceled. A backfill whose last run
-   succeeded in the meantime closes its checkpoint. A pass under way has up to
+   succeeded in the meantime, or ended in a pool, closes its checkpoint, unless
+   another slot has fallen due. A pass under way has up to
    five seconds to end (`DagScheduler.finish_passes`). Then `Cron.run` waits for
    the reports of finished jobs, however long they take, and up to five seconds
    for the notifications under way. The last writes to the state store get up to
@@ -367,8 +371,9 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
 `signal_shutdown` calls `self._stop_event.set()`. The platform shutdown handler
 invokes it (`SIGINT`/`SIGTERM` on POSIX, Ctrl-C/Ctrl-Break on Windows; see "The
 event loop"). When `_stop_event.is_set()`, `handle_job_failure` reports nothing
-and only saves the next retry: `schedule_retry_job` returns once it has queued
-the retry's record, and the last writes to the state store include that record.
+and, with a state store, only saves the next retry: `schedule_retry_job` returns
+once it has queued the retry's record, and the last writes to the state store
+include that record.
 
 ## Configuration hot reload
 
