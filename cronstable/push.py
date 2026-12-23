@@ -2246,7 +2246,7 @@ def set_service(service: PushService | None) -> None:
 
 
 #: How long a server can take to read the rest of a report after the request
-#: has ended.  asyncio and uvloop have the same limit for TLS.
+#: has ended.
 REPORT_CLOSE_SECONDS = 30.0
 
 
@@ -2263,16 +2263,26 @@ def report_connector(loop: asyncio.AbstractEventLoop) -> Any:
         async def connect(self, req: Any, traces: Any, timeout: Any) -> Any:
             connection: Any = await super().connect(req, traces, timeout)
             transport = connection.transport
+            # None if the connection was lost at once
+            sock = transport and transport.get_extra_info("socket")
 
             def cut_off() -> None:
-                # Once the rest is sent, the connection has closed, and
-                # asyncio's abort() would raise an error.
-                if transport.get_write_buffer_size():
-                    transport.abort()
+                # At the socket, because abort() can leave a TLS connection
+                # open.  The one that uvloop gives has no shutdown().
+                if (fd := sock.fileno()) != -1:  # not closed yet
+                    whole = socket.socket(
+                        sock.family, sock.type, sock.proto, fd
+                    )
+                    # macOS refuses SHUT_RDWR after the server has sent a FIN.
+                    with contextlib.suppress(OSError):
+                        whole.shutdown(socket.SHUT_WR)
+                    whole.detach()
 
             # Without a limit, a server that never reads would keep the
-            # connection, and so a file descriptor of the daemon.
-            if transport is not None and not req.is_ssl():
+            # connection, and so a file descriptor of the daemon.  The limit
+            # that asyncio and uvloop have for TLS ends when the server ends
+            # its side.
+            if sock is not None:
                 connection.add_callback(
                     lambda: loop.call_later(REPORT_CLOSE_SECONDS, cut_off)
                 )

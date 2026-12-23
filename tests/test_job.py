@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -1554,6 +1555,20 @@ async def test_a_webhook_connection_closes_after_its_report():
         await asyncio.wait_for(closed.wait(), timeout=5)
 
 
+#: More than the kernel's buffers hold.
+_LARGE = 16 * 1024 * 1024
+
+
+def _large_report(server, scheme="http"):
+    """A webhook report of :data:`_LARGE` bytes to the socket ``server``."""
+    url = "{}://127.0.0.1:{}/hook".format(scheme, server.getsockname()[1])
+    body = "          body: \"{{{{ 'x' * {} }}}}\"\n".format(_LARGE)
+    job_config, job = _webhook_setup(_url_value(url), body)
+    return cronstable.job.WebhookReporter().report(
+        False, job, job_config.onFailure["report"]
+    )
+
+
 @pytest.mark.filterwarnings("ignore:Sending a large body")
 @pytest.mark.parametrize("in_time", [True, False])
 async def test_a_receiver_can_read_a_report_for_30_seconds_more(
@@ -1565,20 +1580,9 @@ async def test_a_receiver_can_read_a_report_for_30_seconds_more(
     clock = loop.time
     skipped = []
     monkeypatch.setattr(loop, "time", lambda: clock() + sum(skipped))
-    size = 16 * 1024 * 1024  # more than the kernel's buffers hold
     with socket.create_server(("127.0.0.1", 0)) as server:
         server.setblocking(False)
-        job_config, job = _webhook_setup(
-            _url_value(
-                "http://127.0.0.1:{}/hook".format(server.getsockname()[1])
-            ),
-            "          body: \"{{{{ 'x' * {} }}}}\"\n".format(size),
-        )
-        report = asyncio.create_task(
-            cronstable.job.WebhookReporter().report(
-                False, job, job_config.onFailure["report"]
-            )
-        )
+        report = asyncio.create_task(_large_report(server))
         receiver, _ = await loop.sock_accept(server)
     with receiver:
         received = len(await loop.sock_recv(receiver, 1))
@@ -1592,9 +1596,64 @@ async def test_a_receiver_can_read_a_report_for_30_seconds_more(
                 received += len(data)
     # Windows takes over the whole report at once, whatever its size, so the
     # daemon has closed its side by then.
-    assert (received > size) is (in_time or IS_WINDOWS)
+    assert (received > _LARGE) is (in_time or IS_WINDOWS)
     skipped.append(30)
     await asyncio.sleep(0.01)
+    assert not [r for r in caplog.records if r.name == "asyncio"]
+
+
+@pytest.mark.filterwarnings("ignore:Sending a large body")
+@pytest.mark.parametrize(
+    "tls, farewell", [(False, "FIN"), (True, "FIN"), (True, "close_notify")]
+)
+async def test_a_receiver_that_ends_its_side_is_cut_off_too(
+    monkeypatch, tmp_path, caplog, tls, farewell
+):
+    # With TLS, it also ends the limit of the event loop.
+    if tls:
+        material = _write_tls(tmp_path)
+        context = server_ssl_context(material)
+        monkeypatch.setattr(
+            "aiohttp.connector._SSL_CONTEXT_VERIFIED",
+            ssl.create_default_context(cafile=material["ca"]),
+        )
+    loop = asyncio.get_running_loop()
+    clock, connect = loop.time, loop.sock_connect
+    skipped, sockets = [], []
+
+    async def sock_connect(sock, address):
+        sockets.append(sock)
+        await connect(sock, address)
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + sum(skipped))
+    monkeypatch.setattr(loop, "sock_connect", sock_connect)
+
+    def receive(server):
+        receiver, _ = server.accept()
+        if tls:
+            receiver = context.wrap_socket(receiver, server_side=True)
+        receiver.recv(1)
+        receiver.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        if farewell == "FIN":
+            receiver.shutdown(socket.SHUT_WR)
+        else:
+            with contextlib.suppress(ssl.SSLError):  # the report comes instead
+                receiver.unwrap()
+        return receiver
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(30)
+        report = asyncio.create_task(
+            _large_report(server, "https" if tls else "http")
+        )
+        receiver = await asyncio.to_thread(receive, server)
+    with receiver:
+        await report
+        (sock,) = sockets
+        await asyncio.sleep(0.05)
+        assert sock.fileno() != -1 or IS_WINDOWS  # see the test above
+        skipped.append(30)
+        await _wait_until(lambda: sock.fileno() == -1)
     assert not [r for r in caplog.records if r.name == "asyncio"]
 
 
