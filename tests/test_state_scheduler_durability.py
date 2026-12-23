@@ -577,14 +577,23 @@ async def test_interrupted_boot_run_counts_as_failed(
     assert (await _newest(cron, "inflight/r"))["kind"] == "closed"
 
 
-async def test_interrupted_boot_run_that_is_on_record(stateful_cron):
-    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+@pytest.mark.parametrize(
+    "topology, saved", [("single-node", None), ("shared", 1)]
+)
+async def test_interrupted_boot_run_that_is_on_record(
+    stateful_cron, topology, saved
+):
+    # on a shared store, the newest run can be a peer's
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state=f"  topology: {topology}\n"
+    )
     now = _now_utc()
     cron.last_run["r"] = SimpleNamespace(started_at=now, finished_at=now)
     await _seed_orphan_open(cron, "r", attempt=0, started_at=now.isoformat())
     await cron._reconcile_inflight()
     await _drain_state_writes(cron)
-    assert await _newest(cron, "retries/r") is None
+    rec = await _newest(cron, "retries/r")
+    assert (rec and rec["attempt"]) == saved
 
 
 async def test_interrupted_boot_run_that_this_daemon_ran_again(stateful_cron):
@@ -595,6 +604,63 @@ async def test_interrupted_boot_run_that_this_daemon_ran_again(stateful_cron):
     await cron._reconcile_inflight()
     await _drain_state_writes(cron)
     assert await _newest(cron, "retries/r") is None
+
+
+@pytest.mark.parametrize("killed", [False, True])
+async def test_rearm_beside_busy_peers(monkeypatch, stateful_cron, killed):
+    # each host supervises its own copy, and this one starts again last
+    monkeypatch.setattr("cronstable.state._PRUNE_EVERY_APPENDS", 1)
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state="  topology: shared\n"
+    )
+    job, host = cron.cron_jobs["r"], cron._state_host
+    run = SimpleNamespace(retry_state=SimpleNamespace(count=2))
+    await cron.state_backend.append_record(
+        "reboot/r",
+        {"host": host, "bootId": "boot-A", "jobDigest": job_digest(job)},
+    )
+    if killed:
+        await cron._persist_inflight_open(job, run)
+    else:
+        await cron._persist_retry_pending(job, 3, _now_utc())
+    for write in (
+        lambda: cron._persist_inflight_open(job, run),
+        lambda: cron._persist_inflight_closed("r"),
+        lambda: cron._persist_retry_pending(job, 7, _now_utc()),
+        lambda: cron._retry_consume_ok("r", 7, quiet=True),
+    ):
+        for i in range(40):
+            cron._state_host = f"peer{i}"
+            await write()
+    await _seed_run_record(cron, "r", _now_utc(), "failure")
+    cron._state_host, cron._proc_token = host, "next daemon"
+    calls, cron.maybe_launch_job = _count_launcher()
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    state = cron.retry_state["r"]
+    assert state.count == 3
+    await state.task
+    assert calls == ["r"]
+
+
+@pytest.mark.parametrize("ran_here", [False, True])
+async def test_a_newer_run_beside_peers(stateful_cron, ran_here):
+    # it can be a peer's, unless this daemon ran the job too
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state="  topology: shared\n"
+    )
+    job, armed = cron.cron_jobs["r"], _now_utc()
+    cron._last_completed_at["r"] = armed + datetime.timedelta(seconds=1)
+    if ran_here:
+        cron._sla_last_start["r"] = armed
+    rec = {
+        "attempt": 1,
+        "notBefore": armed.isoformat(),
+        "jobDigest": job_digest(job),
+    }
+    retry = cron._validate_pending_retry("r", job, rec)
+    assert (retry is None) == ran_here
 
 
 async def test_rearm_superseded_by_newer_run(stateful_cron):

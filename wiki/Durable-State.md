@@ -689,7 +689,8 @@ during *this* OS boot, the pending retry is re-armed instead of superseded,
 so the supervised process keeps getting restarted across cronstable's own
 restarts. That includes a process that ends together with the daemon: one that
 fails during a graceful shutdown, and one that a crash or a `SIGKILL`
-[interrupts](#in-flight-runs-and-crash-reconciliation). Under
+[interrupts](#in-flight-runs-and-crash-reconciliation). On a shared store, each
+host restarts its own copy of the process. Under
 [leader election](Clustering-and-Leader-Election#reboot-jobs-under-leader-election),
 the job needs `clusterPolicy: EveryNode`: the boot run of a `Leader` or
 `PreferLeader` job has no boot marker, so its process can stay down after a

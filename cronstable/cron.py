@@ -311,13 +311,17 @@ RETRY_GATE_RECHECK_FLOOR = 1.0
 # Durable retry-ladder stream, newest record wins: "pending" (ABSOLUTE
 # notBefore + config digest) re-arms at boot, "settled" resolves it.
 RETRY_STREAM_PREFIX = "retries/"
-# Ladder records retained per job (only the newest is ever read back).
+# Ladder records retained per job (only the newest is ever read back, or a
+# host's own newest, see _records_kept).
 RETRY_STREAM_KEEP = 8
 # @reboot dedupe markers (host + boot + job digest); a redefined job or
 # unreadable marker re-runs (at-least-once).
 REBOOT_STREAM_PREFIX = "reboot/"
 # Markers retained per job; several standalone hosts may share one store.
 REBOOT_STREAM_KEEP = 32
+# Other records retained per @reboot job on a shared store: the newest of
+# each host, but not of every container that ever ran.
+PEER_STREAM_KEEP = 256
 # Slack comparing DERIVED boot times (now - uptime) across NTP steps; an
 # exact boot_id (Linux) is used instead where available.
 BOOT_TIME_TOLERANCE = 60.0
@@ -13305,6 +13309,27 @@ class Cron:
 
     # --- in-flight run records and crash reconciliation -------------------
 
+    def _peers_supervise(self, job: JobConfig) -> bool:
+        """Whether peers on the store can supervise copies of ``job`` too.
+
+        Their records are in the same streams as this host's, and a run in
+        the ledger names no host.
+        """
+        backend = self.state_backend
+        return (
+            isinstance(job.schedule, str)
+            and job.schedule == "@reboot"
+            and backend is not None
+            and backend.supports_shared_locking()
+        )
+
+    def _records_kept(self, name: str, keep: int) -> dict[str, Any]:
+        """The records of a job's stream that an append leaves in place."""
+        job = self.cron_jobs.get(name)
+        if job is not None and self._peers_supervise(job):
+            return {"prune_keep": PEER_STREAM_KEEP, "prune_latest_by": "host"}
+        return {"prune_keep": keep}
+
     @staticmethod
     def _inflight_stream(name: str) -> str:
         return INFLIGHT_STREAM_PREFIX + name
@@ -13413,7 +13438,9 @@ class Cron:
             # pile up _pending_state_writes.
             await asyncio.wait_for(
                 backend.append_record(
-                    stream, record, prune_keep=INFLIGHT_STREAM_KEEP
+                    stream,
+                    record,
+                    **self._records_kept(job.name, INFLIGHT_STREAM_KEEP),
                 ),
                 timeout=STATE_OP_TIMEOUT,
             )
@@ -13444,7 +13471,7 @@ class Cron:
                 backend.append_record(
                     self._inflight_stream(name),
                     record,
-                    prune_keep=INFLIGHT_STREAM_KEEP,
+                    **self._records_kept(name, INFLIGHT_STREAM_KEEP),
                 ),
                 timeout=STATE_OP_TIMEOUT,
             )
@@ -13580,7 +13607,9 @@ class Cron:
             recs = await asyncio.wait_for(
                 backend.list_records(
                     self._inflight_stream(name),
-                    limit=INFLIGHT_STREAM_KEEP,
+                    limit=self._records_kept(name, INFLIGHT_STREAM_KEEP)[
+                        "prune_keep"
+                    ],
                     newest_first=True,
                 ),
                 timeout=STATE_OP_TIMEOUT,
@@ -13684,6 +13713,8 @@ class Cron:
             and last.finished_at is not None
             and started is not None
             and last.started_at <= started <= last.finished_at
+            # else the newest run can be a peer's
+            and not self._peers_supervise(job)
         )
 
     @staticmethod
@@ -14910,10 +14941,13 @@ class Cron:
         if name in self.retry_state or self._has_unrecorded_instance(name):
             # live activity always outranks the ledger
             return None
+        peers = self._peers_supervise(job)
         try:
             recs = await asyncio.wait_for(
                 backend.list_records(
-                    self._retry_stream(name), limit=1, newest_first=True
+                    self._retry_stream(name),
+                    limit=PEER_STREAM_KEEP if peers else 1,
+                    newest_first=True,
                 ),
                 timeout=STATE_OP_TIMEOUT,
             )
@@ -14924,6 +14958,8 @@ class Cron:
                 "state: cannot read pending retries for %s: %s", name, ex
             )
             return None
+        if peers:
+            recs = [r for r in recs if r.get("host") == self._state_host]
         if not recs or recs[0].get("kind") != "pending":
             return None
         rec = recs[0]
@@ -15025,7 +15061,14 @@ class Cron:
         # settle the ladder it ran outside of, while a real run buried
         # under a later pause must still be seen.
         last_at = self._last_completed_at.get(name)
-        if last_at is not None and last_at > armed_at:
+        if (
+            last_at is not None
+            and last_at > armed_at
+            # it can be a peer's, unless this daemon ran the job too
+            and (
+                name in self._sla_last_start or not self._peers_supervise(job)
+            )
+        ):
             # a run finished AFTER this retry was armed: the ladder was
             # resolved some way (its settle may have been dropped while
             # the store was down). No-run beats double-run.
@@ -15881,7 +15924,7 @@ class Cron:
         stream = self._retry_stream(name)
         try:
             await backend.append_record(
-                stream, record, prune_keep=RETRY_STREAM_KEEP
+                stream, record, **self._records_kept(name, RETRY_STREAM_KEEP)
             )
         except Exception as ex:  # noqa: BLE001 - fire-and-forget; log, survive
             self.metrics.state_write_dropped("retry")
@@ -16083,7 +16126,9 @@ class Cron:
             # so it cannot affect the settle decision below.
             await asyncio.wait_for(
                 backend.append_record(
-                    stream, record, prune_keep=RETRY_STREAM_KEEP
+                    stream,
+                    record,
+                    **self._records_kept(job_name, RETRY_STREAM_KEEP),
                 ),
                 timeout=STATE_OP_TIMEOUT,
             )
