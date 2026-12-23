@@ -1223,8 +1223,8 @@ node-local enforcement only for that run, `fail-closed` skips.
 
 The contract is at-least-once, not exactly-once: a holder that loses its lease
 to a store outage keeps running, so a peer that then wins the slot overlaps it.
-The slot releases when the job's last local instance finishes; a crashed
-holder's slot frees by TTL expiry.
+The slot releases when the job's last local instance finishes, or when the
+launch that claims it is canceled; a crashed holder's slot frees by TTL expiry.
 
 The `replaced` flag is the single mechanism distinguishing an
 operator/scheduler-initiated replacement from an actual job failure. See

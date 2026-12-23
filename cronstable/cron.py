@@ -3045,14 +3045,16 @@ class Cron:
             # one last unthrottled counter snapshot; joins the pending
             # writes and is flushed (bounded) below.
             self._track_state_write(self._persist_counter_snapshot())
-            # flush in-flight run-record writes, bounded so a stuck store
-            # cannot hang the exit.
-            if self._pending_state_writes:
-                logger.info(
-                    "Flushing %d pending state write(s)",
-                    len(self._pending_state_writes),
-                )
-                await asyncio.wait(set(self._pending_state_writes), timeout=5)
+            # flush in-flight run-record writes, and those that a canceled
+            # launch adds, bounded so a stuck store cannot hang the exit.
+            logger.info(
+                "Flushing %d pending state write(s)",
+                len(self._pending_state_writes),
+            )
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(5):
+                    while self._pending_state_writes:
+                        await asyncio.wait(self._pending_state_writes)
             # release held DAG advance leases while the backend is still
             # up, so a peer adopts the runs at once rather than waiting
             # out a lease TTL; the runs' tasks drained above.
@@ -12674,20 +12676,27 @@ class Cron:
         return self._slot_fidelity or None
 
     async def _acquire_slot_lease(
-        self, backend: StateBackend, lease_name: str
+        self, backend: StateBackend, name: str
     ) -> Lease | None:
         """``acquire_lease`` for a cluster slot; timeout or store error
         maps to ``None`` so the caller's read-back-and-policy path
         decides. Never raises (bar cancellation): an escaped store error
         here would terminate the whole scheduler loop.
         """
-        try:
-            return await asyncio.wait_for(
+        claim = asyncio.ensure_future(
+            asyncio.wait_for(
                 backend.acquire_lease(
-                    lease_name, self._slot_holder(), self._slot_ttl
+                    self._slot_name(name), self._slot_holder(), self._slot_ttl
                 ),
                 timeout=STATE_OP_TIMEOUT,
             )
+        )
+        try:
+            return await asyncio.shield(claim)
+        except asyncio.CancelledError:
+            # the store can still grant the slot
+            self._track_state_write(self._release_phantom_slot(name, claim))
+            raise
         except TimeoutError:
             return None
         except Exception:  # noqa: BLE001 - a raised store error is as
@@ -12722,15 +12731,20 @@ class Cron:
         # shared store excludes instances on OTHER nodes. Bounded; a
         # foreign Replace holder is pursued by a background task,
         # never waited out on the scheduler path.
-        claimed = await self._claim_cluster_slot(
-            job,
-            # a pool entry stays queued and the dispatcher re-attempts
-            # it, so a pursuit has nothing to launch for it
-            None
-            if pool_ticket is not None
-            else _launch_request(with_retries, params, triggered_by),
-            refusals,
-        )
+        try:
+            claimed = await self._claim_cluster_slot(
+                job,
+                # a pool entry stays queued and the dispatcher re-attempts
+                # it, so a pursuit has nothing to launch for it
+                None
+                if pool_ticket is not None
+                else _launch_request(with_retries, params, triggered_by),
+                refusals,
+            )
+        except BaseException:
+            # a stop can cancel the launch once it holds the slot
+            self._track_state_write(self._release_cluster_slot(job))
+            raise
         if claimed:
             return claimed
         # no launch carries the fire's ladder
@@ -12829,7 +12843,7 @@ class Cron:
                 return True
             lease_name = self._slot_name(name)
             got = await _bounded(
-                self._acquire_slot_lease(backend, lease_name), None, deadline
+                self._acquire_slot_lease(backend, name), None, deadline
             )
             if got is None:
                 # denied, sick, or timed out: a bounded read tells a
@@ -13247,7 +13261,13 @@ class Cron:
                     ex,
                 )
 
-    async def _release_phantom_slot(self, name: str) -> None:
+    async def _release_phantom_slot(
+        self, name: str, claim: asyncio.Future | None = None
+    ) -> None:
+        """Release a slot that this process holds without a recorded lease,
+        once a canceled ``claim`` has ended."""
+        if claim is not None:
+            await asyncio.wait({claim})
         backend = self.state_backend
         if backend is None:
             return

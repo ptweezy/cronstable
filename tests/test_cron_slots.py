@@ -348,15 +348,15 @@ async def test_slotlease_acquire_slot_lease_maps_failures_to_none():
     cron = cronstable.cron.Cron(None)
     timed_out = _SlotleaseBackend(acquire_exc=TimeoutError())
     errored = _SlotleaseBackend(acquire_exc=RuntimeError("flock ENOLCK"))
-    assert await cron._acquire_slot_lease(timed_out, "slots/s") is None
-    assert await cron._acquire_slot_lease(errored, "slots/s") is None
+    assert await cron._acquire_slot_lease(timed_out, "s") is None
+    assert await cron._acquire_slot_lease(errored, "s") is None
 
 
 async def test_slotlease_acquire_slot_lease_cancel_propagates():
     cron = cronstable.cron.Cron(None)
     cancelling = _SlotleaseBackend(acquire_exc=asyncio.CancelledError())
     with pytest.raises(asyncio.CancelledError):
-        await cron._acquire_slot_lease(cancelling, "slots/s")
+        await cron._acquire_slot_lease(cancelling, "s")
 
 
 # --- _claim_cluster_slot ---------------------------------------------------

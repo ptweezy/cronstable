@@ -19,6 +19,7 @@ tests._commands.
 
 import asyncio
 import datetime
+import threading
 import time
 import types
 
@@ -32,6 +33,7 @@ from cronstable.job import JobRetryState
 from tests._commands import cmd_print, cmd_sleep, yaml_command
 from tests._configs import _PLAIN_JOB, _RETRY_JOB
 from tests._helpers import (
+    _drain_pending,
     _newest,
     _wait_until,
     start_state,
@@ -951,6 +953,37 @@ async def test_phantom_release_cleans_a_true_phantom(fleet_cron):
     await backend.acquire_lease("slots/j", holder, cron._slot_ttl)
     assert "j" not in cron._slot_leases
     await cron._release_phantom_slot("j")
+    assert await backend.read_lease("slots/j") is None
+
+
+@pytest.mark.parametrize("step", ["_acquire_sync", "_list_sync"])
+async def test_a_canceled_launch_hands_its_slot_back(
+    fleet_cron, monkeypatch, step
+):
+    # the store finishes the claim, or the read that follows it, on its own
+    cron = await fleet_cron(_FORBID_JOB)
+    backend = cron.state_backend
+    began, finish, finished = (threading.Event() for _ in range(3))
+    real = getattr(backend, step)
+
+    def slow(*args, **kwargs):
+        began.set()
+        finish.wait(10)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(backend, step, slow)
+    launch = asyncio.create_task(cron.maybe_launch_job(cron.cron_jobs["j"]))
+    await _wait_until(began.is_set)
+    launch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await launch
+    await asyncio.sleep(0.05)  # a release made now finds no lease
+    finish.set()
+    await _wait_until(finished.is_set)
+    await _drain_pending(cron)
     assert await backend.read_lease("slots/j") is None
 
 

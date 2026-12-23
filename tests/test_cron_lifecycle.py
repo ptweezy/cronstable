@@ -23,7 +23,11 @@ from cronstable.config import ConfigError, JobConfig, parse_config_string
 from cronstable.cron import Cron, JobRunInfo, _job_run_info_from_dict
 from cronstable.job import JobOutputStream, JobRetryState, RunningJob
 from cronstable.redact import REDACTED
-from cronstable.state import _PRUNE_EVERY_APPENDS, make_state_backend
+from cronstable.state import (
+    _PRUNE_EVERY_APPENDS,
+    FilesystemStateBackend,
+    make_state_backend,
+)
 from tests._commands import (
     cmd_hang,
     cmd_print,
@@ -5403,18 +5407,9 @@ async def test_run_drains_pending_retry_on_shutdown(
     assert retry_task.cancelled()
 
 
-@pytest.mark.parametrize(
-    "code, extra, newest",
-    [
-        (0, "", "close"),
-        (1, "", "open"),
-        (0, "    pool: p\npools:\n  p:\n    slots: 1\n", "close"),
-    ],
-)
-async def test_stop_during_the_last_catch_up_run(
-    tmp_path, run_cron, code, extra, newest
-):
-    # the next daemon resumes an open backfill
+async def _owe_a_run(tmp_path, code=0, extra=""):
+    """A daemon that owes the job ``j`` a run, which exits with ``code``
+    after half a second, and the job's store."""
     script = "import time; time.sleep(0.5); raise SystemExit({})".format(code)
     config = tmp_path / "cronstable.yaml"
     config.write_text(
@@ -5429,7 +5424,22 @@ async def test_stop_during_the_last_catch_up_run(
         "runs/j",
         {"outcome": "success", "finished_at": "1999-12-01T10:00:00+00:00"},
     )
-    cron = cronstable.cron.Cron(str(config))
+    return cronstable.cron.Cron(str(config)), backend
+
+
+@pytest.mark.parametrize(
+    "code, extra, newest",
+    [
+        (0, "", "close"),
+        (1, "", "open"),
+        (0, "    pool: p\npools:\n  p:\n    slots: 1\n", "close"),
+    ],
+)
+async def test_stop_during_the_last_catch_up_run(
+    tmp_path, run_cron, code, extra, newest
+):
+    # the next daemon resumes an open backfill
+    cron, backend = await _owe_a_run(tmp_path, code, extra)
     task = run_cron(cron)
     await _wait_until(lambda: cron.running_jobs.get("j"))
     cron.signal_shutdown()
@@ -5437,6 +5447,35 @@ async def test_stop_during_the_last_catch_up_run(
     records = await backend.list_records("catchup/j", newest_first=True)
     await backend.stop()
     assert records[0]["kind"] == newest
+
+
+async def test_stop_during_the_slot_claim_of_a_catch_up_run(
+    tmp_path, monkeypatch, run_cron
+):
+    # the next daemon claims the slot for the run that it owes
+    cron, backend = await _owe_a_run(
+        tmp_path,
+        extra="    concurrencyPolicy: Forbid\n    concurrencyScope: cluster\n",
+    )
+    granted = threading.Event()
+    real = FilesystemStateBackend._acquire_sync
+
+    def slow_answer(self, name, *args):
+        lease = real(self, name, *args)
+        if name == "slots/j":
+            granted.set()
+            time.sleep(0.1)
+        return lease
+
+    monkeypatch.setattr(FilesystemStateBackend, "_acquire_sync", slow_answer)
+    task = run_cron(cron)
+    await _wait_until(granted.is_set)
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=5)
+    assert not cron._pending_state_writes  # the exit waits for the release
+    lease = await backend.read_lease("slots/j")
+    await backend.stop()
+    assert lease is None
 
 
 @pytest.mark.parametrize("stored", [True, False])
