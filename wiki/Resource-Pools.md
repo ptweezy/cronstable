@@ -32,7 +32,7 @@ tasks accept the same pool options. Approval gates do not occupy slots.
 | `pool` | Unset | Pool that admits this job or task. |
 | `poolSlots` | `1` | Capacity consumed by one running instance. Must fit the pool. |
 | `queuePriority` | `0` | Higher integers run first. |
-| `queueTimeout` | `3600` | Maximum wait in seconds; a finite positive number. |
+| `queueTimeout` | `3600` | Maximum wait in seconds; a finite positive number. The wait of a scheduled run whose job has `onMissed: run-once` or `run-all` starts again when the daemon starts. |
 
 Within a priority, admission follows enqueue time, then queue ID. The head
 waits until all its slots are available. Lower-priority work also waits behind

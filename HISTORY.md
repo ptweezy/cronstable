@@ -149,11 +149,12 @@
   stop while the job's `onFailure` report goes out or while a retry starts
   keeps the retry too, and no `onPermanentFailure` report goes out.
 - With `onMissed: run-all`, catch-up counts every run that a job missed
-  before the daemon started, even if the job runs again before the count.
-  With `run-once`, any run after the start, such as a retry, counts as the
-  late run. A scheduled run that waits in a pool when cronstable stops runs
-  once after the next start. If a job's last catch-up run succeeds while
-  cronstable stops, the next start doesn't repeat it.
+  between its last run and the start of the daemon, even if this node runs the
+  job again or an earlier leader runs it on schedule before the count. With
+  `run-once`, any run after the start, such as a retry, counts as the late
+  run. A scheduled run that waits in a pool when cronstable stops runs once
+  after the next start. If a job's last catch-up run succeeds while cronstable
+  stops, the next start doesn't repeat it.
 - When cronstable stops while it starts a job with
   `concurrencyScope: cluster`, it gives the job's cluster-wide slot back at
   once. The next daemon can then start a run that it owes, such as a missed

@@ -42,6 +42,7 @@ from tests._helpers import (
     _UTC,
     _backend,
     _drain_state_writes,
+    _reap_running,
     _state_cfg,
     _wait_until,
     _write_raw_record,
@@ -1647,36 +1648,121 @@ async def test_missed_zero_when_current(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "onmissed, older, began, ran_here, expected",
+    "onmissed, older, began, first, expected",
     [
-        ("run-all", "10:00", "10:09", True, (10, "10:00")),
-        ("run-all", None, "10:09", True, (0, None)),
-        ("run-once", "10:00", "10:09", True, (0, "10:12")),
-        # runs of a peer
-        ("run-all", "10:00", "10:09", False, (0, "10:12")),
-        ("run-all", "10:00", "10:08", True, (0, "10:12")),
+        ("run-all", "10:00", "10:09", "10:09", (10, "10:00")),
+        ("run-all", None, "10:09", "10:09", (0, None)),
+        ("run-once", "10:00", "10:09", "10:09", (0, "10:12")),
+        # runs of a peer, also after the start of this daemon
+        ("run-all", "10:00", "10:09", None, (0, "10:12")),
+        ("run-all", "10:00", "10:09", "10:10", (0, "10:12")),
     ],
 )
 async def test_missed_beside_a_run_that_ends_after_the_start(
-    tmp_path, onmissed, older, began, ran_here, expected
+    tmp_path, onmissed, older, began, first, expected
 ):
     def at(minute):
         return minute and "2026-07-01T{}:00+00:00".format(minute)
 
     cron = await _cron_with_watermark(tmp_path, at(older), onmissed=onmissed)
     cron._process_start = _NOW - datetime.timedelta(minutes=2)
-    if ran_here:
-        cron._sla_last_start["j"] = _NOW
+    if first:
+        began_here = datetime.datetime.fromisoformat(at(first))
+        cron._sla_last_start["j"] = cron._first_start["j"] = began_here
     for row in (
         # an interrupted run stays owed
         {"started_at": at("10:05"), "interruptedAt": at("10:06")},
         {"started_at": at(began), "finished_at": at("10:12")},
+        # recorded while the clock was behind
+        {"finished_at": older and at("09:00")},
     ):
         await cron.state_backend.append_record(cron._run_stream("j"), row)
     count, watermark, _ = await cron._missed_occurrences(
         cron.cron_jobs["j"], _NOW
     )
     assert (count, watermark) == (expected[0], at(expected[1]))
+
+
+@pytest.mark.parametrize(
+    "policy, first, checkpoints, expected",
+    [
+        ("Leader", None, {}, (10, "10:00")),
+        ("Leader", "10:12", {}, (10, "10:00")),
+        # a backfill before this daemon started
+        ("Leader", "10:12", {"close": "10:05"}, (10, "10:00")),
+        # the peer made the missed runs, too
+        ("Leader", "10:12", {"close": "10:12"}, (0, "10:11")),
+        # and then a pause of the job began here
+        ("Leader", "10:12", {"close": "10:12", "open": "10:13"}, (0, "10:11")),
+        # it hasn't, because the job is paused
+        ("Leader", "10:12", {"open": "10:12"}, (10, "10:00")),
+        # it made only its own
+        ("EveryNode", "10:12", {"close": "10:12"}, (10, "10:00")),
+    ],
+)
+async def test_missed_beside_a_peers_run_of_a_later_slot(
+    tmp_path, policy, first, checkpoints, expected
+):
+    def at(minute):
+        return "2026-07-01T{}:00+00:00".format(minute)
+
+    cron = await _cron_with_watermark(
+        tmp_path, at("10:00"), onmissed="run-all"
+    )
+    cron._elect_leader_configured, cron._process_start = True, _NOW
+    job = cron.cron_jobs["j"]
+    job.clusterPolicy = policy
+    if first:
+        cron._first_start["j"] = datetime.datetime.fromisoformat(at(first))
+    run = {"started_at": at("10:11"), "finished_at": at("10:11")}
+    await cron.state_backend.append_record(cron._run_stream("j"), run)
+    for kind, minute in checkpoints.items():
+        record = {"kind": kind, "watermark": at("10:11"), "at": at(minute)}
+        await cron.state_backend.append_record(
+            cron._catchup_stream("j"), record
+        )
+    count, watermark, _ = await cron._missed_occurrences(job, _NOW)
+    assert (count, watermark) == (expected[0], at(expected[1]))
+
+
+async def test_missed_reads_few_records_of_a_long_history(
+    tmp_path, monkeypatch
+):
+    # on a slow store, all of them take longer than one try has
+    last = "2026-07-01T10:00:00+00:00"
+    cron = await _cron_with_watermark(tmp_path, None)
+    stream, read = cron._run_stream("j"), []
+    for day in range(1, 32):
+        row = {"finished_at": "2026-05-{:02}T10:00:00+00:00".format(day)}
+        await cron.state_backend.append_record(stream, row)
+    await cron.state_backend.append_record(stream, {"finished_at": last})
+    await cron.durable_last_run_at("j")
+    real = FilesystemStateBackend._read_record
+
+    def read_record(self, *args, **kwargs):
+        read.append(args)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(FilesystemStateBackend, "_read_record", read_record)
+    cron._first_start["j"] = _NOW
+    count, watermark, _ = await cron._missed_occurrences(
+        cron.cron_jobs["j"], _NOW
+    )
+    assert (count, watermark) == (10, last)
+    assert len(read) < 20
+
+
+async def test_missed_beside_two_runs_of_this_daemon(tmp_path):
+    now = datetime.datetime.now(_UTC)  # both runs begin before the next slot
+    began = (now - datetime.timedelta(minutes=10)).isoformat()
+    cron = await _cron_with_watermark(tmp_path, began)
+    job = cron.cron_jobs["j"]
+    for _ in range(2):
+        await cron.maybe_launch_job(job)
+        await _reap_running(cron)
+    await _drain_state_writes(cron)
+    count, watermark, _ = await cron._missed_occurrences(job, now)
+    assert (count, watermark) == (10, began)
 
 
 async def test_missed_run_once_beside_a_running_retry(tmp_path):

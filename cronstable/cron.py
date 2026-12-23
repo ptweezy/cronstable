@@ -2549,6 +2549,9 @@ class Cron:
         # name -> instant of the newest actual launch; any launch at/after
         # the due slot clears the lateAfter breach condition.
         self._sla_last_start: dict[str, datetime.datetime] = {}
+        # name -> when the first run of this daemon began (see
+        # _missed_occurrences)
+        self._first_start: dict[str, datetime.datetime] = {}
         # (name, check) -> instant the breach was first seen: the latch.
         # Present = breached (onLate already fired once); absent = ok.
         # In-memory only, so a restart re-fires a still-breached check once.
@@ -2640,6 +2643,10 @@ class Cron:
         # jobs whose last run had no supplied values: if that run survived,
         # it stands in for a saved retry
         self._retry_stand_ins: set[str] = set()
+        # instant where the live schedule began, so catch-up counts missed
+        # slots up to here, even if its evaluation has to wait. Must exist
+        # before update_config().
+        self._catchup_reference: datetime.datetime | None = None
         self.config_arg = config_arg
         if config_arg is not None:
             self.update_config()
@@ -2750,10 +2757,6 @@ class Cron:
         # loop-clock gate for re-evaluating unresolved catch-up (see
         # CATCHUP_RECHECK_INTERVAL); 0.0 means "evaluate on the next pass".
         self._catchup_next_retry = 0.0
-        # instant of the FIRST catch-up evaluation: deferred retries count
-        # missed slots against this, not a later "now" (the live scheduler
-        # ran statelessly in between).
-        self._catchup_reference: datetime.datetime | None = None
         # in-flight catch-up evaluation; a background task, never inline
         # (a slow mount must degrade catch-up, not delay launches).
         self._catchup_eval_task: asyncio.Task | None = None
@@ -2765,8 +2768,11 @@ class Cron:
         # Startup and resume share the checkpoint stream, so only one
         # backfill per name may own it, including during jitter/draining.
         self._catchup_running: dict[str, asyncio.Task] = {}
-        # the watermarks of the backfills whose last run is under way
-        self._catchup_closing: dict[str, str | None] = {}
+        # the watermarks of the backfills whose last run is under way, and
+        # that run if it isn't in a pool
+        self._catchup_closing: dict[
+            str, tuple[str | None, RunningJob | None]
+        ] = {}
         # whether the loaded config HAS a state section, so catch-up can
         # tell "no durability configured" (latch and warn) from
         # "configured but not started yet" (retry).
@@ -3129,13 +3135,25 @@ class Cron:
             await self._wait_for_running_jobs()
             await self._dag.finish_passes()
         # The last run of these backfills has ended. The next daemon repeats
-        # one that failed, because the stop can be the cause.
-        for name, watermark in self._catchup_closing.items():
-            last = self.last_run.get(name)
-            if last is not None and last.outcome == "success":
-                self._track_state_write(
-                    self._checkpoint_catchup(name, "close", watermark)
-                )
+        # one that failed, because the stop can be the cause. A pool doesn't.
+        now = get_now(datetime.UTC)
+        for name, (watermark, run) in self._catchup_closing.items():
+            if run is not None and run.failed and not run.replaced:
+                continue
+            job, owed = self.cron_jobs.get(name), []
+            if job is not None and not self._runs_on_one_node(job):
+                # slots that a suspend skipped or that fell due since the
+                # stop; an elected node leaves them to the next one
+                gaps = self._resume_catchup.get(name, ())
+                owed = [gap.after for gap in gaps]
+                due = self._next_fire.get(name)
+                if due is not None and due <= now:
+                    owed.append(due - datetime.timedelta(microseconds=1))
+            self._track_state_write(
+                self._keep_catchup_open(name, watermark, min(owed))
+                if owed
+                else self._checkpoint_catchup(name, "close", watermark)
+            )
         # Nothing watches a later launch, so cancel those that catch-up and
         # the pools still prepare. The next daemon makes them.
         for task in list(self._catchup_running.values()):
@@ -3596,6 +3614,7 @@ class Cron:
         self._sla_last_success = _kept(self._sla_last_success, keep)
         self._sla_due = _kept(self._sla_due, keep)
         self._sla_last_start = _kept(self._sla_last_start, keep)
+        self._first_start = _kept(self._first_start, keep)
         self._sla_state = {
             key: since
             for key, since in self._sla_state.items()
@@ -10223,6 +10242,8 @@ class Cron:
         holds) pays one O(n) heapify rather than a push per job, and the
         pop order is the same either way (entries are unique by name).
         """
+        if self._catchup_reference is None:
+            self._catchup_reference = now
         next_fire = self._next_fire
         dead = self._dead_schedules
         fresh: list[tuple[datetime.datetime, str]] = []
@@ -10491,6 +10512,32 @@ class Cron:
                 return watermark
         return None
 
+    async def _backfilled_by_peer(self, job: JobConfig) -> bool:
+        """Whether another node made ``job``'s missed runs since this start."""
+        if self.state_backend is None or not self._runs_on_one_node(job):
+            return False
+
+        def closed(row: dict[str, Any]) -> bool:
+            at = _parse_iso_utc(row.get("at"))
+            return (
+                row.get("kind") == "close"
+                and at is not None
+                and at > self._process_start
+            )
+
+        # a pause can have pinned a newer record (see _evaluate_catch_up)
+        return bool(
+            await asyncio.wait_for(
+                self.state_backend.list_records(
+                    self._catchup_stream(job.name),
+                    newest_first=True,
+                    predicate=closed,
+                    max_matches=1,
+                ),
+                timeout=STATE_OP_TIMEOUT,
+            )
+        )
+
     async def _pause_excusal_window(
         self, name: str
     ) -> tuple[datetime.datetime | None, datetime.datetime] | None:
@@ -10566,6 +10613,19 @@ class Cron:
             )
             return False
         return True
+
+    async def _keep_catchup_open(
+        self, name: str, watermark: str | None, owed: datetime.datetime
+    ) -> None:
+        """Leave the slots from ``owed`` on to the next daemon.
+
+        One that shares the store can have started already. It then runs
+        them itself, and the newest checkpoint is its own. If the store
+        doesn't answer, the whole backfill stays open.
+        """
+        with contextlib.suppress(Exception):
+            if await self._pending_catchup_watermark(name) == watermark:
+                await self._checkpoint_catchup(name, "open", owed.isoformat())
 
     async def _close_catchup_pin(
         self, name: str, watermark: str | None, pinned: bool
@@ -10668,13 +10728,19 @@ class Cron:
             self.durable_last_run_at(job.name), timeout=STATE_OP_TIMEOUT
         )
         after = _parse_iso_utc(watermark)
+        first = self._first_start.get(job.name)
         if (
             resume is None
             and job.onMissed == "run-all"
-            and job.name in self._sla_last_start
+            and (first is not None or self._runs_on_one_node(job))
+            and not await self._backfilled_by_peer(job)
         ):
-            # a run since the start makes up for none of the missed ones
-            watermark = await self._last_run_before_start(job.name)
+            # Neither this daemon's own runs nor a peer's runs of later slots
+            # make up for the missed ones.
+            live = self._compute_next_fire(job, now)
+            watermark = await self._last_run_before(
+                job.name, min(filter(None, (first, live)), default=now)
+            )
             after = _parse_iso_utc(watermark)
         pending = await self._pending_catchup_watermark(job.name)
         pinned = pending is not None
@@ -10691,6 +10757,8 @@ class Cron:
         ):
             return 0, watermark, pinned
         if after is None:
+            if job.pool is not None:  # restarts a queued first run's timeout
+                await self._pools.scheduled_slots(job)
             return 0, None, pinned
         # Slots inside a (possibly expired) pause window are never owed,
         # and ONLY those: the window is skipped while walking, never used
@@ -10760,28 +10828,34 @@ class Cron:
             nxt = self._compute_next_fire(job, nxt)
         return count, watermark, pinned
 
-    async def _last_run_before_start(self, name: str) -> str | None:
-        """When the newest run that began before this daemon finished."""
+    async def _last_run_before(
+        self, name: str, first: datetime.datetime
+    ) -> str | None:
+        """The latest end of the runs that began before ``first``.
+
+        Records are in the order in which the runs ended, or nearly so.
+        """
         assert self.state_backend is not None
 
         def before(row: dict[str, Any]) -> bool:
             finished = _parse_iso_utc(row.get("finished_at"))
             if finished is None:
                 return False
-            # a peer's run can begin before the start and end after it
+            # a peer's run can begin before ``first`` and end after it
             began = _parse_iso_utc(row.get("started_at")) or finished
-            return began < self._process_start
+            return began < first
 
         rows = await asyncio.wait_for(
             self.state_backend.list_records(
                 self._run_stream(name),
                 newest_first=True,
+                strict=True,
                 predicate=before,
-                max_matches=1,
+                max_matches=10,
             ),
             timeout=STATE_OP_TIMEOUT,
         )
-        return rows[0]["finished_at"] if rows else None
+        return max((row["finished_at"] for row in rows), default=None)
 
     def _resume_satisfied(
         self, job: JobConfig, after: datetime.datetime | None
@@ -10805,17 +10879,17 @@ class Cron:
         pending jobs are re-evaluated every CATCHUP_RECHECK_INTERVAL;
         latching would forfeit the owed backfill. Final per-job decisions
         are remembered in _catchup_done. Every evaluation is anchored to
-        the FIRST attempt's instant: the live scheduler kept firing
-        statelessly while the backend was down, so a later "now" would
-        replay runs that actually ran.
+        the instant where the live schedule began: the scheduler kept
+        firing statelessly while the backend was down, so a later "now"
+        would replay runs that actually ran.
         """
         if self._caught_up:
             return
         if asyncio.get_running_loop().time() < self._catchup_next_retry:
             return
-        if self._catchup_reference is None:
-            self._catchup_reference = now
-        now = self._catchup_reference
+        now = self._catchup_reference = min(
+            now, self._catchup_reference or now
+        )
         if not self._state_configured:
             wants = [
                 j for j in self.cron_jobs.values() if j.onMissed != "skip"
@@ -11123,7 +11197,7 @@ class Cron:
                     return
                 job = live
                 if self._resume_satisfied(
-                    job, resume.after if resume else None
+                    job, resume.after if resume else self._process_start
                 ):
                     break  # an ordinary start satisfied the coalesced run
                 if not self._cluster_allows(job):
@@ -11157,7 +11231,7 @@ class Cron:
                         ticket = self._pools.held.get((job.pool, entry["id"]))
                         if ticket and ticket.running and index == count - 1:
                             # _drain_late_launches closes it
-                            self._catchup_closing[job.name] = watermark
+                            self._catchup_closing[job.name] = watermark, None
                         return  # keep the checkpoint open for unfinished work
                 else:
                     await (
@@ -11170,11 +11244,14 @@ class Cron:
             # drain the final launch so its run record lands before the
             # checkpoint closes (a crash in between merely replays: the
             # checkpoint is at-least-once by design).
-            self._catchup_closing[job.name] = watermark
+            runs = self.running_jobs.get(job.name)
+            if runs or job.pool is not None:  # else it was refused
+                run = runs[-1] if runs and job.pool is None else None
+                self._catchup_closing[job.name] = watermark, run
             if not await self._wait_job_idle(job.name, max_wait=max_wait):
                 return  # _drain_late_launches closes it
             await self._checkpoint_catchup(job.name, "close", watermark)
-            del self._catchup_closing[job.name]
+            self._catchup_closing.pop(job.name, None)
         except Exception:  # noqa: BLE001 - a backfill must never kill the loop
             logger.exception(
                 "catch-up: unexpected error backfilling %s", job.name
@@ -11183,14 +11260,22 @@ class Cron:
     async def _wait_job_idle(
         self, name: str, *, max_wait: float | None = None
     ) -> bool:
-        """Wait until no instance of ``name`` is running (backfill pacing).
+        """Wait until no instance of ``name`` is running or about to start
+        (backfill pacing).
+
+        Without the locks, Forbid could refuse the backfill's run or a due
+        retry (see :meth:`_retry_launch_lock`), and that run would be lost.
 
         False when shutdown was signalled while waiting; True means "go
         ahead" (idle, or max_wait elapsed for the non-Forbid policies
         where the wait is pacing, not correctness).
         """
         waited = 0.0
-        while self._has_unrecorded_instance(name):
+        while (
+            self._has_unrecorded_instance(name)
+            or self._launch_locks[name].locked()
+            or self._retry_launch_locks[name].locked()
+        ):
             if max_wait is not None and waited >= max_wait:
                 return not self._stop_event.is_set()
             try:
@@ -11849,6 +11934,12 @@ class Cron:
                 await self.launch_scheduled_job(job)
             # Leader one-shots: keep pending, fail closed, re-check next
             # wakeup once a manager is available.
+
+    def _runs_on_one_node(self, job: JobConfig) -> bool:
+        """Whether the nodes elect one that runs ``job`` for all of them."""
+        return (
+            self._elect_leader_configured and job.clusterPolicy != "EveryNode"
+        )
 
     def _cluster_allows(self, job: JobConfig) -> bool:
         """Whether this node may run *scheduled* ``job`` this cycle.
@@ -12516,7 +12607,8 @@ class Cron:
         self._retire_slot_pursuit(job.name)
         # every actual launch (scheduled, manual, catch-up, retry) clears
         # the lateAfter breach condition (see _sla_periodic).
-        self._sla_last_start[job.name] = get_now(datetime.UTC)
+        now = self._sla_last_start[job.name] = get_now(datetime.UTC)
+        self._first_start.setdefault(job.name, running_job.started_at or now)
         if self.state_backend is not None and first_instance:
             # record the run as in-flight (0 -> 1 live instances) so a crash
             # leaves an "open" record for reconciliation; _settle_inflight

@@ -401,13 +401,16 @@ How the evaluation works:
   by occurrence, **in the job's own time zone frame, DST-safe**. A missed
   slot is what the live scheduler would have fired, not a naive interval
   division.
-* **A run after the start.** A `run-all` job counts from its last run that
-  began before the daemon started, so a later run, such as a retry that was due
-  in the meantime, hides none of the missed ones. Under `run-once`, such a run
-  is the one late run.
+* **A run after the start.** A `run-all` job counts from the last finished
+  run that began before this daemon first ran the job, so its own run, such as
+  a retry that was due in the meantime, hides none of the missed ones. If
+  leader election gives the job to one node, another node's runs of slots after
+  the start hide none either, and a node that takes the job over repeats no
+  backfill that another node has completed since the start. Under `run-once`, a
+  run after the start is the one late run.
 * **A run that waits in a [pool](Resource-Pools).** A scheduled run that is
-  still queued at the start runs from the queue, so its slot isn't missed.
-  Under `run-once`, it is the one late run.
+  still queued at the start runs from the queue, so its slot isn't missed. Its
+  `queueTimeout` starts again. Under `run-once`, it is the one late run.
 * **Startup needs a previous run or an open checkpoint.** A job with no
   record under this store has no reference point at startup, so it schedules
   forward. Within a running daemon, the next-fire index supplies that
@@ -433,7 +436,10 @@ How the evaluation works:
   the next restart of the node that owns the job resumes it the same way.
   A graceful shutdown waits for a running backfill run. If that run is the
   last one owed and succeeds, the checkpoint closes, and the next start
-  doesn't repeat it.
+  doesn't repeat it. A run in a pool closes it even if the run fails. If a
+  slot falls due while the shutdown waits, the checkpoint stays open from that
+  slot on, unless leader election gives the slot to the next leader or another
+  daemon on the same store has closed the checkpoint.
   An evaluation that owes nothing closes any checkpoint still open,
   including the pin a pause leaves (see
   [Pausing Jobs](Pausing-Jobs#what-a-pause-does)), so a later restart does

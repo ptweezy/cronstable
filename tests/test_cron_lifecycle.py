@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import warnings
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +21,12 @@ import cronstable.cron
 from cronstable import cron as cron_mod
 from cronstable import platform
 from cronstable.config import ConfigError, JobConfig, parse_config_string
-from cronstable.cron import Cron, JobRunInfo, _job_run_info_from_dict
+from cronstable.cron import (
+    Cron,
+    JobRunInfo,
+    ResumeCatchup,
+    _job_run_info_from_dict,
+)
 from cronstable.job import JobOutputStream, JobRetryState, RunningJob
 from cronstable.redact import REDACTED
 from cronstable.state import (
@@ -5408,7 +5413,10 @@ async def test_run_drains_pending_retry_on_shutdown(
     assert retry_task.cancelled()
 
 
-async def _owe_a_run(tmp_path, code=0, extra=""):
+_POOLED = "    pool: p\npools:\n  p:\n    slots: 1\n"
+
+
+async def _owe_a_run(tmp_path, code=0, extra="", missed="run-once"):
     """A daemon that owes the job ``j`` a run, which exits with ``code``
     after half a second, and the job's store."""
     script = "import time; time.sleep(0.5); raise SystemExit({})".format(code)
@@ -5416,7 +5424,7 @@ async def _owe_a_run(tmp_path, code=0, extra=""):
     config.write_text(
         "state:\n  path: {}\njobs:\n  - name: j\n".format(tmp_path)
         + yaml_command([sys.executable, "-c", script])
-        + "\n    schedule: '0 0 * * *'\n    onMissed: run-once\n"
+        + "\n    schedule: '0 0 * * *'\n    onMissed: {}\n".format(missed)
         + extra
     )
     backend = _backend(tmp_path)
@@ -5429,18 +5437,22 @@ async def _owe_a_run(tmp_path, code=0, extra=""):
 
 
 @pytest.mark.parametrize(
-    "code, extra, newest",
+    "code, extra, missed, newest",
     [
-        (0, "", "close"),
-        (1, "", "open"),
-        (0, "    pool: p\npools:\n  p:\n    slots: 1\n", "close"),
+        (0, "", "run-once", "close"),
+        (1, "", "run-once", "open"),
+        (0, _POOLED, "run-once", "close"),
+        (1, _POOLED, "run-once", "close"),  # its entry has finished
+        # the first of a hundred runs
+        (0, "", "run-all", "open"),
+        (0, _POOLED, "run-all", "open"),
     ],
 )
-async def test_stop_during_the_last_catch_up_run(
-    tmp_path, run_cron, code, extra, newest
+async def test_stop_during_a_catch_up_run(
+    tmp_path, run_cron, code, extra, missed, newest
 ):
     # the next daemon resumes an open backfill
-    cron, backend = await _owe_a_run(tmp_path, code, extra)
+    cron, backend = await _owe_a_run(tmp_path, code, extra, missed)
     task = run_cron(cron)
     await _wait_until(lambda: cron.running_jobs.get("j"))
     cron.signal_shutdown()
@@ -5448,6 +5460,90 @@ async def test_stop_during_the_last_catch_up_run(
     records = await backend.list_records("catchup/j", newest_first=True)
     await backend.stop()
     assert records[0]["kind"] == newest
+
+
+@pytest.mark.parametrize(
+    "code, policy, extra, newest",
+    [
+        (0, "Allow", "", "close"),
+        (1, "Allow", "", "open"),
+        (1, "Replace", "", "close"),
+        (0, "Allow", _POOLED.replace("1", "2"), "close"),
+    ],
+)
+async def test_stop_goes_by_the_catch_up_run_alone(
+    tmp_path, run_cron, code, policy, extra, newest
+):
+    cron, backend = await _owe_a_run(tmp_path, code, extra)
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.running_jobs.get("j"))
+    # another run beside it ends later, with the opposite outcome
+    job, script = cron.cron_jobs["j"], "import time; time.sleep(2); exit({})"
+    job.command = [sys.executable, "-c", script.format(1 - code)]
+    job.concurrencyPolicy = policy
+    assert await cron.maybe_launch_job(job)
+    # on a machine that stalls, the backfill of a pooled job can be over
+    # before the other run has left the queue
+    await _wait_until(
+        lambda: cron._catchup_closing, raise_on_timeout=not extra
+    )
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=10)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == newest
+
+
+async def test_stop_during_a_catch_up_run_that_is_refused(
+    tmp_path, monkeypatch, run_cron
+):
+    cron, backend = await _owe_a_run(tmp_path)
+
+    async def another_node_holds_the_slot(job, **kwargs):
+        cron.signal_shutdown()
+        return False
+
+    monkeypatch.setattr(cron, "maybe_launch_job", another_node_holds_the_slot)
+    await asyncio.wait_for(run_cron(cron), timeout=10)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == "open"
+
+
+@pytest.mark.parametrize(
+    "suspended, elected, replaced, newest",
+    [
+        (False, False, False, "open"),
+        (True, False, False, "open"),
+        (False, True, False, "close"),  # the next leader makes it
+        (False, False, True, "close"),  # another daemon makes it
+    ],
+)
+async def test_stop_during_the_last_catch_up_run_skips_no_slot(
+    tmp_path, run_cron, suspended, elected, replaced, newest
+):
+    # a slot falls due before the run ends, and the next daemon makes it
+    cron, backend = await _owe_a_run(tmp_path)
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.running_jobs.get("j"))
+    cron.signal_shutdown()
+    cron._elect_leader_configured = elected
+    if replaced:
+        record = {"kind": "close", "watermark": "1999-12-31T10:00:00+00:00"}
+        await backend.append_record("catchup/j", record)
+    slot = cron_mod.get_now(_UTC)
+    if suspended:
+        gap = ResumeCatchup(slot - datetime.timedelta(seconds=1), slot, slot)
+        cron._resume_catchup["j"] = deque([gap])
+    else:
+        cron._next_fire["j"] = slot
+    await asyncio.wait_for(task, timeout=10)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == newest
+    after = datetime.datetime.fromisoformat(records[0]["watermark"])
+    recent = slot - datetime.timedelta(seconds=2) < after < slot
+    assert recent is (newest == "open")
 
 
 async def test_stop_during_the_slot_claim_of_a_catch_up_run(
@@ -7184,6 +7280,34 @@ async def test_run_catch_up_serializes_forbid_backfill(tmp_path):
     assert not cron._catchup_closing  # a stop has nothing left to close
 
 
+@pytest.mark.parametrize("missed, made", [("run-all", 1), ("run-once", 0)])
+@pytest.mark.parametrize("locks", ["_launch_locks", "_retry_launch_locks"])
+async def test_backfill_waits_for_a_launch_under_way(
+    tmp_path, monkeypatch, locks, missed, made
+):
+    # Forbid would refuse one of the two
+    cron = Cron(None, config_yaml=_FORBID_JOB)
+    await start_state(cron, _state_cfg(_state_yaml(tmp_path)))
+    await _put_ledger(cron, "success", "2026-07-01T10:00:00+00:00")
+    job, launched = cron.cron_jobs["j"], []
+    monkeypatch.setattr(job, "onMissed", missed)
+
+    async def fake_launch(job, *, with_retries=True):
+        launched.append(job.name)
+
+    cron.maybe_launch_job = fake_launch  # type: ignore[method-assign]
+    now = datetime.datetime(2026, 7, 1, 10, 1, 30, tzinfo=_UTC)
+    async with getattr(cron, locks)["j"]:
+        backfill = asyncio.create_task(cron._run_catch_up(job, 1, 0.0, now))
+        await asyncio.sleep(0.1)
+        assert not launched
+        cron._sla_last_start["j"] = (
+            cron._process_start + datetime.timedelta(seconds=1)
+        )
+    await backfill
+    assert len(launched) == made
+
+
 # --- backfill must not capture the live retry ladder ------------------------
 
 
@@ -7203,6 +7327,7 @@ async def test_backfill_does_not_capture_live_retry_ladder(monkeypatch):
         def __init__(self, config, retry_state, **kwargs):
             captured.append(retry_state)
             self.config = config
+            self.started_at = None
 
         async def start(self):
             return None
@@ -7446,27 +7571,34 @@ async def test_depends_on_past_replace_policy_skips_running_block(tmp_path):
     assert await cron._depends_on_past_ok(cron.cron_jobs["j"]) is False
 
 
-async def test_deferred_catch_up_anchors_to_first_evaluation_instant(
-    tmp_path,
+@pytest.mark.parametrize(
+    "began, first",
+    [(None, 0), (0, 5), (5, 0)],  # the clock can be set back in between
+)
+async def test_deferred_catch_up_ends_where_the_live_schedule_began(
+    tmp_path, began, first
 ):
     # The backend can come up minutes after boot (start_stop_state retries).
     # In between, the live scheduler fired jobs statelessly, so a deferred
-    # evaluation must count missed slots against the FIRST attempt's
-    # instant: counting up to the (later) recovery instant would replay
-    # runs that actually ran.
+    # evaluation must count missed slots against the instant where the live
+    # schedule began: counting up to the (later) recovery instant would
+    # replay runs that actually ran.
     cron = await _cron_with_watermark(
         tmp_path, "2026-07-01T10:00:00+00:00", onmissed="run-all"
     )
     backend = cron.state_backend
     calls, cron.maybe_launch_job = _count_launcher()  # type: ignore[method-assign]
-    # first attempt: backend "not started yet" -> deferred, reference pinned.
+    # 10 slots missed as of _NOW (10:10:30)
+    if began is not None:
+        cron._ensure_seeded(_NOW + datetime.timedelta(minutes=began))
+    # first attempt: backend "not started yet" -> deferred
     cron.state_backend = None
-    await cron._catch_up(_NOW)  # 10 slots missed as of _NOW (10:10:30)
+    await cron._catch_up(_NOW + datetime.timedelta(minutes=first))
     assert cron._caught_up is False and calls == []
-    # backend recovers; the retry arrives 5 minutes later.
+    # backend recovers; the retry arrives minutes later.
     cron.state_backend = backend
     cron._catchup_next_retry = 0.0
-    later = _NOW + datetime.timedelta(minutes=5)
+    later = _NOW + datetime.timedelta(minutes=10)
     await cron._catch_up(later)
     await asyncio.gather(*list(cron._catchup_tasks))
     # still the 10 pre-boot slots -- not 15.

@@ -405,9 +405,8 @@ class PoolScheduler:
             json.dumps(parts, sort_keys=True).encode()
         ).hexdigest()
 
-    async def _entries_here(self, job):
+    def _entries_here(self, body, job):
         """The entries of ``job`` that are not another host's."""
-        body = await self._change(job.pool, _read_body)
         return [
             entry
             for entry in body["entries"].values()
@@ -430,25 +429,43 @@ class PoolScheduler:
 
     async def scheduled_slots(self, job):
         """The slots of ``job`` whose runs finished in its pool or are still
-        to come from it, and whether there is one to come."""
-        slots, waiting = set(), False
-        for entry in await self._entries_here(job):
-            slot = entry["payload"].get("scheduledAt")
-            if slot is None:
-                continue
-            if self._still_runs(job, entry):
-                waiting = True
-            elif entry["state"] != "finished":
-                continue
-            slots.add(slot)
-        return slots, waiting
+        to come from it, and whether a run waits in its queue.
+
+        The waiting run stands for a late one, so it gets as much time.
+        """
+
+        def read(body, now):
+            slots, waiting = set(), False
+            for entry in self._entries_here(body, job):
+                payload = entry["payload"]
+                if not payload.get("withRetries", True):
+                    continue  # a late run, which its key finds
+                if self._still_runs(job, entry):
+                    if self._retry_superseded(body, payload):
+                        continue
+                    # another daemon's run can have begun before a missed slot
+                    if (
+                        entry["state"] == "queued"
+                        or (job.pool, entry["id"]) in self.held
+                    ):
+                        waiting = True
+                        entry["expiresAt"] = max(
+                            entry["expiresAt"], now + job.queueTimeout
+                        )
+                elif entry["state"] != "finished":
+                    continue
+                slots.add(payload.get("scheduledAt"))
+            return slots, waiting
+
+        return await self._change(job.pool, read)
 
     async def interrupted_retry(self, job):
         """The guard for a retry of the run of ``job`` that a crash
         interrupted, or None if the queue starts that run again."""
+        body = await self._change(job.pool, _read_body)
         entries = [
             entry
-            for entry in await self._entries_here(job)
+            for entry in self._entries_here(body, job)
             if entry["payload"].get("retryGuard")
         ]
         if not entries or any(self._still_runs(job, e) for e in entries):

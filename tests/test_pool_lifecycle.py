@@ -189,7 +189,8 @@ async def test_catchup_waits_for_each_receipt_before_closing(
     "changes, run_all, run_once",
     [
         ({}, 2, 0),
-        ({"state": "running", "leaseUntil": 1e10, "expiresAt": 2e10}, 2, 0),
+        # another daemon's run doesn't make up for a later slot
+        ({"state": "running", "leaseUntil": 1e10, "expiresAt": 2e10}, 2, 1),
         # after a crash, it expires in the queue
         ({"state": "running", "leaseUntil": 1e10}, 3, 1),
         ({"state": "running", "leaseUntil": 1e10, "held": True}, 2, 0),
@@ -197,6 +198,21 @@ async def test_catchup_waits_for_each_receipt_before_closing(
         ({"state": "expired"}, 3, 1),
         ({"digest": "of an older definition"}, 3, 1),
         ({"payload": {"targetHost": "a peer"}}, 3, 1),
+        # retries, which keep no slot over a restart
+        ({"payload": {"scheduledAt": None, "retry": {"count": 1}}}, 3, 0),
+        (
+            {
+                "payload": {
+                    "scheduledAt": None,
+                    "retry": {"count": 1},
+                    "retryCancelled": True,
+                }
+            },
+            3,
+            1,
+        ),
+        # a late run, which its key finds
+        ({"payload": {"withRetries": False}}, 3, 1),
     ],
 )
 async def test_catchup_leaves_out_the_runs_of_the_pool(
@@ -212,7 +228,9 @@ async def test_catchup_leaves_out_the_runs_of_the_pool(
         {"outcome": "success", "finished_at": "2026-07-01T10:00:05+00:00"},
     )
     cron._last_run_slot["one"] = now.replace(minute=1, second=0)
-    key = (await cron._pools.enqueue_job(job))["id"]
+    entry = await cron._pools.enqueue_job(job)
+    key, deadline = entry["id"], entry["expiresAt"]
+    await asyncio.sleep(0.05)  # more than a tick of the clock of Windows
 
     def change(body):
         entry = body["entries"][key]
@@ -226,6 +244,23 @@ async def test_catchup_leaves_out_the_runs_of_the_pool(
     for job.onMissed, owed in ("run-all", run_all), ("run-once", run_once):
         count, _, _ = await cron._missed_occurrences(job, now)
         assert count == owed
+    if run_once == 0:  # a waiting run gets the time of a late one
+        body = await cron._pools._change("database", lambda body, _: body)
+        assert body["entries"][key]["expiresAt"] > deadline
+
+
+async def test_the_wait_of_a_first_run_starts_again(dag_cron, monkeypatch):
+    cron = await make(
+        dag_cron, monkeypatch, CONFIG.replace('"@reboot"', '"* * * * *"')
+    )
+    job = cron.cron_jobs["one"]
+    job.onMissed = "run-once"
+    entry = await cron._pools.enqueue_job(job)
+    await asyncio.sleep(0.05)  # more than a tick of the clock of Windows
+    now = datetime.datetime.now(datetime.UTC)
+    assert (await cron._missed_occurrences(job, now))[0] == 0
+    body = await cron._pools._change("database", lambda body, _: body)
+    assert body["entries"][entry["id"]]["expiresAt"] > entry["expiresAt"]
 
 
 @pytest.mark.parametrize("deadline, saved", [(0, 1), (2e10, None)])
