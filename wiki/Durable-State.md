@@ -715,11 +715,16 @@ so the supervised process keeps getting restarted across cronstable's own
 restarts. That includes a process that ends together with the daemon: one that
 fails during a graceful shutdown, and one that a crash or a `SIGKILL`
 [interrupts](#in-flight-runs-and-crash-reconciliation). On a shared store, each
-host restarts its own copy of the process. Under
+host restarts its own copy of the process. The host name tells the copies apart,
+so each running daemon needs its own, and a new container starts after the old
+one of the same name has stopped. Under
 [leader election](Clustering-and-Leader-Election#reboot-jobs-under-leader-election),
 the job needs `clusterPolicy: EveryNode`: the boot run of a `Leader` or
 `PreferLeader` job has no boot marker, so its process can stay down after a
-restart. A process that exits with `0` has succeeded and stays down (see
+restart. On a shared store, a job with a [`pool`](Resource-Pools) needs
+`clusterPolicy: EveryNode`, too. Otherwise, another host can take its run from
+the queue and start a second copy there. A process that exits with `0` has
+succeeded and stays down (see
 [restart a long-running process](Failure-Detection-and-Retries#restart-a-long-running-process)).
 
 **Cross-node retry resume.** A shared store also lets another node resume

@@ -135,16 +135,19 @@
   after a normal stop and after a `SIGKILL`, unless it ended with exit code
   `0`. The packaged systemd unit sends a `SIGKILL` after 90 seconds, because
   the daemon waits for the process. On a shared state store, each host
-  starts its own copy again. With leader election, the job needs
+  starts its own copy again once every host has this version. With leader
+  election, or with a `pool` on a shared state store, the job needs
   `clusterPolicy: EveryNode`.
 - The daemon that you stop for the upgrade is still the earlier version, and
   a normal stop of it can leave such a process down. To supervise the
   process again, change a setting of the job, such as `maximumDelay`, and
   restart cronstable. If you start the job by hand instead, cronstable
   doesn't restart the process when it ends.
-- When cronstable stops while a job's `onFailure` report goes out or while a
-  retry starts, the job keeps the retry for the next start, and no
-  `onPermanentFailure` report goes out. This needs a `state:` section.
+- With a `state:` section, a job that fails while cronstable stops keeps its
+  next retry, so it runs again after the next start, however long the daemon
+  was down. To limit how late that can be, set `startingDeadlineSeconds`. A
+  stop while the job's `onFailure` report goes out or while a retry starts
+  keeps the retry too, and no `onPermanentFailure` report goes out.
 - With `onMissed: run-all`, catch-up counts every run that a job missed
   before the daemon started, even if the job runs again before the count.
   With `run-once`, any run after the start, such as a retry, counts as the

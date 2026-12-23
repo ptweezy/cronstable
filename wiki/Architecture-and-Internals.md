@@ -311,10 +311,10 @@ re-running.
 
 Boot identity comes from `platform.os_boot_id()` (Linux's
 `/proc/sys/kernel/random/boot_id`, an exact per-boot UUID), falling back to
-`platform.os_boot_time()` (boot time derived from uptime: `GetTickCount64` on
-Windows, `/proc/uptime` on POSIX) compared within `BOOT_TIME_TOLERANCE`
-(60 s). Where neither source exists (macOS/BSD) the behavior is unchanged
-(runs every daemon start). The marker also carries the host and the job's
+`platform.os_boot_time()` (`GetTickCount64` on Windows, `/proc/uptime` on
+Linux, and `kern.boottime` on macOS and the BSDs) compared within
+`BOOT_TIME_TOLERANCE` (60 s). If every source fails, the job runs at every
+daemon start. The marker also carries the host and the job's
 per-job digest (`fingerprint.job_digest`), so a redefined `@reboot` job runs
 again.
 
@@ -367,8 +367,8 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
 `signal_shutdown` calls `self._stop_event.set()`. The platform shutdown handler
 invokes it (`SIGINT`/`SIGTERM` on POSIX, Ctrl-C/Ctrl-Break on Windows; see "The
 event loop"). When `_stop_event.is_set()`, `handle_job_failure` reports nothing
-and only saves the next retry: `schedule_retry_job` returns once the retry is on
-record.
+and only saves the next retry: `schedule_retry_job` returns once it has queued
+the retry's record, and the last writes to the state store include that record.
 
 ## Configuration hot reload
 
