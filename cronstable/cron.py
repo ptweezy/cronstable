@@ -13647,13 +13647,14 @@ class Cron:
                 )
             return None
         try:
-            recs = await asyncio.wait_for(
-                backend.list_records(
-                    self._inflight_stream(name),
-                    limit=self._records_kept(name, INFLIGHT_STREAM_KEEP)[
-                        "prune_keep"
-                    ],
-                    newest_first=True,
+            # judge THIS host's newest record: on a shared store, peers'
+            # records interleave in the one stream, and a foreign newer
+            # record must not hide a local open one (the host-filter rule
+            # _reboot_marker_covers applies). Foreign records are the slot
+            # takeover's business.
+            rec = await asyncio.wait_for(
+                backend.newest_record_with(
+                    self._inflight_stream(name), "host", self._state_host
                 ),
                 timeout=STATE_OP_TIMEOUT,
             )
@@ -13666,14 +13667,6 @@ class Cron:
                 ex,
             )
             return None
-        # judge THIS host's newest record: on a shared store, peers'
-        # records interleave in the one stream, and a foreign newer
-        # record must not hide a local open one (the host-filter rule
-        # _reboot_marker_covers applies). Foreign records are the slot
-        # takeover's business.
-        rec = next(
-            (r for r in recs if r.get("host") == self._state_host), None
-        )
         if rec is None or rec.get("kind") != "open":
             return None
         if rec.get("proc") == self._proc_token:
@@ -15048,16 +15041,21 @@ class Cron:
         ):
             # live activity always outranks the ledger
             return None
-        peers = self._peers_supervise(job)
+        stream = self._retry_stream(name)
         try:
-            recs = await asyncio.wait_for(
-                backend.list_records(
-                    self._retry_stream(name),
-                    limit=PEER_STREAM_KEEP if peers else 1,
-                    newest_first=True,
-                ),
-                timeout=STATE_OP_TIMEOUT,
-            )
+            if self._peers_supervise(job):
+                rec = await asyncio.wait_for(
+                    backend.newest_record_with(
+                        stream, "host", self._state_host
+                    ),
+                    timeout=STATE_OP_TIMEOUT,
+                )
+            else:
+                recs = await asyncio.wait_for(
+                    backend.list_records(stream, limit=1, newest_first=True),
+                    timeout=STATE_OP_TIMEOUT,
+                )
+                rec = recs[0] if recs else None
         except TimeoutError:
             return "timeout"
         except Exception as ex:  # noqa: BLE001 - degrade, never crash
@@ -15065,11 +15063,8 @@ class Cron:
                 "state: cannot read pending retries for %s: %s", name, ex
             )
             return None
-        if peers:
-            recs = [r for r in recs if r.get("host") == self._state_host]
-        if not recs or recs[0].get("kind") != "pending":
+        if rec is None or rec.get("kind") != "pending":
             return None
-        rec = recs[0]
         rec_host = rec.get("host")
         if isinstance(rec_host, str) and rec_host != self._state_host:
             # another node's live ladder (shared store): not ours to

@@ -185,7 +185,7 @@ async def test_rehydrate_reconcile_inflight_error_continues(tmp_path):
 
 async def test_rehydrate_reconcile_inflight_cancelled_propagates(tmp_path):
     cron = await _rehydrate_state_cron(tmp_path)
-    cron.state_backend.list_records = _raise_cancelled5
+    cron.state_backend.newest_record_with = _raise_cancelled5
     with pytest.raises(asyncio.CancelledError):
         await cron._reconcile_inflight()
 
@@ -222,7 +222,7 @@ async def test_rehydrate_reconcile_inflight_reads_jobs_concurrently(tmp_path):
     opened = asyncio.Event()
     release = asyncio.Event()
 
-    async def _list(stream, **kw):
+    async def _newest(stream, field, value):
         state["in_flight"] += 1
         state["high"] = max(state["high"], state["in_flight"])
         if state["high"] >= need:
@@ -238,9 +238,9 @@ async def test_rehydrate_reconcile_inflight_reads_jobs_concurrently(tmp_path):
             await release.wait()
         finally:
             state["in_flight"] -= 1
-        return []
+        return None
 
-    cron.state_backend.list_records = _list
+    cron.state_backend.newest_record_with = _newest
     pass_ = asyncio.ensure_future(cron._reconcile_inflight())
     try:
         # a sequential implementation never gets a second read in flight, so
