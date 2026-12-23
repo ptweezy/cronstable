@@ -3045,16 +3045,23 @@ class Cron:
             # one last unthrottled counter snapshot; joins the pending
             # writes and is flushed (bounded) below.
             self._track_state_write(self._persist_counter_snapshot())
-            # flush in-flight run-record writes, and those that a canceled
-            # launch adds, bounded so a stuck store cannot hang the exit.
+            # flush in-flight run-record writes, those that a canceled launch
+            # adds, and the notification of a workflow run that a repeated
+            # completion ends, bounded so a stuck store cannot hang the exit.
             logger.info(
                 "Flushing %d pending state write(s)",
                 len(self._pending_state_writes),
             )
+            # repeat the completions that the store refused: no heartbeat or
+            # workflow pass is left to do it
+            self._track_state_write(self._pools.tick())
+            self._track_state_write(self._dag._retry_completions(float("inf")))
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(5):
-                    while self._pending_state_writes:
-                        await asyncio.wait(self._pending_state_writes)
+                    while pending := (
+                        self._pending_state_writes | self._notify_tasks
+                    ):
+                        await asyncio.wait(pending)
             # release held DAG advance leases while the backend is still
             # up, so a peer adopts the runs at once rather than waiting
             # out a lease TTL; the runs' tasks drained above.

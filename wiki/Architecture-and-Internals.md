@@ -355,7 +355,10 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    succeeded in the meantime closes its checkpoint. A pass under way has up to
    five seconds to end (`DagScheduler.finish_passes`). Then `Cron.run` waits for
    the reports of finished jobs, however long they take, and up to five seconds
-   for the notifications under way.
+   for the notifications under way. The last writes to the state store get up to
+   five seconds too. They repeat each completion of a pool entry
+   (`PoolScheduler.tick`) or a workflow task
+   (`DagScheduler._retry_completions`) that the store refused.
 4. If a web server is running, logs `"Stopping http server"` and
    `await self.web_runner.cleanup()`.
 

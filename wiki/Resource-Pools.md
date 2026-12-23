@@ -97,10 +97,10 @@ a crash or loss of coordination.
 The lease also bounds a completion that the daemon cannot write to the
 store. While retrying the write on subsequent passes, the daemon stops
 renewing the claim's lease. A write that succeeds before the lease expires
-records the completion. Once the lease expires (30 seconds after its last
-renewal), the entry returns to the queue with no completion recorded, and a
-finished job can be admitted and run again unless its queue deadline has
-already passed.
+records the completion. A daemon that is stopping makes one more attempt before
+it exits. Once the lease expires (30 seconds after its last renewal), the entry
+returns to the queue with no completion recorded, and a finished job can be
+admitted and run again unless its queue deadline has already passed.
 
 Changing capacity lets existing work drain at the stored capacity before
 admission switches to the configured capacity. New enqueue requests fail

@@ -4,6 +4,7 @@ import errno
 import gc
 import io
 import os
+import re
 import signal
 import sys
 import threading
@@ -5606,12 +5607,27 @@ async def test_shutdown_starts_no_pooled_job_while_a_report_is_sent(
     assert failed and not cron._pools.held
 
 
-@pytest.mark.parametrize("started", [False, True, None])
+@pytest.mark.parametrize(
+    "started, refusals", [(False, 0), (True, 0), (None, 0), (True, 2)]
+)
 async def test_shutdown_sends_the_notification_of_a_failed_run(
-    tmp_path, monkeypatch, run_cron, started
+    tmp_path, monkeypatch, run_cron, started, refusals
 ):
     sent = []
     real_start = RunningJob.start
+    real_mutate = FilesystemStateBackend._mutate_document_sync
+
+    def refuse(self, namespace, key, transform):
+        # the store fails to record the end of the pool entry and of the task
+        def checked(current):
+            nonlocal refusals
+            new, result = transform(current)
+            if refusals and re.search("'(finished|failed)'", str(new)):
+                refusals -= 1
+                raise OSError
+            return new, result
+
+        return real_mutate(self, namespace, key, checked)
 
     async def stop_meanwhile(job):
         if started:
@@ -5626,21 +5642,25 @@ async def test_shutdown_sends_the_notification_of_a_failed_run(
         await asyncio.sleep(0.05)
         sent.append(ctx.event)
 
+    monkeypatch.setattr(FilesystemStateBackend, "_mutate_document_sync", refuse)
     monkeypatch.setattr(cron_mod, "report_event", slow_report)
     monkeypatch.setattr(RunningJob, "start", stop_meanwhile)
     fail = [sys.executable, "-c", "exit(1)"]
     config = tmp_path / "cronstable.yaml"
     config.write_text(
         "state:\n  path: {}\nnotify:\n  report:\n    shell:\n"
-        "      command: x\ndags:\n  - name: d\n    tasks:\n"
-        "      - id: a\n".format(tmp_path) + yaml_command(fail, indent=8)
+        "      command: x\npools:\n  p:\n    slots: 1\n"
+        "dags:\n  - name: d\n    tasks:\n"
+        "      - id: a\n        pool: p\n".format(tmp_path)
+        + yaml_command(fail, indent=8)
     )
     cron = Cron(str(config))
     task = run_cron(cron)
     await _wait_until(lambda: cron.state_backend is not None)
     await cron._dag.trigger("d")
     await asyncio.wait_for(task, timeout=10)
-    assert sent == ["dag_failure"]
+    assert sent == ["dag_failure"] and not refusals
+    assert not cron._pools.held
 
 
 _GATED_CLUSTER_BAD_WEB_TOKEN = """
