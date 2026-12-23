@@ -351,10 +351,11 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    (`_drain_late_launches`). Nothing would watch a job that starts later, so a
    later workflow pass claims no task, a pass under way gives back each task
    that it hasn't started (`DagScheduler._may_launch`), and the launches that
-   catch-up and the pools still prepare are canceled. A pass under way has up
-   to five seconds to end (`DagScheduler.finish_passes`). Then `Cron.run` waits
-   for the reports of finished jobs, however long they take, and up to five
-   seconds for the notifications under way.
+   catch-up and the pools still prepare are canceled. A backfill whose last run
+   succeeded in the meantime closes its checkpoint. A pass under way has up to
+   five seconds to end (`DagScheduler.finish_passes`). Then `Cron.run` waits for
+   the reports of finished jobs, however long they take, and up to five seconds
+   for the notifications under way.
 4. If a web server is running, logs `"Stopping http server"` and
    `await self.web_runner.cleanup()`.
 

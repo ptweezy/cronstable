@@ -401,6 +401,13 @@ How the evaluation works:
   by occurrence, **in the job's own time zone frame, DST-safe**. A missed
   slot is what the live scheduler would have fired, not a naive interval
   division.
+* **A run after the start.** A `run-all` job counts from its last run that
+  began before the daemon started, so a later run, such as a retry that was due
+  in the meantime, hides none of the missed ones. Under `run-once`, such a run
+  is the one late run.
+* **A run that waits in a [pool](Resource-Pools).** A scheduled run that is
+  still queued at the start runs from the queue, so its slot isn't missed.
+  Under `run-once`, it is the one late run.
 * **Startup needs a previous run or an open checkpoint.** A job with no
   record under this store has no reference point at startup, so it schedules
   forward. Within a running daemon, the next-fire index supplies that
@@ -424,6 +431,9 @@ How the evaluation works:
   instead of silently forfeiting the owed runs. A backfill that a pause or
   a change of ownership stopped part-way leaves its checkpoint open, and
   the next restart of the node that owns the job resumes it the same way.
+  A graceful shutdown waits for a running backfill run. If that run is the
+  last one owed and succeeds, the checkpoint closes, and the next start
+  doesn't repeat it.
   An evaluation that owes nothing closes any checkpoint still open,
   including the pin a pause leaves (see
   [Pausing Jobs](Pausing-Jobs#what-a-pause-does)), so a later restart does

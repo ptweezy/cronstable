@@ -428,6 +428,21 @@ class PoolScheduler:
             )
         return entry["state"] == "queued"
 
+    async def scheduled_slots(self, job):
+        """The slots of ``job`` whose runs finished in its pool or are still
+        to come from it, and whether there is one to come."""
+        slots, waiting = set(), False
+        for entry in await self._entries_here(job):
+            slot = entry["payload"].get("scheduledAt")
+            if slot is None:
+                continue
+            if self._still_runs(job, entry):
+                waiting = True
+            elif entry["state"] != "finished":
+                continue
+            slots.add(slot)
+        return slots, waiting
+
     async def interrupted_retry(self, job):
         """The guard for a retry of the run of ``job`` that a crash
         interrupted, or None if the queue starts that run again."""

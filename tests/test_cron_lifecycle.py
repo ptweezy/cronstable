@@ -5403,6 +5403,42 @@ async def test_run_drains_pending_retry_on_shutdown(
     assert retry_task.cancelled()
 
 
+@pytest.mark.parametrize(
+    "code, extra, newest",
+    [
+        (0, "", "close"),
+        (1, "", "open"),
+        (0, "    pool: p\npools:\n  p:\n    slots: 1\n", "close"),
+    ],
+)
+async def test_stop_during_the_last_catch_up_run(
+    tmp_path, run_cron, code, extra, newest
+):
+    # the next daemon resumes an open backfill
+    script = "import time; time.sleep(0.5); raise SystemExit({})".format(code)
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(
+        "state:\n  path: {}\njobs:\n  - name: j\n".format(tmp_path)
+        + yaml_command([sys.executable, "-c", script])
+        + "\n    schedule: '0 0 * * *'\n    onMissed: run-once\n"
+        + extra
+    )
+    backend = _backend(tmp_path)
+    await backend.start()
+    await backend.append_record(
+        "runs/j",
+        {"outcome": "success", "finished_at": "1999-12-01T10:00:00+00:00"},
+    )
+    cron = cronstable.cron.Cron(str(config))
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.running_jobs.get("j"))
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=10)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == newest
+
+
 @pytest.mark.parametrize("stored", [True, False])
 async def test_stop_during_a_failure_report_keeps_the_retry(
     tmp_path, monkeypatch, run_cron, stored
@@ -7084,6 +7120,7 @@ async def test_run_catch_up_serializes_forbid_backfill(tmp_path):
     await cron._run_catch_up(cron.cron_jobs["j"], 3, 0.0, now)
     assert launched == ["j", "j", "j"]
     assert swallowed == []
+    assert not cron._catchup_closing  # a stop has nothing left to close
 
 
 # --- backfill must not capture the live retry ladder ------------------------

@@ -2758,6 +2758,8 @@ class Cron:
         # Startup and resume share the checkpoint stream, so only one
         # backfill per name may own it, including during jitter/draining.
         self._catchup_running: dict[str, asyncio.Task] = {}
+        # the watermarks of the backfills whose last run is under way
+        self._catchup_closing: dict[str, str | None] = {}
         # whether the loaded config HAS a state section, so catch-up can
         # tell "no durability configured" (latch and warn) from
         # "configured but not started yet" (retry).
@@ -3110,6 +3112,14 @@ class Cron:
         while self.running_jobs:
             await self._wait_for_running_jobs()
             await self._dag.finish_passes()
+        # The last run of these backfills has ended. The next daemon repeats
+        # one that failed, because the stop can be the cause.
+        for name, watermark in self._catchup_closing.items():
+            last = self.last_run.get(name)
+            if last is not None and last.outcome == "success":
+                self._track_state_write(
+                    self._checkpoint_catchup(name, "close", watermark)
+                )
         # Nothing watches a later launch, so cancel those that catch-up and
         # the pools still prepare. The next daemon makes them.
         for task in list(self._catchup_running.values()):
@@ -9198,7 +9208,7 @@ class Cron:
         await self._start_job_api(state_config)
 
     def _track_state_write(
-        self, coro: Coroutine[Any, Any, None]
+        self, coro: Coroutine[Any, Any, Any]
     ) -> asyncio.Task:
         """Run a durable-state write as a tracked fire-and-forget task.
 
@@ -10640,6 +10650,14 @@ class Cron:
             self.durable_last_run_at(job.name), timeout=STATE_OP_TIMEOUT
         )
         after = _parse_iso_utc(watermark)
+        if (
+            resume is None
+            and job.onMissed == "run-all"
+            and job.name in self._sla_last_start
+        ):
+            # a run since the start makes up for none of the missed ones
+            watermark = await self._last_run_before_start(job.name)
+            after = _parse_iso_utc(watermark)
         pending = await self._pending_catchup_watermark(job.name)
         pinned = pending is not None
         pending_dt = _parse_iso_utc(pending)
@@ -10650,7 +10668,9 @@ class Cron:
             after, watermark = resume.after, resume.after.isoformat()
         if pending_dt is not None and (after is None or pending_dt < after):
             after, watermark = pending_dt, pending
-        if self._resume_satisfied(job, resume.after if resume else None):
+        if self._resume_satisfied(
+            job, resume.after if resume else self._process_start
+        ):
             return 0, watermark, pinned
         if after is None:
             return 0, None, pinned
@@ -10680,6 +10700,11 @@ class Cron:
             cutoff = now - datetime.timedelta(seconds=deadline)
             if cutoff > after:
                 after = cutoff  # only the recent window (bounds run-all)
+        queued: set[str] = set()
+        if job.pool is not None and resume is None:
+            queued, waiting = await self._pools.scheduled_slots(job)
+            if waiting and job.onMissed == "run-once":
+                return 0, watermark, pinned  # it is the one late run
         count = 0
         nxt = self._compute_next_fire(job, after)
         while (
@@ -10697,6 +10722,9 @@ class Cron:
                 )
                 window = None
                 continue
+            if nxt.isoformat() in queued:
+                nxt = self._compute_next_fire(job, nxt)
+                continue
             count += 1
             if job.onMissed == "run-once":
                 return 1, watermark, pinned  # missed slots coalesce into one
@@ -10713,6 +10741,29 @@ class Cron:
                 break
             nxt = self._compute_next_fire(job, nxt)
         return count, watermark, pinned
+
+    async def _last_run_before_start(self, name: str) -> str | None:
+        """When the newest run that began before this daemon finished."""
+        assert self.state_backend is not None
+
+        def before(row: dict[str, Any]) -> bool:
+            finished = _parse_iso_utc(row.get("finished_at"))
+            if finished is None:
+                return False
+            # a peer's run can begin before the start and end after it
+            began = _parse_iso_utc(row.get("started_at")) or finished
+            return began < self._process_start
+
+        rows = await asyncio.wait_for(
+            self.state_backend.list_records(
+                self._run_stream(name),
+                newest_first=True,
+                predicate=before,
+                max_matches=1,
+            ),
+            timeout=STATE_OP_TIMEOUT,
+        )
+        return rows[0]["finished_at"] if rows else None
 
     def _resume_satisfied(
         self, job: JobConfig, after: datetime.datetime | None
@@ -11085,6 +11136,10 @@ class Cron:
                     if not await self._pools.wait_finished(
                         job.pool, entry["id"]
                     ):
+                        ticket = self._pools.held.get((job.pool, entry["id"]))
+                        if ticket and ticket.running and index == count - 1:
+                            # _drain_late_launches closes it
+                            self._catchup_closing[job.name] = watermark
                         return  # keep the checkpoint open for unfinished work
                 else:
                     await (
@@ -11097,9 +11152,11 @@ class Cron:
             # drain the final launch so its run record lands before the
             # checkpoint closes (a crash in between merely replays: the
             # checkpoint is at-least-once by design).
+            self._catchup_closing[job.name] = watermark
             if not await self._wait_job_idle(job.name, max_wait=max_wait):
-                return
+                return  # _drain_late_launches closes it
             await self._checkpoint_catchup(job.name, "close", watermark)
+            del self._catchup_closing[job.name]
         except Exception:  # noqa: BLE001 - a backfill must never kill the loop
             logger.exception(
                 "catch-up: unexpected error backfilling %s", job.name

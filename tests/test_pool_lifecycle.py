@@ -185,6 +185,49 @@ async def test_catchup_waits_for_each_receipt_before_closing(
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize(
+    "changes, run_all, run_once",
+    [
+        ({}, 2, 0),
+        ({"state": "running", "leaseUntil": 1e10, "expiresAt": 2e10}, 2, 0),
+        # after a crash, it expires in the queue
+        ({"state": "running", "leaseUntil": 1e10}, 3, 1),
+        ({"state": "running", "leaseUntil": 1e10, "held": True}, 2, 0),
+        ({"state": "finished"}, 2, 1),
+        ({"state": "expired"}, 3, 1),
+        ({"digest": "of an older definition"}, 3, 1),
+        ({"payload": {"targetHost": "a peer"}}, 3, 1),
+    ],
+)
+async def test_catchup_leaves_out_the_runs_of_the_pool(
+    dag_cron, monkeypatch, changes, run_all, run_once
+):
+    cron = await make(
+        dag_cron, monkeypatch, CONFIG.replace('"@reboot"', '"* * * * *"')
+    )
+    job = cron.cron_jobs["one"]
+    now = datetime.datetime(2026, 7, 1, 10, 3, 30, tzinfo=datetime.UTC)
+    await cron.state_backend.append_record(
+        "runs/one",
+        {"outcome": "success", "finished_at": "2026-07-01T10:00:05+00:00"},
+    )
+    cron._last_run_slot["one"] = now.replace(minute=1, second=0)
+    key = (await cron._pools.enqueue_job(job))["id"]
+
+    def change(body):
+        entry = body["entries"][key]
+        payload = {**entry["payload"], **changes.get("payload", {})}
+        entry.update({**changes, "payload": payload})
+        return body, None
+
+    await cron.state_backend.mutate_document(NAMESPACE, "database", change)
+    if "held" in changes:
+        cron._pools.held["database", key] = None
+    for job.onMissed, owed in ("run-all", run_all), ("run-once", run_once):
+        count, _, _ = await cron._missed_occurrences(job, now)
+        assert count == owed
+
+
 @pytest.mark.parametrize("deadline, saved", [(0, 1), (2e10, None)])
 async def test_interrupted_boot_run_of_a_pool(
     dag_cron, monkeypatch, deadline, saved

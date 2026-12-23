@@ -60,7 +60,9 @@ cancellation also invalidates queued retries in the state store. A manual start
 that supplies [run parameter](Commands-and-Environment#params) values is the
 exception: its success or cancellation leaves queued retries in place. Catch-up
 waits for each of its own queued runs to finish before admitting the next or
-closing its checkpoint; shutdown leaves unfinished work resumable.
+closing its checkpoint; shutdown leaves unfinished work resumable. A scheduled
+run that waits in the queue during a restart runs from there, and catch-up
+[leaves its slot out](Durable-State#missed-run-catch-up).
 
 Pool state cannot be read or written when the store raises an I/O error, a
 pool operation exceeds its 5-second bound, a pool document cannot be read

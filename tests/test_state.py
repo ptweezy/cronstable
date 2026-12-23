@@ -1646,6 +1646,49 @@ async def test_missed_zero_when_current(tmp_path):
     assert watermark == "2026-07-01T10:10:00+00:00"
 
 
+@pytest.mark.parametrize(
+    "onmissed, older, began, ran_here, expected",
+    [
+        ("run-all", "10:00", "10:09", True, (10, "10:00")),
+        ("run-all", None, "10:09", True, (0, None)),
+        ("run-once", "10:00", "10:09", True, (0, "10:12")),
+        # runs of a peer
+        ("run-all", "10:00", "10:09", False, (0, "10:12")),
+        ("run-all", "10:00", "10:08", True, (0, "10:12")),
+    ],
+)
+async def test_missed_beside_a_run_that_ends_after_the_start(
+    tmp_path, onmissed, older, began, ran_here, expected
+):
+    def at(minute):
+        return minute and "2026-07-01T{}:00+00:00".format(minute)
+
+    cron = await _cron_with_watermark(tmp_path, at(older), onmissed=onmissed)
+    cron._process_start = _NOW - datetime.timedelta(minutes=2)
+    if ran_here:
+        cron._sla_last_start["j"] = _NOW
+    for row in (
+        # an interrupted run stays owed
+        {"started_at": at("10:05"), "interruptedAt": at("10:06")},
+        {"started_at": at(began), "finished_at": at("10:12")},
+    ):
+        await cron.state_backend.append_record(cron._run_stream("j"), row)
+    count, watermark, _ = await cron._missed_occurrences(
+        cron.cron_jobs["j"], _NOW
+    )
+    assert (count, watermark) == (expected[0], at(expected[1]))
+
+
+async def test_missed_run_once_beside_a_running_retry(tmp_path):
+    # any run of this daemon is the one late run
+    cron = await _cron_with_watermark(
+        tmp_path, "2026-07-01T10:00:00+00:00", onmissed="run-once"
+    )
+    cron._sla_last_start["j"] = datetime.datetime.now(datetime.UTC)
+    count, _, _ = await cron._missed_occurrences(cron.cron_jobs["j"], _NOW)
+    assert count == 0
+
+
 async def test_missed_run_once_coalesces_to_one(tmp_path):
     cron = await _cron_with_watermark(
         tmp_path, "2026-07-01T10:00:00+00:00", onmissed="run-once"
