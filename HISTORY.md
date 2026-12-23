@@ -96,6 +96,8 @@
   its run, on the devices as through every other reporter.
 - If the push device registry can't be read after you edit `push:` or
   `state:`, alerts go to the devices that the daemon already knew.
+- A device that you pair or remove while an edit of `push:` takes effect
+  counts from the next alert on.
 - A damaged record in the push device registry affects only its own device.
   A field that holds a value of the wrong type reads as empty, or as text for
   a number in `id`, and the other devices stay listed and get their alerts.
@@ -139,6 +141,20 @@
   the server can't fill the daemon's memory with data that it sends later.
   Each report opens a new connection, so it needs a working name server even
   if another report went to the same webhook a minute earlier.
+- A webhook's server has 30 seconds after its response or the timeout to read
+  the rest of a report, over `http` as over `https`. Then the daemon cuts the
+  connection, so a server that never reads can't gradually use up the daemon's
+  file descriptors, which would keep jobs from starting.
+- With uvloop, which the release binaries for most platforms and the `amd64`,
+  `amd64v3`, and `arm64` images include, a webhook's server or a push relay
+  can't fill the daemon's memory or hold up its jobs with data that it sends
+  while a report or an alert is on its way, for example with a stream of
+  `100 Continue` responses.
+- Push alerts that go out at the same moment share one name lookup, as webhook
+  reports do, so a slow name server doesn't use up the timeout of each alert.
+- With uvloop, the name lookups of webhook reports, push alerts, and requests
+  to cluster peers don't wait for those of mail reports, which can take long
+  when a name server is down.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities
