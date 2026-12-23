@@ -33,9 +33,9 @@ jobs:
         run: |
           set -euo pipefail
           . .github/scripts/retry.sh
-          pip install playwright
+          tox -e deep --notest
           # The retry covers a package mirror that the runner cannot reach.
-          retry 5 python -m playwright install --with-deps chromium
+          retry 5 .tox/deep/bin/python -m playwright install --with-deps chromium
       - run: tox -e deep
 
   devmode:

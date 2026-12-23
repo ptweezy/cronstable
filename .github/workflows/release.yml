@@ -484,20 +484,19 @@ jobs:
       # The tox env gets playwright but no browser, so without this step the
       # dashboard and daemon cron engine differential
       # (tests/test_web_engine_parity.py) self-skips. One cell suffices: the
-      # differential is platform-independent and Chromium is ~150 MB. The
-      # spec is unpinned, like the dev extra's playwright line
-      # (tests/test_ci_lanes.py checks that), so the browser matches the tox
-      # env playwright; on a skew the enforcement step below fails.
+      # differential is platform-independent and Chromium is ~150 MB. The tox
+      # env's own playwright downloads the browser, so the two match
+      # (tests/test_ci_lanes.py checks that).
       - name: Install Chromium for the web engine differential
         if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.14'
         run: |
           set -euo pipefail
           . .github/scripts/retry.sh
-          pip install playwright
+          tox -e py-posix --notest
           # --with-deps installs Chromium's system libraries with apt, which
           # fails when the runner cannot resolve or reach a package mirror.
           # A repeated install reuses what the last attempt finished.
-          retry 5 python -m playwright install --with-deps chromium
+          retry 5 .tox/py-posix/bin/python -m playwright install --with-deps chromium
       # Both envs on every runner: the one for the other OS skips (the tox.ini
       # `platform` key), so each cell measures its own OS coverage profile.
       - run: |-

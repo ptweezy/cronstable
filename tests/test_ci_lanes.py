@@ -517,17 +517,22 @@ def test_the_unit_matrix_covers_every_python_the_metadata_declares():
     )
 
 
-def test_the_chromium_steps_install_the_playwright_the_dev_extra_names():
-    # The workflows install Chromium through a host `pip install
-    # playwright`, which matches the tox env's playwright only while the
-    # dev extra leaves it unpinned. A pin there belongs in these steps too.
-    dev = _pyproject()["project"]["optional-dependencies"]["dev"]
-    (line,) = [dep for dep in dev if dep.startswith("playwright")]
-    assert line.partition(";")[0].strip() == "playwright"
-    for name in ("release.yml", "nightly.yml"):
-        path = os.path.join(ROOT, ".github", "workflows", name)
-        with open(path, encoding="utf-8") as fobj:
-            assert "pip install playwright\n" in fobj.read(), name
+def test_the_chromium_steps_use_the_playwright_of_the_env_under_test():
+    # A Playwright release accepts only its own Chromium build, so the env
+    # that runs the browser tests has to install the browser.
+    for name, job, env in (
+        ("release.yml", "tox", "py-posix"),
+        ("nightly.yml", "deep", "deep"),
+    ):
+        steps = _load_workflow(name)["jobs"][job]["steps"]
+        (run,) = [
+            step["run"]
+            for step in steps
+            if step.get("name", "").startswith("Install Chromium")
+        ]
+        create = run.index("tox -e {} --notest\n".format(env))
+        install = ".tox/{}/bin/python -m playwright install ".format(env)
+        assert create < run.index(install), name
 
 
 def test_the_mindeps_lane_installs_the_generated_floor_pins():
