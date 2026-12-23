@@ -265,24 +265,17 @@ jobs:
   # package checks.
   # ---------------------------------------------------------------------------
 
-  # Static checks release the required tests first; the package smoke test
-  # and source preflight then release builds without waiting for full suites.
-  preflight:
+  # Checks the release credentials in a job that installs no packages. It has no
+  # `if` of its own, because skipping it would skip `preflight` too.
+  credentials:
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-    needs:
-      - version
-      - tox-static
-      - dist
+    needs: version
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
-    outputs:
-      zeroconf: ${{ steps.inputs.outputs.zeroconf }}
-      cryptography: ${{ steps.inputs.outputs.cryptography }}
-      crypto-sha: ${{ steps.inputs.outputs.crypto-sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -323,6 +316,26 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  # Static checks release the required tests first; the package smoke test
+  # and source preflight then release builds without waiting for full suites.
+  preflight:
+    needs:
+      - version
+      - credentials
+      - tox-static
+      - dist
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      zeroconf: ${{ steps.inputs.outputs.zeroconf }}
+      cryptography: ${{ steps.inputs.outputs.cryptography }}
+      crypto-sha: ${{ steps.inputs.outputs.crypto-sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
       - name: Resolve dependency sources
         id: inputs
         run: |
@@ -4476,7 +4489,7 @@ jobs:
           set -euo pipefail
           images="ghcr.io/${REPO,,}"   # GHCR image names must be lowercase
           dockerhub=false
-          # Preflight requires a complete pair when Docker Hub is configured.
+          # `credentials` requires a complete pair when Docker Hub is configured.
           if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
             images="${images}"$'\n'"docker.io/${DOCKERHUB_USERNAME}/cronstable"
             dockerhub=true

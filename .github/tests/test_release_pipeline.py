@@ -1366,6 +1366,21 @@ def test_every_required_build_and_preparation_gates_publication():
     assert "pq-wheels" not in ancestors(jobs, "docker-musl")
 
 
+def test_the_job_that_checks_the_credentials_installs_nothing():
+    jobs = workflow()["jobs"]
+    assert "if" not in jobs["credentials"]
+    steps = jobs["credentials"]["steps"]
+    assert [step["run"] for step in steps if "run" in step] == [
+        "python .github/scripts/release_preflight.py"
+    ]
+    # preflight installs packages, so it gets no secret and no identity token.
+    assert "secrets." not in json.dumps(jobs["preflight"])
+    assert "permissions" not in jobs["preflight"]
+    for name, job in jobs.items():
+        if name == "preflight" or "outputs.release ==" in job.get("if", ""):
+            assert "credentials" in ancestors(jobs, name), name
+
+
 def test_builds_overlap_tests_but_advisory_jobs_wait_for_required_rows():
     jobs = workflow()["jobs"]
     checks = {
