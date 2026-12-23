@@ -662,10 +662,12 @@ daemon restarts. With `state` configured, retry state is persisted
 option:
 
 * **Arming persists a `pending` record** (stream `retries/<job>`) carrying
-  the attempt number, the **absolute** `notBefore` deadline, and the job's
-  per-job config digest. For an `@reboot` job with `maximumRetries: -1`, the
-  daemon saves the record before the failure report goes out, too, so a crash
-  during the report doesn't lose the retry.
+  the attempt number, the **absolute** `notBefore` deadline, the job's
+  per-job config digest, and the end of the failed run. If a stop on a slow
+  store loses that run's own record, catch-up goes by this one. For an
+  `@reboot` job with `maximumRetries: -1`, the daemon saves the record before
+  the failure report goes out, too, so a crash during the report doesn't lose
+  the retry.
 * **Record-before-run:** immediately before a retry launches, the record is
   settled (`launched`), so a crash right after the launch does not replay it.
   A pending retry is also settled when the job succeeds, a fresh scheduled run

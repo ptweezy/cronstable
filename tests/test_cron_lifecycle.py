@@ -5751,8 +5751,12 @@ async def test_shutdown_drains_a_job_still_starting(
             newest, *_ = await backend.list_records(
                 "retries/test", newest_first=True
             )
+            run, *_ = await backend.list_records(
+                "runs/test", newest_first=True
+            )
             await backend.stop()
             assert (newest["kind"], newest["attempt"]) == ("pending", 2)
+            assert newest["ranAt"] == run["finished_at"]
     finally:
         release.set()
         await asyncio.wait_for(task, timeout=5)

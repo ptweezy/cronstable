@@ -425,6 +425,22 @@ async def test_retryclaim_retry_consume_ok_tolerates_slow_prev_tail(monkeypatch)
     slow.cancel()
 
 
+async def test_retryclaim_retry_consume_ok_ends_a_hung_settle(monkeypatch):
+    import types
+
+    cron = cronstable.cron.Cron(None, config_yaml=TWO_JOBS)
+
+    async def _append(stream, record, **k):
+        await asyncio.sleep(10)
+
+    cron.state_backend = types.SimpleNamespace(append_record=_append)
+    monkeypatch.setattr(cronstable.cron, "STATE_OP_TIMEOUT", 0.02)
+    assert await cron._retry_consume_ok("alpha", 1, quiet=True)
+    (settle,) = cron._retry_write_tail.values()
+    await asyncio.wait({settle}, timeout=1)
+    assert settle.done()  # the next write doesn't wait for it
+
+
 async def test_retryclaim_retry_consume_ok_reraises_cancelled():
     import types
 

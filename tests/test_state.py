@@ -1765,6 +1765,57 @@ async def test_missed_beside_two_runs_of_this_daemon(tmp_path):
     assert (count, watermark) == (10, began)
 
 
+@pytest.mark.parametrize(
+    "onmissed, ran_since, host, owed",
+    [
+        ("run-all", False, "this", 5),
+        ("run-all", True, "this", 5),
+        ("run-once", False, "this", 1),
+        ("run-all", False, "another", 5),
+    ],
+)
+async def test_missed_beside_a_retry_whose_run_is_not_on_record(
+    tmp_path, onmissed, ran_since, host, owed
+):
+    # a stop on a slow store can save the retry and lose that run
+    older, ran = "2026-07-01T10:00:00+00:00", "2026-07-01T10:05:10+00:00"
+    cron = await _cron_with_watermark(tmp_path, older, onmissed=onmissed)
+    job, here = cron.cron_jobs["j"], cron._state_host
+    # the next daemon, which knows only the older run, can save it again
+    for last in ran, older:
+        ended = datetime.datetime.fromisoformat(last)
+        cron._last_real_outcome["j"] = (ended, "failure")
+        cron._state_host = here if host == "this" else host
+        await cron._persist_retry_pending(job, 1, _NOW)
+        cron._state_host = here
+        cron._retried_run_end.clear()
+        await cron._rearm_pending_retry("j", job)
+    if ran_since:
+        cron._first_start["j"] = _NOW
+    count, watermark, _ = await cron._missed_occurrences(job, _NOW)
+    assert (count, watermark) == (owed, ran)
+    # what the backfill of a paused job goes by
+    held = await cron.durable_last_completed_at("j", include_supplied=True)
+    assert held == ran
+
+
+async def test_missed_beside_a_peers_retry_since_the_start(tmp_path):
+    # that run had failed before the store appeared here
+    older = "2026-07-01T10:00:00+00:00"
+    cron = await _cron_with_watermark(tmp_path, older, onmissed="run-all")
+    job, here = cron.cron_jobs["j"], cron._state_host
+    began = _NOW - datetime.timedelta(minutes=2)
+    cron._process_start = cron._first_start["j"] = began
+    failed = _NOW - datetime.timedelta(minutes=1)
+    cron._last_real_outcome["j"] = (failed, "failure")
+    cron._state_host = "another"
+    await cron._persist_retry_pending(job, 1, _NOW)
+    cron._state_host = here
+    await cron._rearm_pending_retry("j", job)
+    count, watermark, _ = await cron._missed_occurrences(job, _NOW)
+    assert (count, watermark) == (10, older)
+
+
 async def test_missed_run_once_beside_a_running_retry(tmp_path):
     # any run of this daemon is the one late run
     cron = await _cron_with_watermark(

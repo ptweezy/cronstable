@@ -2558,6 +2558,9 @@ class Cron:
         # name -> when the first run of this daemon began (see
         # _missed_occurrences)
         self._first_start: dict[str, datetime.datetime] = {}
+        # name -> the end of the run that a saved retry follows (see
+        # _or_retried_run)
+        self._retried_run_end: dict[str, str] = {}
         # (name, check) -> instant the breach was first seen: the latch.
         # Present = breached (onLate already fired once); absent = ok.
         # In-memory only, so a restart re-fires a still-breached check once.
@@ -3652,6 +3655,7 @@ class Cron:
         self._sla_due = _kept(self._sla_due, keep)
         self._sla_last_start = _kept(self._sla_last_start, keep)
         self._first_start = _kept(self._first_start, keep)
+        self._retried_run_end = _kept(self._retried_run_end, keep)
         self._sla_state = {
             key: since
             for key, since in self._sla_state.items()
@@ -10892,7 +10896,19 @@ class Cron:
             ),
             timeout=STATE_OP_TIMEOUT,
         )
-        return max((row["finished_at"] for row in rows), default=None)
+        return self._or_retried_run(
+            name, max((row["finished_at"] for row in rows), default=None)
+        )
+
+    def _or_retried_run(self, name: str, ended: str | None) -> str | None:
+        """``ended``, or the later end of the run that a saved retry follows.
+
+        A stop on a slow store can save the retry and lose that run's record.
+        """
+        return max(
+            filter(None, (ended, self._retried_run_end.get(name))),
+            default=None,
+        )
 
     def _resume_satisfied(
         self, job: JobConfig, after: datetime.datetime | None
@@ -15214,6 +15230,10 @@ class Cron:
             return None
         if rec is None or rec.get("kind") != "pending":
             return None
+        ran = _parse_iso_utc(rec.get("ranAt"))
+        # a peer's run since this start hides no missed run
+        if ran is not None and ran < self._process_start:
+            self._retried_run_end[name] = ran.isoformat()
         rec_host = rec.get("host")
         if isinstance(rec_host, str) and rec_host != self._state_host:
             # another node's live ladder (shared store): not ours to
@@ -15349,7 +15369,9 @@ class Cron:
         result = await backend.derive_max(
             self._run_stream(name), "finished_at"
         )
-        return result if isinstance(result, str) else None
+        return self._or_retried_run(
+            name, result if isinstance(result, str) else None
+        )
 
     async def durable_last_completed_at(
         self, name: str, *, include_supplied: bool = False
@@ -15417,6 +15439,7 @@ class Cron:
             supplied = await backend.derive_max(stream, "suppliedRanAt")
             if isinstance(supplied, str) and (best is None or supplied > best):
                 best = supplied
+            best = self._or_retried_run(name, best)
         return best
 
     async def _list_gate_records(
@@ -16113,6 +16136,10 @@ class Cron:
             "host": self._state_host,
             "at": get_now(datetime.UTC).isoformat(),
         }
+        last = self._last_real_outcome.get(job.name)
+        ran = self._or_retried_run(job.name, last and last[0].isoformat())
+        if ran is not None:
+            record["ranAt"] = ran
         state = self.retry_state.get(job.name)
         if state is not None:
             guard = state.pool_retry
