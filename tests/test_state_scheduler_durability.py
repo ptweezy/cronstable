@@ -26,7 +26,7 @@ import pytest
 from aiohttp import web
 
 import cronstable.platform as platform_mod
-from cronstable.cron import Cron, PauseInfo
+from cronstable.cron import PEER_STREAM_KEEP, Cron, PauseInfo
 from cronstable.fingerprint import job_digest
 from cronstable.job import JobRetryState
 from cronstable.prometheus import PrometheusMetrics
@@ -870,6 +870,80 @@ async def test_rearm_beside_busy_peers(monkeypatch, stateful_cron, killed):
     assert state.count == 3
     await state.task
     assert calls == ["r"]
+
+
+@pytest.mark.parametrize("killed", [False, True])
+async def test_rearm_beside_a_peer_that_fails_again_and_again(
+    monkeypatch, stateful_cron, killed
+):
+    # its records don't push out the one that this host needs
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state="  topology: shared\n"
+    )
+    job, host = cron.cron_jobs["r"], cron._state_host
+    run = SimpleNamespace(retry_state=SimpleNamespace(count=2))
+    await cron._reboot_boot_gate(job)
+    if killed:
+        await cron._persist_inflight_open(job, run)
+    else:
+        await cron._persist_retry_pending(job, 3, _now_utc())
+    cron._state_host = "peer"
+    for _ in range(PEER_STREAM_KEEP // 2 + 20):
+        if killed:
+            await cron._persist_inflight_open(job, run)
+            await cron._persist_inflight_closed("r")
+        else:
+            await cron._persist_retry_pending(job, 7, _now_utc())
+            await cron._retry_consume_ok("r", 7, quiet=True)
+    real_list = cron.state_backend.list_records
+
+    async def list_records(stream, *args, **kwargs):
+        assert stream != "retries/r"  # too much to read on a slow store
+        return await real_list(stream, *args, **kwargs)
+
+    monkeypatch.setattr(cron.state_backend, "list_records", list_records)
+    cron._state_host, cron._proc_token = host, "next daemon"
+    cron.maybe_launch_job = _count_launcher()[1]
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    assert cron.retry_state["r"].count == 3
+
+
+async def test_retry_of_an_interrupted_run_on_a_slow_store(
+    monkeypatch, stateful_cron
+):
+    # it is on record before the pass that reads the retries
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await cron._reboot_boot_gate(cron.cron_jobs["r"])
+    await _seed_orphan_open(cron, "r", attempt=0)
+    append = cron.state_backend.append_record
+
+    async def slow(stream, *args, **kwargs):
+        if stream == "retries/r":
+            await asyncio.sleep(0.2)
+        return await append(stream, *args, **kwargs)
+
+    monkeypatch.setattr(cron.state_backend, "append_record", slow)
+    cron.maybe_launch_job = _count_launcher()[1]
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    assert "r" in cron.retry_state
+
+
+async def test_rearm_of_a_scheduled_job_that_a_peer_has_settled(
+    stateful_cron,
+):
+    # its retry can move between hosts, so the newest record of all counts
+    cron = await stateful_cron(_RETRY_JOB, extra_state="  topology: shared\n")
+    await cron._persist_retry_pending(cron.cron_jobs["j"], 1, _now_utc())
+    cron._state_host, host = "peer", cron._state_host
+    cron._persist_retry_settled("j", "succeeded", 1)
+    await _drain_state_writes(cron)
+    cron._state_host = host
+    await cron._rehydrate_retries()
+    assert "j" not in cron.retry_state
 
 
 @pytest.mark.parametrize("ran_here", [False, True])

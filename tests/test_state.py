@@ -7964,17 +7964,14 @@ async def test_shutdown_completes_despite_hung_state_write(
 
     monkeypatch.setattr(cron.state_backend, "append_record", hung_append)
 
-    # Shrink run()'s hardcoded flush bound (asyncio.wait(..., timeout=5))
-    # so the test proves "bounded" without idling out the real 5s; every
-    # other asyncio.wait call in flight passes through untouched.
-    real_wait = asyncio.wait
-
-    async def fast_wait(fs, timeout=None, **kwargs):
-        if timeout == 5:
-            timeout = 0.2
-        return await real_wait(fs, timeout=timeout, **kwargs)
-
-    monkeypatch.setattr(asyncio, "wait", fast_wait)
+    # Shrink run()'s hardcoded flush bound (asyncio.timeout(5)) so the test
+    # proves "bounded" without idling out the real 5s.
+    real_timeout = asyncio.timeout
+    monkeypatch.setattr(
+        asyncio,
+        "timeout",
+        lambda delay: real_timeout(0.2 if delay == 5 else delay),
+    )
 
     cron._record_run("j", _info())
     assert len(cron._pending_state_writes) == 1

@@ -5598,7 +5598,9 @@ async def test_shutdown_starts_no_pooled_job_while_a_report_is_sent(
     monkeypatch.setattr(cron, "_prepare_job_api_run", slow_prepare)
     task = run_cron(cron)
     await asyncio.wait_for(preparing.wait(), timeout=5)
-    cron._notify_tasks.add(asyncio.create_task(asyncio.sleep(0.5)))
+    report = asyncio.create_task(asyncio.sleep(0.5))
+    cron._notify_tasks.add(report)
+    report.add_done_callback(cron._notify_tasks.discard)
     cron.signal_shutdown()
     await asyncio.wait_for(task, timeout=10)
     # nothing would watch it, and the next daemon would run it again

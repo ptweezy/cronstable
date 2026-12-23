@@ -188,7 +188,7 @@ def test_keep_alive_runs_again_after_a_kill_and_a_stop(daemon):
     daemon.wait("launching it after the kill", lambda: launched(2))
     # now the job ends while the daemon waits for it
     daemon.request("/shutdown", method="POST")
-    _kill_job(daemon, "svc")
+    kill_pid(daemon.job_pids("svc")[-1])
     daemon.process.wait(timeout=WAIT)
 
     daemon.start()
