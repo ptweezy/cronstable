@@ -155,6 +155,11 @@
 - Mail reports that wait for a name server, for example while it's down, don't
   use up the timeouts of webhook reports, push alerts, and requests to cluster
   peers. They also don't delay the start of jobs.
+- A run doesn't wait for its statsd metrics, so they can't delay its reports
+  and retries, for example while a name server is down. The metrics go out in
+  the background, the start metric first, and `duration` covers only the run.
+  When cronstable stops, it waits up to six seconds for metrics that are
+  still under way.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities

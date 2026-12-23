@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 import weakref
+from collections.abc import Coroutine
 from typing import Any
 
 logger = logging.getLogger("statsd")
@@ -22,6 +23,10 @@ ENDPOINT_MAX_AGE_SECONDS = 60.0
 #: dropped datagram is the normal UDP outcome and a log line per shed
 #: would be the very flood being shed.
 MAX_QUEUED_BYTES = 1 << 20
+
+#: How long the daemon's stop waits for the sends in flight.  A name lookup
+#: takes 5 seconds while the first name server is down.
+FLUSH_TIMEOUT_SECONDS = 6.0
 
 
 class StatsdClientProtocol(asyncio.DatagramProtocol):
@@ -140,9 +145,7 @@ async def _endpoint(host, port, message):
         # retrying. A waiter CANCELLED while the open is still in flight
         # is not a failed open: the shield keeps that task running, so
         # evicting on its behalf would drop a live transport out of the
-        # pool with nothing left holding it to close. (RunningJob._on_stop
-        # joins the spawned job_started emission on a bound, so a slow
-        # open really does get cancelled here.) Evict only what has
+        # pool with nothing left holding it to close. Evict only what has
         # actually finished badly, by the same rule the pool hit above
         # uses.
         if (
@@ -155,32 +158,54 @@ async def _endpoint(host, port, message):
     return transport, mine
 
 
-async def send_to_statsd(host, port, message):
+async def send_to_statsd(host, port, message, after=None):
+    """Send one datagram, behind the one that the task ``after`` sends."""
     transport, already_sent = await _endpoint(host, port, message)
     # Only the emit that OPENED the endpoint gets its datagram sent from
     # connection_made; siblings sharing that open, and every later emit,
     # write through the transport.
     if already_sent:
         return
+    if after is not None:
+        # Not before the open, which both share: if the lookup failed, this
+        # emit would repeat it.
+        await after
     if transport.get_write_buffer_size() > MAX_QUEUED_BYTES:
         return
     transport.sendto(message.encode())
 
 
-def close_endpoints() -> None:
+#: The sends that nothing awaits until :func:`close_endpoints` does.
+_SENDS: set[asyncio.Task] = set()
+
+
+def in_background(send: Coroutine[Any, Any, None]) -> asyncio.Task:
+    """Run ``send`` in a task, because it can wait for a name lookup."""
+    task = asyncio.create_task(send)
+    _SENDS.add(task)
+    task.add_done_callback(_SENDS.discard)
+    return task
+
+
+async def close_endpoints() -> None:
     """Close every pooled endpoint of the running loop (daemon shutdown).
 
-    Safe to call more than once and outside a loop; the next emit reopens
-    whatever it needs.
+    The sends in flight get :data:`FLUSH_TIMEOUT_SECONDS` to finish.  Safe
+    to call more than once; the next emit reopens whatever it needs.
     """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    for task in list(_ENDPOINTS.pop(loop, {}).values()):
-        if not task.done():
-            task.cancel()
-        elif not task.cancelled() and task.exception() is None:
+    if _SENDS:
+        await asyncio.wait(_SENDS, timeout=FLUSH_TIMEOUT_SECONDS)
+    if _SENDS:
+        logger.warning(
+            "Dropped %d statsd datagram(s) still waiting for a name lookup",
+            len(_SENDS),
+        )
+    opens = list(_ENDPOINTS.pop(asyncio.get_running_loop(), {}).values())
+    for task in [*_SENDS, *opens]:
+        task.cancel()
+    await asyncio.gather(*_SENDS, *opens, return_exceptions=True)
+    for task in opens:
+        if not task.cancelled() and task.exception() is None:
             task.result()[0].close()
 
 
@@ -208,7 +233,8 @@ class StatsdJobMetricWriter:
             "{prefix}.start:1|g\n".format(prefix=self.prefix),
         )
 
-    async def job_stopped(self) -> None:
+    async def job_stopped(self, after: asyncio.Task | None = None) -> None:
+        """Send the stop metrics, once ``after`` has sent the start metric."""
         if self.start_time is None:
             return
         duration_seconds = time.perf_counter() - self.start_time
@@ -246,4 +272,4 @@ class StatsdJobMetricWriter:
             message += "{prefix}.memory_limit_exceeded:1|c\n".format(
                 prefix=self.prefix
             )
-        await send_to_statsd(self.host, self.port, message)
+        await send_to_statsd(self.host, self.port, message, after)

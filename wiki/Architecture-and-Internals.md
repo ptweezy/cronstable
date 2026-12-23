@@ -869,8 +869,8 @@ calls `await running_job.start()`, and registers the instance with
    embedded NUL), or `OSError` (a bad `argv[0]` or `cwd`, plus the
    resource-exhaustion and permission cases), the error is logged,
    `self.start_failed = True` is set, and `start()` returns without a process.
-   On success `_on_start()` emits the statsd `job_started` metric
-   (best-effort; `OSError` is caught) and a `StreamReader` task is started for
+   On success a background task emits the statsd `job_started` metric
+   (`_on_start()`, best-effort) and a `StreamReader` task is started for
    each captured stream.
 
    The job's `priority` reaches the spawn through the same two-platform split.
@@ -1243,9 +1243,16 @@ datagrams per run: `job_started` sends the single `.start` line, and
 one datagram. `job_stopped` also early-returns without sending if `start_time`
 is `None` (that is, `job_started` never ran). `send_to_statsd` sends through a
 pooled per-target UDP endpoint (`StatsdClientProtocol`), rebuilt every 60 s or
-after an error. `_on_start` catches `OSError` and `_on_stop` catches any
-`Exception`, and both log a warning so telemetry never crashes the
-scheduler. See [metrics with statsd](Metrics-with-Statsd).
+after an error.
+
+Both sends run in background tasks (`statsd.in_background`), because the first
+send on an endpoint waits for the lookup of the statsd host. `job_stopped` gets
+the `job_started` task and awaits it before it sends, so the start datagram
+goes first. Both tasks catch any `Exception` and log a warning, so telemetry
+never crashes the scheduler. At shutdown, `Cron.run` awaits
+`statsd.close_endpoints()`, which gives the sends in flight up to six seconds,
+cancels the rest, and closes the endpoints. See
+[metrics with statsd](Metrics-with-Statsd).
 
 ## Prometheus metrics
 

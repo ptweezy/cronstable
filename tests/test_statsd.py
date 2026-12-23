@@ -57,7 +57,7 @@ class _SendRecorder:
     def __init__(self):
         self.calls = []
 
-    async def __call__(self, host, port, message):
+    async def __call__(self, host, port, message, after=None):
         self.calls.append((host, port, message))
 
 

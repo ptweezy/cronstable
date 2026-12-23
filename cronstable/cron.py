@@ -3076,9 +3076,10 @@ class Cron:
             logger.info("Stopping http server")
             self._web_held.retain(())
             await self.web_runner.cleanup()
-        # close the pooled statsd UDP endpoints (otherwise reclaimed only
-        # at loop GC, with a ResourceWarning). Safe to call twice.
-        statsd.close_endpoints()
+        # finish the last metrics (bounded), then close the pooled statsd UDP
+        # endpoints (otherwise reclaimed only at loop GC, with a
+        # ResourceWarning). Safe to call twice.
+        await statsd.close_endpoints()
         await push.close_report_connector()
         # and stop the Event Log writer threads: the records were queued
         # during _drain_completions, so this drains what the last completion

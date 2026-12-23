@@ -34,7 +34,7 @@ from typing import (
 )
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from cronstable import limits, platform, push
+from cronstable import limits, platform, push, statsd
 from cronstable.config import (
     DEFAULT_SUCCESS_EXIT_CODES,
     ConfigError,
@@ -291,11 +291,6 @@ MAIL_LOOKUP_THREADS = ThreadPoolExecutor(32, "cronstable-mail")
 LOOKUP_THREADS: ContextVar[ThreadPoolExecutor | None] = ContextVar(
     "LOOKUP_THREADS", default=None
 )
-
-# How long _on_stop waits for the spawned job_started emission (spawned, not
-# awaited, in start(): a stalled statsd send must not hold the daemon-wide
-# spawn gate). A host that misses this window loses the start/stop pair.
-STATSD_START_FLUSH_TIMEOUT = 2.0
 
 
 class _MirrorWriter:
@@ -2378,18 +2373,18 @@ class RunningJob:
             )
         else:
             self.statsd_writer = None
-        # the spawned job_started emission (see start()); _on_stop joins it,
-        # bounded, so job_started still precedes job_stopped on the wire.
+        # the spawned job_started emission (see start()), which the
+        # job_stopped one follows on the wire
         self._start_telemetry: asyncio.Task | None = None
 
     async def _on_start(self) -> None:
         if self.statsd_writer:
-            # statsd is best-effort telemetry; a send failure (e.g. an
-            # unresolvable host) must never propagate out of job launch and
-            # crash the scheduler loop.
+            # best-effort: a failed send, for example to an unresolvable
+            # host, only costs the metric. The statsd machinery can raise
+            # beyond OSError.
             try:
                 await self.statsd_writer.job_started()
-            except OSError:
+            except Exception:  # noqa: BLE001 - telemetry is best-effort
                 logger.warning(
                     "Job %s: failed to send statsd job_started metric",
                     self.config.name,
@@ -2416,49 +2411,20 @@ class RunningJob:
             await self._settle()
         elif self._resource_monitor is not None:
             await self._stop_monitor()
-        task = self._start_telemetry
-        self._start_telemetry = None
-        if task is not None and task.done():
-            # retrieve the outcome anyway, or an exception that escaped
-            # _on_start's OSError net surfaces at GC time as "Task
-            # exception was never retrieved". Cancelled tasks carry no
-            # outcome to retrieve.
-            if not task.cancelled() and task.exception() is not None:
-                logger.warning(
-                    "Job %s: failed to send statsd job_started metric",
-                    self.config.name,
-                    exc_info=task.exception(),
-                )
-        elif task is not None:
-            # bounded join so the start datagram still precedes the stop
-            # one; see STATSD_START_FLUSH_TIMEOUT.
-            try:
-                await asyncio.wait_for(task, STATSD_START_FLUSH_TIMEOUT)
-            except TimeoutError:
-                # the documented "host that misses this window" case: the
-                # open is still in flight and stays pooled, nothing to say
-                pass
-            except Exception as ex:  # noqa: BLE001 - best-effort telemetry
-                # same failure as the done branch above, so log it the same
-                # way: which arm runs is pure timing, and swallowing here
-                # made an identical fault diagnosable or invisible by race.
-                logger.warning(
-                    "Job %s: failed to send statsd job_started metric",
-                    self.config.name,
-                    exc_info=ex,
-                )
         if self.statsd_writer:
-            # best-effort: the statsd machinery can raise beyond OSError,
-            # and a telemetry failure must never break the completion
-            # accounting every run funnels through here.
-            try:
-                await self.statsd_writer.job_stopped()
-            except Exception:  # noqa: BLE001 - telemetry is best-effort
-                logger.warning(
-                    "Job %s: failed to send statsd job_stopped metric",
-                    self.config.name,
-                    exc_info=True,
-                )
+            # Not awaited: the run would count as running, and its reports
+            # and retries would wait, for as long as a name lookup takes.
+            statsd.in_background(self._send_stop_metrics(self.statsd_writer))
+
+    async def _send_stop_metrics(self, writer: StatsdJobMetricWriter) -> None:
+        try:
+            await writer.job_stopped(self._start_telemetry)
+        except Exception:  # noqa: BLE001 - telemetry is best-effort
+            logger.warning(
+                "Job %s: failed to send statsd job_stopped metric",
+                self.config.name,
+                exc_info=True,
+            )
 
     async def start(self) -> None:
         if self.proc is not None:
@@ -2587,10 +2553,9 @@ class RunningJob:
 
         # Spawned, not awaited: every launch path holds the daemon-wide
         # spawn gate around start(), and a stalled statsd send would hold
-        # a gate permit for the whole stall.  _on_stop joins the task
-        # (bounded) so the start/stop pair still orders on the wire.
+        # a gate permit for the whole stall.
         if self.statsd_writer:
-            self._start_telemetry = asyncio.create_task(self._on_start())
+            self._start_telemetry = statsd.in_background(self._on_start())
 
         if config.monitorResources and self.proc.pid is not None:
             # Best-effort: if psutil cannot attach the monitor stays inert
