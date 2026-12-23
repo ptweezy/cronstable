@@ -130,6 +130,34 @@
   upgrade is still the earlier version, so upgrade while no workflow runs.
 - When cronstable stops, a job that waits in a pool doesn't start. It keeps
   its place in the pool for the next start.
+- With a `state:` section, a process that an `@reboot` job with
+  `maximumRetries: -1` supervises starts again when the daemon restarts,
+  after a normal stop and after a `SIGKILL`, unless it ended with exit code
+  `0`. The packaged systemd unit sends a `SIGKILL` after 90 seconds, because
+  the daemon waits for the process. On a shared state store, each host
+  starts its own copy again. With leader election, the job needs
+  `clusterPolicy: EveryNode`.
+- The daemon that you stop for the upgrade is still the earlier version, and
+  a normal stop of it can leave such a process down. To supervise the
+  process again, change a setting of the job, such as `maximumDelay`, and
+  restart cronstable. If you start the job by hand instead, cronstable
+  doesn't restart the process when it ends.
+- When cronstable stops while a job's `onFailure` report goes out or while a
+  retry starts, the job keeps the retry for the next start, and no
+  `onPermanentFailure` report goes out. This needs a `state:` section.
+- With `onMissed: run-all`, catch-up counts every run that a job missed
+  before the daemon started, even if the job runs again before the count.
+  With `run-once`, any run after the start, such as a retry, counts as the
+  late run. A scheduled run that waits in a pool when cronstable stops runs
+  once after the next start. If a job's last catch-up run succeeds while
+  cronstable stops, the next start doesn't repeat it.
+- When cronstable stops while it starts a job with
+  `concurrencyScope: cluster`, it gives the job's cluster-wide slot back at
+  once. The next daemon can then start a run that it owes, such as a missed
+  run or a retry.
+- If the state store refuses to record the end of a pooled job or a workflow
+  task, a daemon that stops tries once more before it exits. The next daemon
+  then doesn't run the job again or fail the task.
 - A webhook report doesn't follow a redirect, and the log shows an error. If
   `webhook.url` names an address that only redirects, for example from `http`
   to `https` or to the same path with a slash at the end, set it to the final
