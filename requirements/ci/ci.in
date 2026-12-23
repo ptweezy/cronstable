@@ -1,0 +1,5 @@
+# Workflow steps name the tools they need, and ci.txt supplies the versions and
+# hashes.
+packaging
+pytest
+strictyaml

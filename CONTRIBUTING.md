@@ -236,6 +236,12 @@ optional dependency's minimum version, and `uvloop.txt` also holds its cap
 from `pyproject.toml`. The binary build jobs choose which of them each
 platform installs.
 
+`requirements/ci/ci.txt` pins the packages that the `preflight`,
+`sign-windows`, and `winget` jobs and the image refresh's `prepare` job install
+with pip, and lists their hashes. uv generates it from `ci.in`, and Dependabot
+updates it. To add a package, list it in `ci.in`, and then run the command at
+the top of `ci.txt` from that directory.
+
 CI also tests the free-threaded builds, Python 3.14t and 3.15t. With one of
 them installed, run `tox -e py314t-posix` or `tox -e py315t-posix`.
 

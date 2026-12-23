@@ -52,6 +52,17 @@ updates:
       python:
         patterns: ["*"]
 
+  # The tools in ci.in and the packages that they bring in.
+  - package-ecosystem: uv
+    directory: "/requirements/ci"
+    allow:
+      - dependency-type: all
+    schedule:
+      interval: weekly
+    groups:
+      ci-tools:
+        patterns: ["*"]
+
   # scripts/generate_build_files.py writes /Dockerfile and docker/Dockerfile.*
   # and keeps the digest on each FROM line, so a digest bump there needs no
   # other edit. A tag bump also needs the new tag in docker/images.toml. A uv
