@@ -9,7 +9,7 @@ relay never sees plaintext, so a self-hosted daemon can use a shared
 relay without trusting it with job names, log lines or hostnames.  See
 wiki/Push-Notifications.md and docs/relay-protocol.md.
 
-Three pieces live here:
+Four pieces live here:
 
 - sealing and payload sizing (:func:`seal_to_device`,
   :func:`build_payload`, :func:`fit_payload`), bounded so the relay's
@@ -23,7 +23,9 @@ Three pieces live here:
   web handlers, published through :func:`set_service` /
   :func:`get_service` (reporters are stateless singletons, so they
   reach the daemon's service through this module seam, the same way
-  the loop reaches the daemon's config).
+  the loop reaches the daemon's config);
+- :func:`report_connector`: the connections of push alerts and webhook
+  reports.
 
 Both crypto libraries ride the ``push`` extra
 (``pip install "cronstable[push]"``): PyNaCl seals X25519 on every
@@ -55,12 +57,11 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 if TYPE_CHECKING:
-    # aiohttp is the relay client, and nothing else here touches it.  Importing
-    # it at module scope taxed every daemon start (cron.py imports this module
-    # unconditionally) with ~144 ms and ~14 MB of RSS for a reporter that only
-    # a paired deployment ever uses, so the real import lives at the two send
-    # sites and this block exists only to resolve the ClientSession annotation
-    # under the type checker.
+    # aiohttp is the client of push alerts and webhook reports.  Importing it
+    # at module scope taxed every daemon start (cron.py imports this module
+    # unconditionally) with ~144 ms and ~14 MB of RSS, so each function that
+    # needs it imports it, and this block exists only to resolve the
+    # ClientSession annotation under the type checker.
     import aiohttp
 
 try:
@@ -1569,10 +1570,10 @@ class PushService:
 
     Interactive paths (the ``/push/devices`` handlers) await the store
     directly so a pairing either durably happened or the caller gets an
-    error.  The reporting path reads only the in-memory mirror,
-    refreshed at most every :data:`REGISTRY_REFRESH_SECONDS`, so a slow
-    or absent store can delay a *new* pairing taking effect but can
-    never stall a report fan-out.
+    error.  The reporting path uses the in-memory mirror.  An alert
+    refreshes it first if it's older than :data:`REGISTRY_REFRESH_SECONDS`,
+    and after :meth:`start`.  A slow or absent store can hold an alert up
+    for :data:`STORE_OP_TIMEOUT`, and then the mirror serves as it is.
     """
 
     def __init__(

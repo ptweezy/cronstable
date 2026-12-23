@@ -96,8 +96,8 @@
   its run, on the devices as through every other reporter.
 - If the push device registry can't be read after you edit `push:` or
   `state:`, alerts go to the devices that the daemon already knew.
-- A device that you pair or remove while an edit of `push:` takes effect
-  counts from the next alert on.
+- The first alert after an edit of `push:` reads the device registry again, so
+  it counts a device that you paired or removed during the edit.
 - A damaged record in the push device registry affects only its own device.
   A field that holds a value of the wrong type reads as empty, or as text for
   a number in `id`, and the other devices stay listed and get their alerts.

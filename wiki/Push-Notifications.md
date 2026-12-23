@@ -156,7 +156,7 @@ and under `notify.report`:
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `relay.url` | str (required) | none | The relay endpoint the daemon POSTs alerts to. Must be an http(s) URL. The daemon never posts ciphertext anywhere the config did not spell out, so a redirect counts as a failed delivery. Give the relay's final address. |
-| `relay.timeout` | float (Opt) | `10` | Total timeout in seconds for each relay request. Must be greater than 0. Device POSTs go out together, so this is also the most that a whole fan-out adds to a report, whatever the fleet size. A relay that asks for a shorter alert can double it. |
+| `relay.timeout` | float (Opt) | `10` | Total timeout in seconds for each relay request. Must be greater than 0. Device POSTs go out together, so this is also the most that a whole fan-out adds to a report, whatever the fleet size. A relay that asks for a shorter alert can double it. An alert that reads the device registry first waits up to 10 more seconds for the read. |
 | `devicesFile` | str (Opt) | unset | Path of a local JSON file holding the paired-device registry. Required when no `state:` section is configured. When set, the daemon uses it even with a `state:` section. |
 | `allowUnauthenticated` | bool (Opt) | `false` | Serve the `/push/devices` pairing endpoints on a routable (non-loopback, non-socket) listener even with no `web.authToken`. The default fails closed: with no token the web app has no auth middleware at all, so a `push:` section alongside a routable listener raises a `ConfigError` at load. An `https://` listener with `web.tls.clientCa` set is exempt without this flag (mutual TLS authenticates the caller). Plain `https://` is not exempt. Set true only when the endpoints are protected by other means (an mTLS-terminating proxy, a network policy). |
 
@@ -389,10 +389,11 @@ relay, created on first use. Every node sharing a registry derives the same
 coalescing hash for the same alert to the same device, and the relay never
 sees the salt itself.
 
-The reporting path reads an in-memory mirror of the registry, refreshed at
-most every 60 seconds, so a slow or briefly unavailable store can never
-stall a report fan-out. A pairing made on another node becomes effective
-within that window. The daemon remembers a failed read for about 5 seconds,
+The reporting path uses an in-memory mirror of the registry. An alert reads
+the registry again if the mirror is older than 60 seconds, and after a start
+or an edit of `push:`. It waits up to 10 seconds for the read and then goes to
+the devices in the mirror. A pairing made on another node becomes effective
+within 60 seconds. The daemon remembers a failed read for about 5 seconds,
 so a burst of alerts against an unreachable store costs one attempt between
 them rather than one each. The pairing endpoints always read and write the
 store directly.
