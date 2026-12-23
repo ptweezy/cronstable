@@ -61,10 +61,9 @@ deployments pair through the in-app scanner or the copyable JSON instead.
 ## Inbound request
 
 The daemon sends one HTTP POST per (alert, device) to `push.relay.url`, with
-a JSON body. It issues the POSTs for one alert concurrently, so a relay sees
-a burst of up to one request per paired device (at most 100 connections per
-alert, the client's connector limit). Size admission control for concurrent
-bursts.
+a JSON body. It issues the POSTs for one alert concurrently, each on its own
+connection, so a relay sees a burst of one request per paired device. Size
+admission control for concurrent bursts.
 
 ```json
 {

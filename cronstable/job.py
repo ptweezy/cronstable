@@ -1367,28 +1367,6 @@ async def _start_of_page(resp: Any, url: str) -> str:
     return text[:1024]
 
 
-@lru_cache(maxsize=1)
-def _webhook_connector(_loop: asyncio.AbstractEventLoop) -> Any:
-    """The connector that a loop's webhook reports share, for one name lookup.
-
-    uvloop runs two lookups at a time, so with one per report, a slow name
-    server could use up the timeout of every report in a burst.
-    """
-    import aiohttp
-
-    # Through a connection that stays open after the report, the receiver
-    # could fill the daemon's memory.  With aiohttp's limit of 100
-    # connections, receivers that hang could hold up every other report.
-    return aiohttp.TCPConnector(force_close=True, limit=0)
-
-
-async def close_webhook_connector() -> None:
-    """Cancel a name lookup that outlived its report (daemon shutdown)."""
-    if _webhook_connector.cache_info().currsize:
-        await _webhook_connector(asyncio.get_running_loop()).close()
-        _webhook_connector.cache_clear()
-
-
 class WebhookReporter(Reporter):
     async def report(
         self, success: bool, job: "RunningJob", config: dict[str, Any]
@@ -1425,7 +1403,7 @@ class WebhookReporter(Reporter):
         data = body.encode("utf-8")
         async with aiohttp.ClientSession(
             timeout=timeout,
-            connector=_webhook_connector(asyncio.get_running_loop()),
+            connector=push.report_connector(asyncio.get_running_loop()),
             connector_owner=False,
         ) as session:
             try:

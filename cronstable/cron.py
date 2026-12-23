@@ -133,7 +133,6 @@ from cronstable.job import (
     RunningJob,
     SlaBreachContext,
     close_event_log_writers,
-    close_webhook_connector,
     report_config_enabled,
     report_event,
     report_hostname,
@@ -3080,7 +3079,7 @@ class Cron:
         # close the pooled statsd UDP endpoints (otherwise reclaimed only
         # at loop GC, with a ResourceWarning). Safe to call twice.
         statsd.close_endpoints()
-        await close_webhook_connector()
+        await push.close_report_connector()
         # and stop the Event Log writer threads: the records were queued
         # during _drain_completions, so this drains what the last completion
         # left and stops the threads. Bounded, so a wedged EventLog service

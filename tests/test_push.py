@@ -33,6 +33,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Optional
 
+import aiohttp
 import pytest
 from aiohttp import web
 
@@ -2269,19 +2270,40 @@ async def test_send_refits_to_a_relay_enforcing_the_floor_cap(
 
 
 @requires_pynacl
-async def test_the_relay_cannot_link_two_requests(tmp_path):
-    # The re-fitted post is a second request on the alert's session.
+async def test_requests_to_the_relay_share_only_a_name_lookup(
+    tmp_path, monkeypatch
+):
+    # A shared cookie or connection would link two devices.  The re-fitted
+    # post is a second request on an alert's session.
+    loop = asyncio.get_running_loop()
+    lookup = loop.getaddrinfo
+    names = []
+
+    async def getaddrinfo(host, *args, **kwargs):
+        names.append(host)
+        return await lookup(host, *args, **kwargs)
+
+    # with aiodns installed, the default resolver doesn't ask the loop
+    monkeypatch.setattr(
+        "aiohttp.connector.DefaultResolver", aiohttp.ThreadedResolver
+    )
     _, public_b64 = _device_keypair()
     async with _LinkingRelayServer() as relay:
         # aiohttp's default cookie jar ignores a host that is an IP address.
         url = relay.url.replace("127.0.0.1", "localhost")
         service, _ = await _paired_service(tmp_path, url, public_b64)
-        await service._send_payload(
-            _alert_over_the_floor(), priority="time-sensitive"
+        monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+        await asyncio.gather(
+            *(
+                service._send_payload(
+                    _alert_over_the_floor(), priority="time-sensitive"
+                )
+                for _ in range(2)
+            )
         )
-    assert relay.cookies == [{}, {}]
-    first, second = relay.connections
-    assert first is not second
+    assert relay.cookies == [{}] * 4
+    assert len({id(connection) for connection in relay.connections}) == 4
+    assert names == ["localhost"]
 
 
 @requires_pynacl

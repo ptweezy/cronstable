@@ -49,6 +49,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -2019,10 +2020,11 @@ class PushService:
         async with aiohttp.ClientSession(
             timeout=timeout,
             # The requests of one alert share this session.  A cookie that
-            # the relay set on one of them, or a connection that it kept
-            # open, would come back with another and link the devices.
+            # the relay set on one of them would come back with another and
+            # link the devices.
             cookie_jar=aiohttp.DummyCookieJar(),
-            connector=aiohttp.TCPConnector(force_close=True),
+            connector=report_connector(asyncio.get_running_loop()),
+            connector_owner=False,
         ) as session:
             # All devices at once, not one after another.  The POSTs are
             # independent, and serially a relay that black-holes packets
@@ -2237,3 +2239,26 @@ def get_service() -> PushService | None:
 def set_service(service: PushService | None) -> None:
     global _service
     _service = service
+
+
+@lru_cache(maxsize=1)
+def report_connector(_loop: asyncio.AbstractEventLoop) -> Any:
+    """The connector of a loop's webhook reports and push alerts.
+
+    They share its name lookups.  With one per report, a slow name server
+    could use up the timeout of every report in a burst.
+    """
+    import aiohttp
+
+    # Each request closes its connection.  Through one that stays open, a
+    # webhook's receiver could fill the daemon's memory, and the relay could
+    # link the devices.  With aiohttp's limit of 100 connections, receivers
+    # that hang could hold up every other report.
+    return aiohttp.TCPConnector(force_close=True, limit=0)
+
+
+async def close_report_connector() -> None:
+    """Cancel a name lookup that outlived its report (daemon shutdown)."""
+    if report_connector.cache_info().currsize:
+        await report_connector(asyncio.get_running_loop()).close()
+        report_connector.cache_clear()

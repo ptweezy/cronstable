@@ -21,6 +21,7 @@ from sentry_sdk.utils import Dsn
 import cronstable.config
 import cronstable.job
 import cronstable.platform
+import cronstable.push
 import cronstable.statsd
 from cronstable import limits
 from cronstable.limits import Capability, LimitsRecord
@@ -1574,7 +1575,7 @@ async def test_webhook_reports_share_one_name_lookup(monkeypatch):
         await asyncio.gather(*(report(False, job, config) for _ in range(3)))
     assert len(server.requests) == 3
     assert names == ["hooks.test"]
-    assert cronstable.job._webhook_connector(loop).limit == 0
+    assert cronstable.push.report_connector(loop).limit == 0
 
 
 def test_template_vars_key_sets_stay_in_step():
