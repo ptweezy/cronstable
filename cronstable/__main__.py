@@ -876,7 +876,15 @@ def _separate_name_lookups(loop) -> None:
         lookup = functools.partial(socket.getaddrinfo, *args, **kwargs)
         return await loop.run_in_executor(threads, lookup)
 
+    async def getnameinfo(sockaddr, flags=0):
+        # aiohttp calls it for each link-local IPv6 address.
+        threads = LOOKUP_THREADS.get() or usual
+        return await loop.run_in_executor(
+            threads, socket.getnameinfo, sockaddr, flags
+        )
+
     loop.getaddrinfo = getaddrinfo
+    loop.getnameinfo = getnameinfo
 
 
 def _flush_stdout() -> None:

@@ -282,7 +282,7 @@ Per-run caps in a container need these:
 - A private cgroup namespace, which Docker and Podman use by default on cgroup v2 hosts, or a container cgroup that the runtime delegated through systemd, as runc's systemd cgroup driver does. A privileged Kubernetes pod shares the host's cgroup namespace, so it gets caps only in the second case; check `limits` on [`GET /node`](HTTP-API#get-node) (see [Resource limits in a container](Production-Deployment#resource-limits-in-a-container)).
 - A writable cgroup mount. Docker mounts `/sys/fs/cgroup` read-only by default; `--security-opt writable-cgroups=true` (Docker Engine 28.0 and later) or `--privileged` makes it writable. Kubernetes pods also get a read-only mount by default.
 
-The published images (`ghcr.io/ptweezy/cronstable` and `docker.io/ptweezy/cronstable`) run as uid 65534, and a default container has the read-only mount, so caps do not apply there: capped jobs run uncapped, and the daemon logs the warning once at startup. To bound resources there, set the container's own limits, such as `docker run --cpus --memory --pids-limit` or a pod's `resources.limits`. Those cover the daemon and all of its jobs together.
+The published images (`ghcr.io/ptweezy/cronstable` and `docker.io/ptweezy/cronstable`) run as uid 65534, and a default container has the read-only mount, so caps do not apply there: capped jobs run uncapped, and the daemon logs the warning once at startup. To bound resources there, set the container's own limits, such as `docker run --cpus --memory --pids-limit` or a pod's `resources.limits`. Those cover the daemon and all of its jobs together. The daemon itself can use about 130 threads, and each one counts toward `--pids-limit`.
 
 ### The cgroup layout
 

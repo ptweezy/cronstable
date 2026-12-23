@@ -182,7 +182,9 @@
   reports do, so a slow name server doesn't use up the timeout of each alert.
 - Mail reports that wait for a name server, for example while it's down, don't
   use up the timeouts of webhook reports, push alerts, and requests to cluster
-  peers. They also don't delay the start of jobs.
+  peers, and they don't delay other jobs. With uvloop, all jobs wait if the
+  daemon opens a listener in that time, for example after an edit of
+  `web.listen`. A retry waits for the reports of the failed run.
 - A run doesn't wait for its statsd metrics, for example while a name server
   is down. The metrics go out in the background, the start metric first, and
   `duration` covers only the run. When cronstable stops, it waits for the

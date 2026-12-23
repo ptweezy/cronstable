@@ -5131,7 +5131,7 @@ def smtp_client_name(monkeypatch):
     [
         # A dotted hostname goes out as is, without a lookup.
         ("client.example.test", "client.example.test", []),
-        # aiosmtplib looks up a hostname without a dot, which can qualify it.
+        # The reporter looks up one without a dot, which can qualify it.
         ("client", "client.example.test", [""]),
     ],
 )
@@ -5196,7 +5196,10 @@ def test_mail_reports_hold_up_no_other_lookup_or_thread(monkeypatch, own_name):
                 for _ in range(threads):
                     blocked.append(loop.run_in_executor(None, answer.wait))
                 found = await loop.getaddrinfo("hooks.test", 80)
+                numeric = socket.NI_NUMERICHOST | socket.NI_NUMERICSERV
+                name = await loop.getnameinfo(("127.0.0.1", 80), numeric)
             assert found == ["hooks.test"]
+            assert name == ("127.0.0.1", "80")
         finally:
             answer.set()
             await asyncio.gather(*blocked, return_exceptions=True)

@@ -114,9 +114,11 @@ daemon that runs as root always uses stock asyncio, because uvloop can't start
 a job that sets `user` there. Windows uses the Proactor loop. POSIX also wires
 `SIGHUP` to an immediate reload.
 `_run_daemon` also installs an explicitly sized,
-named default thread pool (see `executor_workers()`). Name lookups run in other
-threads. Mail reports have separate ones, because each report makes its own
-lookups, which can take long while a name server is down.
+named default thread pool (see `executor_workers()`). Most name lookups run in
+other threads. Mail reports have separate ones, because each report makes its
+own lookups, which can take long while a name server is down. With uvloop, the
+lookups for mail servers, statsd hosts, and listeners run in uvloop's own
+threads, two at a time.
 
 `main_loop` parses arguments (`-c/--config`, `-l/--log-level`,
 `-v/--validate-config`, `--version`). The two pure config questions answer
