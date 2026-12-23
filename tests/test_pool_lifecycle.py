@@ -234,8 +234,10 @@ async def test_interrupted_boot_run_of_a_pool(
 ):
     # until its queue deadline, the queue starts the run again
     cron = await make(dag_cron, monkeypatch)
+    job = cron.cron_jobs["one"]
+    monkeypatch.setitem(job.onFailure["retry"], "maximumRetries", -1)
     state = cron.retry_state["one"] = JobRetryState(1, 1, 1)
-    key = (await cron._pools.enqueue_job(cron.cron_jobs["one"]))["id"]
+    key = (await cron._pools.enqueue_job(job))["id"]
     del cron.retry_state["one"]
 
     def run(body):

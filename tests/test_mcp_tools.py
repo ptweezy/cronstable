@@ -857,6 +857,8 @@ async def test_run_job_disabled_surfaces_api_action_error():
 
 
 class _FakeRunning:
+    config = types.SimpleNamespace(name="hello")
+
     def __init__(self, ended=False):
         self.cancelled = False
         self.ended = ended

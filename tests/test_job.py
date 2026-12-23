@@ -1838,6 +1838,103 @@ jobs:
     assert args == expected_args
 
 
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX process groups")
+@pytest.mark.parametrize(
+    "code, own_session, fails_when, left",
+    [
+        # the next daemon can ask for the process group
+        (0, False, "always: false", None),
+        (3, False, "nonzeroReturn: false", None),
+        (0, True, "always: false", True),
+        (3, False, "always: false", False),
+        (0, False, "always: true", False),
+    ],
+)
+async def test_command_that_ends_before_its_output(
+    monkeypatch, tmp_path, code, own_session, fails_when, left
+):
+    child = tmp_path / "child"
+    script = (
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen(['sleep', '60'], "
+        f"start_new_session={own_session}); "
+        f"pathlib.Path({str(child)!r}).write_text(str(p.pid)); "
+        f"sys.exit({code})"
+    )
+    job = _running_job(
+        "jobs:\n  - name: test\n"
+        + yaml_command([PYTHON, "-c", script])
+        + '\n    schedule: "* * * * *"\n'
+        + f"    failsWhen:\n      {fails_when}\n"
+    )
+    asked, reported = [], []
+    group_exists = cronstable.platform.process_group_exists
+
+    def ask(pid):
+        asked.append(pid)
+        return group_exists(pid)
+
+    monkeypatch.setattr(cronstable.platform, "process_group_exists", ask)
+    job.on_left_process = reported.append
+    await job.start()
+    try:
+        await _wait_until(lambda: asked or reported, tries=6000)
+        assert job.left_process is left
+        assert reported == ([] if left is None else [job])
+    finally:
+        os.kill(int(child.read_text()), signal.SIGKILL)
+        await job.wait()
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX process groups")
+async def test_command_that_ends_before_the_watch():
+    job = _running_job(
+        "jobs:\n  - name: test\n    command: 'sleep 60 & exit 3'\n"
+        "    schedule: '* * * * *'\n"
+    )
+    reported = []
+    await job.start()
+    try:
+        await _wait_until(lambda: job.proc.returncode is not None, tries=6000)
+        job._watch_exit(reported.append)
+        await _wait_until(lambda: reported)
+    finally:
+        os.killpg(job.proc.pid, signal.SIGKILL)
+        await job.wait()
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX process groups")
+@pytest.mark.parametrize("looks, left", [(3, True), (8, None)])
+async def test_process_that_leaves_the_group_later(monkeypatch, looks, left):
+    # the daemon looks for it for a minute
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    monkeypatch.setattr(
+        loop,
+        "call_later",
+        lambda delay, *args, **kw: call_later(min(delay, 0.01), *args, **kw),
+    )
+    answers = [False] + [True] * (looks - 1)
+    monkeypatch.setattr(
+        cronstable.platform, "process_group_exists", lambda _: answers.pop()
+    )
+    job = _running_job(
+        "jobs:\n  - name: test\n"
+        + yaml_command(["sh", "-c", "sleep 60 &"])
+        + '\n    schedule: "* * * * *"\n'
+    )
+    reported = []
+    job.on_left_process = reported.append
+    await job.start()
+    try:
+        await _wait_until(lambda: reported or len(answers) == 1, tries=3000)
+        await asyncio.sleep(0.1)
+        assert job.left_process is left
+    finally:
+        os.killpg(job.proc.pid, signal.SIGKILL)
+        await job.wait()
+
+
 async def test_capture_pipes_do_not_buffer_a_whole_maxlinelength():
     # The pipe's `limit` is asyncio's flow-control watermark, not a line cap:
     # asyncio pauses the child once twice that much output sits unread. It

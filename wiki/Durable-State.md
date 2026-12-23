@@ -482,7 +482,7 @@ instead of a silent gap:
 
 * **Open and closed records.** When a run starts and the job has no live
   instance on the node, an `open` record that names the run (host, a
-  per-process token, pid, start instant, job digest, retry attempt) lands in
+  per-process token, pid, OS boot, start, job digest, retry attempt) lands in
   the job's `inflight/<job>` stream. While a run of the job on the node is
   still to be recorded, the node's newest record is an `open` record that names
   one of those runs. When the daemon records the run that the record names and
@@ -491,9 +491,12 @@ instead of a silent gap:
   run's pid and the instant it started. A `closed` record follows the last
   run. After a crash, the reconciled row therefore names a run that has no
   row of its own. This is on for every job whenever `state` is configured,
-  with no per-job option. On a request-billed mount the cost is up to two
-  extra fire-and-forget writes (plus a prune) per run: at most one `open`
-  record when a run starts, and at most one record when a run is recorded.
+  with no per-job option. On a request-billed mount the cost is a few extra
+  fire-and-forget writes (plus prunes) per run: at most one `open` record when
+  a run starts, and at most one record when a run is recorded. Each request to
+  cancel a run adds an `open` record without a retry attempt. A
+  [supervised](#restart-surviving-retries) command that ends while a process
+  that it started keeps the output open can add one too.
 * **Same-host reconciliation at rehydration.** Once per backend start (after
   the ledger warm, before the retry re-arm), an `open` record from *this
   host* whose writing process is gone is closed (reason `reconciled-crash`)
@@ -508,23 +511,43 @@ instead of a silent gap:
   The pid guard checks identity, not bare existence. It compares the start
   time of the process that holds the recorded pid with the record's
   `startedAt` plus 60 seconds: a process that started later is a recycled
-  pid, not that run, and the record is closed like any other crash. A process
-  that started after the daemon is a recycled pid too: a restarted container
-  hands out the same pids again. An `open` record written when a run starts
+  pid, not that run, and the record is closed like any other crash. A clock
+  that was set forward gives the same picture, so no retry follows. On Linux,
+  a pid is recycled for certain if the machine has rebooted since the run
+  started, or if the process started after the daemon: start times keep their
+  order when the clock changes, and a restarted container hands out the same
+  pids again. An `open` record written when a run starts
   carries the instant it is written as `startedAt`. One written when the
   daemon records the run that the previous record named carries the instant
   the run that it names started.
 
-* **An interrupted boot run is retried.** The
+* **An interrupted run of a supervised process is retried.** The
   [boot marker](#reboot-once-per-os-boot) keeps an `@reboot` job from
-  starting twice during one OS boot. Same-host reconciliation therefore
-  counts the job's interrupted run as a failed attempt. If the job has
-  [`onFailure.retry`](Failure-Detection-and-Retries#retries-onfailureretry),
-  its next retry is saved and is due at once. With `concurrencyScope: cluster`,
-  the retry is due after `slotTtlSeconds`, when the slot of the crashed daemon
-  is free. A manual start that carries no retry state isn't retried, as when it
-  fails. The run of a [pooled](Resource-Pools) job starts again from its queue
-  entry instead, unless its queue deadline has passed.
+  starting twice during one OS boot. For a job with
+  [`maximumRetries: -1`](Failure-Detection-and-Retries#restart-a-long-running-process),
+  same-host reconciliation therefore counts the interrupted run as a failed
+  attempt and saves the next retry. The delay of the retry counts from the start
+  of the run: a process that ran for longer starts at once, and one that takes
+  the daemon down each time backs off. With `concurrencyScope: cluster`, the
+  retry waits for at least `slotTtlSeconds`, until the slot of the crashed
+  daemon is free. The run of a [pooled](Resource-Pools) job starts again from
+  its queue entry instead, unless its queue deadline has passed.
+
+  A process that the command started can outlive the command and the daemon,
+  such as a server that a start script leaves behind. While a process of the
+  command's process group runs, the daemon logs a warning, starts nothing, and
+  leaves the record open for its next start. If the crashed daemon saw the
+  command fail, the retry follows in any case. No retry follows a command that
+  succeeded and left a process that holds the output open outside its process
+  group, or any such process on Windows, because the daemon can't find that
+  process again. If the daemon crashes before it notices such a process, which
+  can take about 10 seconds, or if the group's last process ends or leaves it
+  more than a minute after the end of the command, a retry can start a second
+  copy.
+
+  No retry follows a manual start that carries no retry state, or a canceled
+  run. The interrupted run of an `@reboot` job without `maximumRetries: -1`
+  isn't repeated either, because it can have finished after the crash.
 * **Cross-host reconciliation on a slot takeover.** For a
   [`concurrencyScope: cluster`](Clustering-and-Leader-Election) job, the node
   that wins the job's slot lease fresh also closes a foreign holder's
@@ -634,7 +657,9 @@ option:
 
 * **Arming persists a `pending` record** (stream `retries/<job>`) carrying
   the attempt number, the **absolute** `notBefore` deadline, and the job's
-  per-job config digest.
+  per-job config digest. For an `@reboot` job with `maximumRetries: -1`, the
+  daemon saves the record before the failure report goes out, too, so a crash
+  during the report doesn't lose the retry.
 * **Record-before-run:** immediately before a retry launches, the record is
   settled (`launched`), so a crash right after the launch does not replay it.
   A pending retry is also settled when the job succeeds, a fresh scheduled run
@@ -800,9 +825,12 @@ and every `@reboot` job runs again. With `state` configured, a standalone
   one-shot is still running. The remembered pid is pinned to its process
   start time, so a pid the OS recycled never counts as the survivor. The skip
   leaves the marker stream exactly as it was, and the daemon doesn't watch the
-  survivor. If it dies, the next daemon start decides, erring at-least-once:
-  the job runs again when no marker covers this boot, or as a
+  survivor. If it dies, the next daemon start decides. A supervised process
+  starts again as a
   [retry of the interrupted run](#in-flight-runs-and-crash-reconciliation).
+  Any other job runs again only when no marker covers this boot. The queue of a
+  [pool](Resource-Pools) checks for no survivor: it starts an interrupted run
+  again about 30 seconds after the crash, unless its queue deadline has passed.
 * **Store trouble follows the policy.** When the marker cannot be read or
   written, the daemon runs the job anyway under the default `degrade`
   (at-least-once, exactly the stateless behavior). Under

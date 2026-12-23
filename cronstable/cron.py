@@ -2633,10 +2633,13 @@ class Cron:
         # only copy, whatever the boot marker says (the marker can be
         # missing when the boot instant was unknowable while the process
         # is plainly there). The start time (None when unreadable) pins
-        # the pid's identity so a recycled pid never counts. Declared
-        # above the config load and pruned in _apply_reload with the
-        # other per-job maps.
+        # the pid's identity so a recycled pid never counts. It is 0.0 if
+        # only the run's process group is left. Declared above the config
+        # load and pruned in _apply_reload with the other per-job maps.
         self._boot_survivors: dict[str, tuple[int, float | None]] = {}
+        # jobs whose last run had no supplied values: if that run survived,
+        # it stands in for a saved retry
+        self._retry_stand_ins: set[str] = set()
         self.config_arg = config_arg
         if config_arg is not None:
             self.update_config()
@@ -3541,6 +3544,7 @@ class Cron:
         # a removed job's survivor entry must not outlive its job (and a
         # re-added name must not inherit a stale pid).
         self._boot_survivors = _kept(self._boot_survivors, keep)
+        self._retry_stand_ins &= keep
         # the job set itself changed: the shared /jobs product is stale
         self._bust_response_memos()
         # Pause state survives a job-config edit (deliberately no digest
@@ -5393,6 +5397,7 @@ class Cron:
             # mark before cancelling so the reaper records this as a deliberate
             # "cancelled" run rather than a job failure (no report, no retry).
             runjob.cancelled = True
+            self._renew_inflight(runjob)
         # cancel instances concurrently: a job with several running instances
         # then costs at most one killTimeout, not one per instance.
         await asyncio.gather(*(rj.cancel() for rj in running))
@@ -11538,7 +11543,8 @@ class Cron:
         pid must still exist AND still carry the start time captured when
         it was recorded, so a pid the OS recycled (this consult can come
         long after boot, such as when a pause lifts or a deferred launch
-        runs) never counts. A dead or recycled survivor is forgotten,
+        runs) never counts. Where only the process group was left, that
+        group must still run. A dead or recycled survivor is forgotten,
         leaving the caller's own dedupe to decide as if it had never
         survived.
         """
@@ -11546,9 +11552,10 @@ class Cron:
         if survivor is None:
             return None
         pid, started = survivor
-        if platform.pid_alive(pid) and (
-            started is None or platform.process_start_time(pid) == started
-        ):
+        if platform.pid_alive(pid):
+            if started is None or platform.process_start_time(pid) == started:
+                return pid
+        elif started == 0.0 and platform.process_group_exists(pid):
             return pid
         self._boot_survivors.pop(name, None)
         return None
@@ -12476,6 +12483,9 @@ class Cron:
             running_job.supplied_params = supplied
             running_job.triggered_by = triggered_by
             running_job.pool_ticket = pool_ticket
+            running_job.on_left_process = (
+                self._renew_inflight if self._supervised(job) else None
+            )
             if pool_ticket is not None:
                 pool_ticket.running = running_job
             # the gate releases before the except arm runs, so cleanup
@@ -13309,6 +13319,15 @@ class Cron:
 
     # --- in-flight run records and crash reconciliation -------------------
 
+    @staticmethod
+    def _supervised(job: JobConfig) -> bool:
+        """Whether ``job`` keeps a process running for the whole OS boot."""
+        return (
+            isinstance(job.schedule, str)
+            and job.schedule == "@reboot"
+            and bool(job.onFailure["retry"]["maximumRetries"] == -1)
+        )
+
     def _peers_supervise(self, job: JobConfig) -> bool:
         """Whether peers on the store can supervise copies of ``job`` too.
 
@@ -13410,15 +13429,23 @@ class Cron:
         if started_at is None:
             started_at = get_now(datetime.UTC)
         ladder = getattr(running_job, "retry_state", None)
+        left = getattr(running_job, "left_process", None)
         record = {
             "kind": "open",
             "host": self._state_host,
             "proc": self._proc_token,
-            "pid": pid,
+            # null once the command has failed: a retry follows, whatever
+            # the command left behind
+            "pid": None if left is False else pid,
             "startedAt": started_at.isoformat(),
+            "bootId": platform.os_boot_id(),
             "jobDigest": job_digest_cached(job),
-            # null for a run that no retry follows
-            "attempt": None if ladder is None else ladder.count,
+            # null for a run that no retry follows, not even after a crash
+            "attempt": None
+            if ladder is None
+            or getattr(running_job, "cancelled", False)
+            or left
+            else ladder.count,
         }
         values = getattr(running_job, "params", None)
         if values is not None:
@@ -13507,11 +13534,19 @@ class Cron:
         # a live instance ahead of one that has ended, as at launch
         left = next((rj for rj in remaining if not rj.ended), remaining[0])
         self._inflight_named[name] = left
-        if self.state_backend is not None:
+        self._renew_inflight(left)
+
+    def _renew_inflight(self, run: RunningJob) -> None:
+        """Write the open record again if it names ``run``."""
+        name = run.config.name
+        if (
+            self.state_backend is not None
+            and self._inflight_named.get(name) is run
+        ):
             self._queue_inflight_write(
                 name,
                 lambda: self._persist_inflight_open(
-                    left.config, left, started_at=left.started_at
+                    run.config, run, started_at=run.started_at
                 ),
             )
 
@@ -13575,7 +13610,8 @@ class Cron:
         guards keep live runs safe: a record by THIS process is skipped,
         live local instances outrank the ledger, and a recorded pid that
         still exists bearing a start time no later than the record's is
-        left alone. Uses the bounded boot-scan pool; safe
+        left alone. So is a supervised run that has left a process in its
+        group. Uses the bounded boot-scan pool; safe
         because each per-job step touches only its own stream/keys and
         per-job write order still goes through _queue_inflight_write.
         """
@@ -13601,7 +13637,14 @@ class Cron:
         backend = self.state_backend
         if backend is None:
             return None
-        if self.running_jobs.get(name):
+        live = self.running_jobs.get(name)
+        if live:
+            if self._supervised(job):
+                # it can have started without this store, whose newest
+                # record can then be an earlier daemon's
+                self._renew_inflight(
+                    self._inflight_named.setdefault(name, live[0])
+                )
             return None
         try:
             recs = await asyncio.wait_for(
@@ -13636,19 +13679,35 @@ class Cron:
         if rec.get("proc") == self._proc_token:
             return None  # our own live run; the backend was just rebuilt
         pid = rec.get("pid")
+        boot_id = platform.os_boot_id()
+        if boot_id and rec.get("bootId") not in (None, boot_id):
+            pid = None  # another process can have it after an OS reboot
+        if rec.get("suppliedParams") is not True:
+            self._retry_stand_ins.add(name)
         if (
             isinstance(pid, int)
             and not isinstance(pid, bool)
             and platform.pid_alive(pid)
         ):
             started = platform.process_start_time(pid)
+            own = platform.process_start_time(os.getpid())
+            if pid == os.getpid() or (
+                platform.START_TIMES_KEEP_ORDER
+                and started is not None
+                and own is not None
+                and started > own
+            ):
+                # a restarted container gives this daemon's threads and
+                # jobs the same pids again
+                await self._reconcile_crashed_run(name, job, rec)
+                return None
             if not self._pid_could_be_record(started, rec):
                 # the pid exists but its process began after the record
                 # was written: a recycled pid (an earlier OS boot's
-                # record, typically). The recorded run cannot still be
-                # running, so close it like any other crash instead of
-                # leaving it open behind a stranger forever.
-                await self._reconcile_crashed_run(name, job, rec)
+                # record, typically). Close the record instead of leaving
+                # it open behind a stranger forever. A clock set forward
+                # gives the same picture, so no retry starts a second copy.
+                self._reconcile_open_record(name, job, rec, "reconciled-crash")
                 return None
             if isinstance(job.schedule, str) and job.schedule == "@reboot":
                 # remembered for the @reboot boot gate and the deferred
@@ -13665,6 +13724,27 @@ class Cron:
                 pid,
             )
             return None
+        if (
+            self._supervised(job)
+            and isinstance(pid, int)
+            and platform.process_group_exists(pid)
+        ):
+            if (
+                boot_id is None or rec.get("bootId") != boot_id
+            ) and not self._pid_could_be_record(platform.os_boot_time(), rec):
+                # a stranger's group after a reboot of the computer
+                self._reconcile_open_record(name, job, rec, "reconciled-crash")
+                return None
+            # a server that the command started, for example
+            self._boot_survivors[name] = (pid, 0.0)
+            logger.warning(
+                "Job %s: a process that the previous daemon's run (pid %d) "
+                "started still appears to be running; leaving its in-flight "
+                "record open",
+                name,
+                pid,
+            )
+            return None
         await self._reconcile_crashed_run(name, job, rec)
         return None
 
@@ -13673,18 +13753,17 @@ class Cron:
     ) -> None:
         """Close the record of a run that ended with the previous daemon.
 
-        The boot marker keeps an @reboot job from starting again, so an
-        interrupted run of one counts as failed: its next retry goes on
+        The boot marker keeps a supervised process from starting again, so
+        an interrupted run of one counts as failed: its next retry goes on
         record first, and _rehydrate_retries arms it. A pooled run needs
-        one only if its queue entry doesn't start it again.
+        one only if its queue entry doesn't start it again. Another run of
+        an @reboot job can have succeeded unseen, so it isn't repeated.
         """
-        # older versions record no attempt
-        attempt = rec.get("attempt", 0)
+        attempt = rec.get("attempt", 0)  # older versions record none
         guard = None
         if (
             isinstance(attempt, int)
-            and isinstance(job.schedule, str)
-            and job.schedule == "@reboot"
+            and self._supervised(job)
             # with a store that comes up late, this daemon can have run it
             and name not in self._sla_last_start
             and not self._ended_on_record(job, rec)
@@ -13693,10 +13772,19 @@ class Cron:
                 or (guard := await self._pools.interrupted_retry(job))
             )
         ):
-            due = get_now(datetime.UTC)
+            now = get_now(datetime.UTC)
+            # from the start of the run, so a process that takes the daemon
+            # down each time backs off, and any other starts at once
+            started = _parse_iso_utc(rec.get("startedAt")) or now
+            delay = datetime.timedelta(
+                seconds=self._ladder_at(job, attempt).next_delay()
+            )
+            due = max(now, min(started, now) + delay)
             if job.concurrencyScope == "cluster":
                 # until then, the crashed daemon can hold the slot
-                due += datetime.timedelta(seconds=self._slot_ttl)
+                due = max(
+                    due, now + datetime.timedelta(seconds=self._slot_ttl)
+                )
             write = self._persist_retry_pending(job, attempt + 1, due, guard)
             if write is not None:
                 await asyncio.wait({write}, timeout=STATE_OP_TIMEOUT)
@@ -13723,19 +13811,14 @@ class Cron:
     ) -> bool:
         """False only when the pid's process provably postdates ``rec``.
 
-        A genuine survivor started before its record was written, and
-        before this daemon; a recycled pid's process started after it.
-        Compared with :data:`BOOT_TIME_TOLERANCE` slack, since process start
-        times ride the wall clock. Unreadable on either side -> True,
-        keeping the leave-the-record-open direction pid probes err toward.
+        A genuine survivor started before its record was written; a
+        recycled pid's process started after it. Compared with
+        :data:`BOOT_TIME_TOLERANCE` slack, since process start times ride
+        the wall clock. Unreadable on either side -> True, keeping the
+        leave-the-record-open direction pid probes err toward.
         """
         if started is None:
             return True
-        # a restarted container gives this daemon's threads and jobs the
-        # same pids again
-        own = platform.process_start_time(os.getpid())
-        if own is not None and started > own:
-            return False
         raw = rec.get("startedAt")
         if not isinstance(raw, str):
             return True
@@ -14927,6 +15010,23 @@ class Cron:
             "skipping the rest (store unhealthy?)",
         )
 
+    @staticmethod
+    def _ladder_at(job: JobConfig, attempt: int) -> JobRetryState:
+        """The retry ladder of ``job`` after ``attempt`` retries.
+
+        Its count is ``attempt``, and its delay is what the next failure
+        would sleep.
+        """
+        retry = job.onFailure["retry"]
+        state = JobRetryState(
+            retry["initialDelay"],
+            retry["backoffMultiplier"],
+            retry["maximumDelay"],
+        )
+        for _ in range(attempt):
+            state.next_delay()
+        return state
+
     async def _rearm_pending_retry(
         self, name: str, job: JobConfig
     ) -> str | None:
@@ -14938,7 +15038,14 @@ class Cron:
         backend = self.state_backend
         if backend is None:
             return None
-        if name in self.retry_state or self._has_unrecorded_instance(name):
+        if (
+            name in self.retry_state
+            or self._has_unrecorded_instance(name)
+            or (
+                name in self._retry_stand_ins
+                and self._boot_survivor_running(name)
+            )
+        ):
             # live activity always outranks the ledger
             return None
         peers = self._peers_supervise(job)
@@ -14995,7 +15102,11 @@ class Cron:
         attempt, not_before = validated
         if isinstance(job.schedule, str) and job.schedule == "@reboot":
             try:
-                covered = await self._reboot_marker_covers(job)
+                # A deferred boot run starts whatever the marker says. The
+                # marker can be from before leader election.
+                covered = not self._is_deferrable_reboot(
+                    job
+                ) and await self._reboot_marker_covers(job)
             except Exception:  # noqa: BLE001 - unknown -> not covered
                 covered = False
             if not covered:
@@ -15003,16 +15114,7 @@ class Cron:
                     name, "superseded-by-reboot", attempt
                 )
                 return None
-        retry = job.onFailure["retry"]
-        state = JobRetryState(
-            retry["initialDelay"],
-            retry["backoffMultiplier"],
-            retry["maximumDelay"],
-        )
-        # replay the ladder to the persisted position: count == attempt,
-        # delay == what the NEXT failure would sleep.
-        for _ in range(attempt):
-            state.next_delay()
+        state = self._ladder_at(job, attempt)
         self._pools.restore_retry(state, rec)
         now = get_now(datetime.UTC)
         remaining = max(0.0, (not_before - now).total_seconds())
@@ -15539,10 +15641,23 @@ class Cron:
             logger.info(
                 "Job %s STDERR:\n%s", job.config.name, job.stderr.rstrip()
             )
+        state = job.retry_state
+        if (
+            state is not None
+            and not state.cancelled
+            and self._supervised(job.config)
+        ):
+            # A report can take a minute. After a crash in that time, only
+            # this record starts the process again.
+            now = state.armed_at = get_now(datetime.UTC)
+            self._persist_retry_pending(
+                job.config,
+                state.count + 1,
+                now + datetime.timedelta(seconds=state.delay),
+            )
         await job.report_failure()
 
         # Handle retries...
-        state = job.retry_state
         if state is not None and state.pool_retry is not None:
             try:
                 if not await self._pools.retry_current(state.pool_retry):
@@ -16454,14 +16569,7 @@ class Cron:
                 name,
             )
             return
-        retry = job.onFailure["retry"]
-        state = JobRetryState(
-            retry["initialDelay"],
-            retry["backoffMultiplier"],
-            retry["maximumDelay"],
-        )
-        for _ in range(attempt):
-            state.next_delay()
+        state = self._ladder_at(job, attempt)
         self._pools.restore_retry(state, rec)
         now = get_now(datetime.UTC)
         remaining = max(0.0, (not_before - now).total_seconds())
@@ -16793,8 +16901,13 @@ class Cron:
             state.cancelled = True
         # Settle the durable ladder record so a pending retry is not
         # re-armed on the next boot. Skipped when settle is None and when
-        # count == 0 (nothing durable was written).
-        if settle is not None and state is not None and state.count > 0:
+        # nothing durable was written (count == 0, except while the first
+        # failure of a supervised process is reported).
+        if (
+            settle is not None
+            and state is not None
+            and (state.count > 0 or state.armed_at is not None)
+        ):
             self._persist_retry_settled(name, settle, state.count)
         if state is not None and state.task is not None:
             if state.task.done():

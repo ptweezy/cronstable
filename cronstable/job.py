@@ -2339,6 +2339,12 @@ class RunningJob:
         # set by _discard_child: a start cancelled after the spawn killed
         # its child, so the caller treats the launch as never made
         self.start_discarded = False
+        # set if the command ends while a process that it started keeps the
+        # captured output open, and so the run going: False if it failed,
+        # True if it succeeded and the process isn't in its process group.
+        # Noticed only with a callback.
+        self.left_process: bool | None = None
+        self.on_left_process: Callable[[RunningJob], None] | None = None
         # guards against _on_stop running twice (cancel() racing wait())
         self._stopped = False
         # set once a cancel has terminated the verification check: the run
@@ -2570,6 +2576,8 @@ class RunningJob:
             self._resource_monitor.start()
 
         self._start_readers()
+        if self.on_left_process is not None:
+            self._watch_exit(self.on_left_process)
 
     def _spawn_call(self, kwargs: dict[str, Any]) -> tuple[Any, list[str]]:
         """The spawn function and argv for this run's command.
@@ -2637,6 +2645,50 @@ class RunningJob:
                 on_line=self.output.publish,
                 max_line_length=config.maxLineLength,
             )
+
+    def _watch_exit(self, report: "Callable[[RunningJob], None]") -> None:
+        """Call ``report`` if the end of the command decides what follows.
+
+        See ``left_process``. A process that the command left in its group
+        is no news: the next daemon can ask for it. The protocol tells the
+        exit, because ``Process.wait()`` can resolve only once every pipe
+        has closed.
+        """
+        loop = asyncio.get_running_loop()
+        proc = self.proc
+        protocol: Any = getattr(proc, "_protocol", None)
+        if proc is None or protocol is None:
+            return
+        process_exited = protocol.process_exited
+
+        def check(looks: int = 6) -> None:
+            if self._terminated or all(
+                reader is None or reader._reader.done()
+                for reader in (self._stderr_reader, self._stdout_reader)
+            ):
+                return
+            fails_when = self.config.failsWhen
+            succeeded = not fails_when["always"] and (
+                proc.returncode in self.config.successExitCodes
+                or not fails_when["nonzeroReturn"]
+            )
+            if succeeded and platform.process_group_exists(proc.pid):
+                # it can still leave the group. After a minute, it is the
+                # server, and a retry has to follow its crash.
+                if looks:
+                    loop.call_later(10.0, check, looks - 1)
+                return
+            self.left_process = succeeded
+            report(self)
+
+        def exited() -> None:
+            process_exited()
+            # the output of most runs ends with the command
+            loop.call_later(1.0, check)
+
+        protocol.process_exited = exited
+        if proc.returncode is not None:
+            loop.call_later(1.0, check)
 
     async def _prepare_limits(self, kwargs: dict[str, Any]) -> bool:
         """Create the run's container, if it has one, and fit the spawn to it.

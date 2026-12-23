@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from cronstable import dagrun, state
+from cronstable import dagrun, platform, state
 from tests._crash_helpers import (
     HOLD_JOB,
     NEVER,
@@ -197,6 +197,46 @@ def test_keep_alive_runs_again_after_a_kill_and_a_stop(daemon):
         r for r in daemon.records("inflight/svc") if r["kind"] == "open"
     ]
     assert [r["attempt"] for r in opened] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("own_session", [False, True])
+def test_a_server_that_the_command_left_behind_gets_no_second_copy(
+    daemon, own_session
+):
+    hold = daemon.script("hold.py", HOLD_JOB)
+    leave = daemon.script(
+        "leave.py",
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, *sys.argv[1:]], "
+        f"stderr=sys.stderr, start_new_session={own_session})\n",
+    )
+    daemon.configure(
+        "jobs:\n"
+        + _job(
+            "svc",
+            command_yaml(leave, hold, "svc"),
+            'schedule: "@reboot"\n',
+            extra=(
+                "    onFailure:\n      retry:\n        maximumRetries: -1\n"
+                "        initialDelay: 0\n"  # a second copy starts at once
+            ),
+        ).replace("captureStderr: false", "captureStderr: true")
+    )
+    daemon.start()
+    daemon.wait("starting the server", lambda: daemon.job_pids("svc"))
+    # its hold on stderr keeps the run going; unless the next daemon can find
+    # it in the process group, the record says that no retry follows
+    attempts = [0, None] if own_session or platform.IS_WINDOWS else [0]
+    daemon.wait(
+        "recording the run",
+        lambda: (
+            [r["attempt"] for r in daemon.records("inflight/svc")] == attempts
+        ),
+    )
+    daemon.kill()
+    daemon.start()
+    daemon.stop()
+    assert len(daemon.job_pids("svc")) == 1
 
 
 # --- 2. the job child that outlived its daemon ------------------------------

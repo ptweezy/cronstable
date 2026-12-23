@@ -180,7 +180,7 @@ With `state:` configured, jobs with a nonzero `maximumRetries` persist retry rec
   - For an `@reboot` job, the machine itself rebooted, so the new boot run supersedes the previous retry sequence.
 
   Any ambiguous case also settles: the bias is always no-run over double-run.
-- `@reboot` keep-alive continuity: if an `@reboot` job with `maximumRetries: -1` has a durable boot marker showing its boot run already happened during *this* OS boot, its pending retry is re-armed instead of a fresh boot run. An `@reboot` run that a crash of the daemon interrupts counts as failed, and its next retry is due at the next start. A keep-alive supervisor (see "Restart a long-running process" later) therefore survives daemon restarts.
+- `@reboot` keep-alive continuity: if an `@reboot` job with `maximumRetries: -1` has a durable boot marker showing its boot run already happened during *this* OS boot, its pending retry is re-armed instead of a fresh boot run. If a crash of the daemon interrupts the run of such a job, the run counts as failed, and the next start that finds none of its processes running retries it. A keep-alive supervisor (see "Restart a long-running process" later) therefore survives daemon restarts.
 
 ### Cross-node retry resume
 
@@ -238,7 +238,7 @@ By default the keep-alive lasts only as long as the cronstable process: a daemon
 
 A graceful shutdown waits for every running job, including this process. If the service manager signals only cronstable, as the packaged systemd unit does, the stop lasts until the service manager's timeout expires and ends both.
 
-A process that exits with `0` has succeeded, so cronstable doesn't start it again, even after a restart. To relaunch the process after every exit, for example a server that exits with `0` when it receives `SIGTERM`, set `failsWhen.always` to `true`.
+Run the process in the foreground, because cronstable supervises the command itself and not a server that the command leaves in the background. A process that exits with `0` has succeeded, so cronstable doesn't start it again, even after a restart. To relaunch the process after every exit, for example a server that exits with `0` when it receives `SIGTERM`, set `failsWhen.always` to `true`.
 
 For `@reboot` semantics, see [schedules and timezones](Schedules-and-Timezones).
 

@@ -1168,7 +1168,9 @@ one, the preceding flow is complete and retries die with the process):
 - **Boot re-arm** (`_rehydrate_retries`). When the backend first comes up,
   each configured retry-enabled job whose newest retry record is `pending`
   (and which has no live retry state or running instance; live activity takes
-  precedence over the ledger) is re-armed at the persisted position. A fresh
+  precedence over the ledger) is re-armed at the persisted position. An
+  `@reboot` process that outlived the previous daemon counts as a running
+  instance too, unless it was a manual start with run parameter values. A fresh
   `JobRetryState` is replayed to the recorded attempt (`count` and the next
   delay as if the process never restarted) and the ordinary
   `schedule_retry_job` is scheduled with only the time remaining until
@@ -1188,10 +1190,11 @@ one, the preceding flow is complete and retries die with the process):
     sequence).
 
   Conversely, a *covered* marker re-arms the pending retry, which is what lets
-  an `@reboot` `maximumRetries: -1` keep-alive survive daemon restarts. For a
-  boot run that a crash interrupted, `_reconcile_crashed_run` records that
-  retry before the re-arm. Every ambiguous case settles: the bias is no-run
-  over double-run.
+  an `@reboot` `maximumRetries: -1` keep-alive survive daemon restarts. If a
+  crash interrupted its run, `_reconcile_crashed_run` records that retry before
+  the re-arm. A boot run that waits for an elected owner (see "Startup pass
+  (`@reboot`)" earlier) supersedes the retry whatever the marker says. Every
+  ambiguous case settles: the bias is no-run over double-run.
 
 For the operator-facing options, see
 [failure detection and retries](Failure-Detection-and-Retries).
