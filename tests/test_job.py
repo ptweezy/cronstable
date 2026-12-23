@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import errno
 import gc
 import html
@@ -1548,6 +1549,48 @@ async def test_a_webhook_connection_closes_after_its_report():
             False, job, job_config.onFailure["report"]
         )
         await asyncio.wait_for(closed.wait(), timeout=5)
+
+
+@pytest.mark.filterwarnings("ignore:Sending a large body")
+@pytest.mark.parametrize("in_time", [True, False])
+async def test_a_receiver_can_read_a_report_for_30_seconds_more(
+    monkeypatch, caplog, in_time
+):
+    # Closing the connection sends the rest of the report first.  A receiver
+    # that never reads would keep it, and a file descriptor, forever.
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    skipped = []
+    monkeypatch.setattr(loop, "time", lambda: clock() + sum(skipped))
+    size = 16 * 1024 * 1024  # more than the kernel's buffers hold
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.setblocking(False)
+        job_config, job = _webhook_setup(
+            _url_value(
+                "http://127.0.0.1:{}/hook".format(server.getsockname()[1])
+            ),
+            "          body: \"{{{{ 'x' * {} }}}}\"\n".format(size),
+        )
+        report = asyncio.create_task(
+            cronstable.job.WebhookReporter().report(
+                False, job, job_config.onFailure["report"]
+            )
+        )
+        receiver, _ = await loop.sock_accept(server)
+    with receiver:
+        received = len(await loop.sock_recv(receiver, 1))
+        skipped.append(60)  # more than the report's timeout
+        await report
+        if not in_time:
+            skipped.append(30)
+            await asyncio.sleep(0.01)
+        with contextlib.suppress(ConnectionResetError):  # on Windows
+            while data := await loop.sock_recv(receiver, 1024 * 1024):
+                received += len(data)
+    assert (received > size) is in_time
+    skipped.append(30)
+    await asyncio.sleep(0.01)
+    assert not [r for r in caplog.records if r.name == "asyncio"]
 
 
 async def test_webhook_reports_share_one_name_lookup(monkeypatch):

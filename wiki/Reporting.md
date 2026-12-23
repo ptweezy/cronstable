@@ -460,6 +460,9 @@ Notes on behavior:
   1 KiB of the response text, quoted. As with all reporters, it neither fails
   the job nor blocks the other reporters. The report dispatcher logs
   connection errors and timeouts the same way.
+- After the response or the timeout, a receiver that hasn't read the whole
+  report has 30 seconds to read the rest. Then the daemon closes the
+  connection.
 - The webhook URL is never written to the logs. In the quoted response text,
   `<redacted>` replaces the URL and each run of eight or more letters, digits,
   `.`, `_`, `~`, and `-` in its path or query.

@@ -2241,8 +2241,13 @@ def set_service(service: PushService | None) -> None:
     _service = service
 
 
+#: How long a server can take to read the rest of a report after the request
+#: has ended.  asyncio and uvloop have the same limit for TLS.
+REPORT_CLOSE_SECONDS = 30.0
+
+
 @lru_cache(maxsize=1)
-def report_connector(_loop: asyncio.AbstractEventLoop) -> Any:
+def report_connector(loop: asyncio.AbstractEventLoop) -> Any:
     """The connector of a loop's webhook reports and push alerts.
 
     They share its name lookups.  With one per report, a slow name server
@@ -2250,11 +2255,30 @@ def report_connector(_loop: asyncio.AbstractEventLoop) -> Any:
     """
     import aiohttp
 
+    class Connector(aiohttp.TCPConnector):
+        async def connect(self, req: Any, traces: Any, timeout: Any) -> Any:
+            connection: Any = await super().connect(req, traces, timeout)
+            transport = connection.transport
+
+            def cut_off() -> None:
+                # Once the rest is sent, the connection has closed, and
+                # asyncio's abort() would raise an error.
+                if transport.get_write_buffer_size():
+                    transport.abort()
+
+            # Without a limit, a server that never reads would keep the
+            # connection, and so a file descriptor of the daemon.
+            if transport is not None and not req.is_ssl():
+                connection.add_callback(
+                    lambda: loop.call_later(REPORT_CLOSE_SECONDS, cut_off)
+                )
+            return connection
+
     # Each request closes its connection.  Through one that stays open, a
     # webhook's receiver could fill the daemon's memory, and the relay could
     # link the devices.  With aiohttp's limit of 100 connections, receivers
     # that hang could hold up every other report.
-    return aiohttp.TCPConnector(force_close=True, limit=0)
+    return Connector(force_close=True, limit=0)
 
 
 async def close_report_connector() -> None:
