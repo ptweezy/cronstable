@@ -1587,7 +1587,9 @@ async def test_a_receiver_can_read_a_report_for_30_seconds_more(
         with contextlib.suppress(ConnectionResetError):  # on Windows
             while data := await loop.sock_recv(receiver, 1024 * 1024):
                 received += len(data)
-    assert (received > size) is in_time
+    # Windows takes over the whole report at once, whatever its size, so the
+    # daemon has closed its side by then.
+    assert (received > size) is (in_time or IS_WINDOWS)
     skipped.append(30)
     await asyncio.sleep(0.01)
     assert not [r for r in caplog.records if r.name == "asyncio"]
