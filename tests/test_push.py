@@ -4086,6 +4086,51 @@ async def test_a_reload_keeps_the_last_known_devices(tmp_path, timeout):
     )
 
 
+@requires_pynacl
+async def test_a_reload_notices_devices_changed_during_it(
+    tmp_path, monkeypatch
+):
+    # After an edit of `push:`, the new service reads the registry while the
+    # old one still pairs and removes devices.
+    cron = _cron()
+    load = push.FileDeviceStore.load
+    was_read, changed = asyncio.Event(), asyncio.Event()
+
+    async def slow_load(store):
+        devices = await load(store)
+        if store is not old.store:
+            was_read.set()
+            await changed.wait()
+        return devices
+
+    def body(token):
+        _, public_b64 = _device_keypair()
+        return _pair_body(public_b64) | {"pushToken": token}
+
+    async with _RelayServer() as relay:
+        push_config = {
+            "relay": {"url": relay.url, "timeout": 5.0},
+            "devicesFile": str(tmp_path / "devices.json"),
+        }
+        await cron.start_stop_push(push_config)
+        old = cron._push_service
+        assert old is not None
+        removed, _ = await old.pair(body("removed"), None)
+        monkeypatch.setattr(push.FileDeviceStore, "load", slow_load)
+        push_config["relay"]["timeout"] = 6.0
+        edit = asyncio.create_task(cron.start_stop_push(push_config))
+        await was_read.wait()
+        await old.pair(body("paired"), None)
+        await old.revoke(removed["id"])
+        changed.set()
+        await edit
+        new = push.get_service()
+        assert new is not None and new is not old
+        await new.send_report(_FakeJobCtx(), False, {"enabled": True})
+        await cron.start_stop_push(None)
+    assert [request["device"] for request in relay.requests] == ["paired"]
+
+
 # ----------------------------------------------------- bonjour runtime
 
 

@@ -1638,6 +1638,9 @@ class PushService:
                 len(self._devices),
                 self.store.describe(),
             )
+            # The service that this one replaces may have paired or removed
+            # a device during the read, so the next alert reads again.
+            self._mirror_fresh_until = 0.0
 
     @staticmethod
     def _log_sealing_capability() -> None:
