@@ -115,6 +115,10 @@
   that leads as soon as it has started.
 - The alert for a failed workflow run goes out even if the run ends while
   cronstable scans the stored runs.
+- Several jobs or workflow tasks can enter a pool at the same moment after a
+  start or an edit of `state:`. Jobs with `concurrencyScope: cluster` that
+  are due together get their cluster-wide slots too. The first ones check the
+  state store's file locks, and simultaneous checks don't disturb each other.
 - When cronstable stops during a workflow run, it starts no further task after
   its last running job ends, so it can't exit before a task that it started.
   The run continues when the daemon starts again, or on another node that

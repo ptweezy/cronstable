@@ -3814,8 +3814,12 @@ class FilesystemStateBackend(StateBackend):
                 "{}, so file locks are host-local and cannot fence "
                 "other nodes".format(reason)
             )
+        # A file per thread: a probe that ends would delete a shared file
+        # under another, which could then lock two different files.
         probe = os.path.join(
-            self.base, TMP_DIR, "lock-probe-{}".format(self._instance)
+            self.base,
+            TMP_DIR,
+            "lock-probe-{}-{}".format(self._instance, threading.get_ident()),
         )
         fd1 = fd2 = -1
         try:

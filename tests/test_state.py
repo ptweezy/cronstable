@@ -4941,6 +4941,26 @@ async def test_verify_locking_passes_on_a_real_lock(fs_backend):
     assert await backend.verify_locking() is None
 
 
+async def test_each_lock_probe_has_a_file_of_its_own(fs_backend, monkeypatch):
+    # simultaneous probes must not delete each other's file
+    probes = set()
+    both_run = threading.Barrier(2)
+    real_open = os.open
+
+    def open_together(path, flags, *args):
+        if "lock-probe-" in str(path) and flags & os.O_CREAT:
+            probes.add(path)
+            both_run.wait(10)
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "open", open_together)
+    verdicts = await asyncio.gather(
+        fs_backend.verify_locking(), fs_backend.verify_locking()
+    )
+    assert verdicts == [None, None]
+    assert len(probes) == 2
+
+
 async def test_verify_locking_inconclusive_on_io_error(
     fs_backend, monkeypatch
 ):
