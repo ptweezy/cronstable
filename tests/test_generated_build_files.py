@@ -22,7 +22,7 @@ def copy_build_inputs(root):
     for name in (
         "pyproject.toml",
         "docker/images.toml",
-        "docker/templates/Dockerfile",
+        "docker/templates/Dockerfile.tmpl",
         ".github/docker-matrix.json",
         *(row["dockerfile"] for row in matrix),
     ):

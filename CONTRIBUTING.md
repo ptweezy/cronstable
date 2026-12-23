@@ -195,7 +195,7 @@ files to the generator:
   and the minimum versions for optional dependencies. The `dev` extra is what
   pip, uv, and tox install. From `pyproject.toml`, the generator writes
   `requirements/min.txt` and `pyinstaller/requirements/*.txt`.
-- `docker/templates/Dockerfile` is the template for all eight Dockerfiles.
+- `docker/templates/Dockerfile.tmpl` is the template for all eight Dockerfiles.
   `docker/images.toml` holds each distro's base images, packages, and runtime
   settings, and `.github/docker-matrix.json` lists the supported image paths
   and platforms.

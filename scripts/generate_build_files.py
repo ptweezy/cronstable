@@ -177,7 +177,7 @@ def generated_files(root=ROOT, pins=None):
         raise ValueError(
             "Docker image definitions must match the release matrix"
         )
-    template = (root / "docker/templates/Dockerfile").read_text()
+    template = (root / "docker/templates/Dockerfile.tmpl").read_text()
     requested = dict(pins or {})
     declared = set()
     problems = []

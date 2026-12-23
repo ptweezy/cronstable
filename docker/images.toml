@@ -1,4 +1,4 @@
-# Distro inputs for scripts/generate_build_files.py; see docker/templates/Dockerfile.
+# Distro inputs for scripts/generate_build_files.py; see docker/templates/Dockerfile.tmpl.
 # Image paths and platforms live in .github/docker-matrix.json.
 # Optional fields default to empty; runtime defaults to builder, libc to gnu,
 # python to python3, and entrypoint to ["cronstable"].
