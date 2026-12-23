@@ -65,8 +65,9 @@ updates:
 
   # scripts/generate_build_files.py writes /Dockerfile and docker/Dockerfile.*
   # and keeps the digest on each FROM line, so a digest bump there needs no
-  # other edit. A tag bump also needs the new tag in docker/images.toml. A uv
-  # bump in pyinstaller/Dockerfile also moves SETUP_UV_VERSION in release.yml.
+  # other edit. A tag bump also needs the new tag in docker/images.toml.
+  # Dependabot reads only FROM lines, so update uv in pyinstaller/Dockerfile by
+  # hand, together with SETUP_UV_VERSION in release.yml.
   # .clusterfuzzlite/Dockerfile pins the OSS-Fuzz builder's moving v1 tag by
   # digest, so its updates are digest bumps.
   # Review, do not automerge: a new base image can change the default Python.

@@ -93,7 +93,7 @@ env:
   UV_PYTHON_DOWNLOADS: "never"
   # The uv release every setup-uv step installs; pyinstaller/Dockerfile
   # copies the same version.
-  SETUP_UV_VERSION: "0.12.5"
+  SETUP_UV_VERSION: "0.13.12"
 
 jobs:
 
