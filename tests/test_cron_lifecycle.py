@@ -5785,6 +5785,31 @@ async def test_a_canceled_launch_starts_no_process(monkeypatch):
     assert not started and not cron.running_jobs
 
 
+async def test_stop_lets_a_canceled_notification_end(monkeypatch, run_cron):
+    cron = Cron(None, config_yaml=JOB_THAT_SUCCEEDS)
+    wait = cron_mod._wait_up_to
+    ended = []
+
+    async def report():
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0.01)  # it closes its connection first
+            ended.append(True)
+
+    monkeypatch.setattr(
+        cron_mod,
+        "_wait_up_to",
+        lambda seconds, tasks: wait(seconds / 10, tasks),
+    )
+    task = run_cron(cron)
+    await asyncio.sleep(0)
+    cron._notify_tasks.add(asyncio.create_task(report()))
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=5)
+    assert ended
+
+
 async def test_shutdown_starts_no_pooled_job_while_a_report_is_sent(
     tmp_path, monkeypatch, run_cron
 ):
@@ -5868,6 +5893,7 @@ async def test_shutdown_sends_the_notification_of_a_failed_run(
         try:
             await asyncio.sleep(60 if hangs else 0.05)
         except asyncio.CancelledError:
+            await asyncio.sleep(0.01)  # it closes its connection first
             sent.append("canceled")
             raise
         sent.append(ctx.event)

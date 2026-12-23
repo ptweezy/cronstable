@@ -760,6 +760,12 @@ async def _bounded(
         return None
 
 
+async def _wait_up_to(seconds: float, tasks: set[asyncio.Task]) -> None:
+    """Wait until ``tasks`` have ended, but not longer."""
+    if tasks:
+        await asyncio.wait(tasks, timeout=seconds)
+
+
 def _strip_headers(headers: Any | None, *names: str) -> dict[str, str]:
     """A fresh dict of ``headers`` minus ``names``, case-insensitively.
 
@@ -3046,14 +3052,15 @@ class Cron:
         # the drain reaped every replaced instance, so a Replace cancel
         # task has at most its _on_stop tail left; join it, bounded, with
         # the notification of a workflow run that just failed.
-        tails = self._replace_cancel_tasks | self._notify_tasks
-        if tails:
-            await asyncio.wait(tails, timeout=5)
+        await _wait_up_to(5, self._replace_cancel_tasks | self._notify_tasks)
 
         # cancel the catch-up evaluation and the notifications still in
-        # flight (best-effort; each reporter is time-bounded).
-        for task in list(self._catchup_tasks) + list(self._notify_tasks):
+        # flight (best-effort; each reporter is time-bounded). They still
+        # close their connections. A shell command can outlive the daemon.
+        ending = self._catchup_tasks | self._notify_tasks
+        for task in ending:
             task.cancel()
+        await _wait_up_to(1, ending)
 
         # again, because the drain restarted the pools' tasks for a failed
         # write
@@ -3081,6 +3088,7 @@ class Cron:
                         await asyncio.wait(pending)
             for task in self._notify_tasks:
                 task.cancel()
+            await _wait_up_to(1, set(self._notify_tasks))
             # release held DAG advance leases while the backend is still
             # up, so a peer adopts the runs at once rather than waiting
             # out a lease TTL; the runs' tasks drained above.
