@@ -7514,24 +7514,35 @@ async def test_run_catch_up_serializes_forbid_backfill(tmp_path):
     assert not cron._catchup_closing  # a stop has nothing left to close
 
 
+@pytest.mark.parametrize("policy", ["Forbid", "Allow", "Replace"])
 @pytest.mark.parametrize("missed, made", [("run-all", 1), ("run-once", 0)])
-@pytest.mark.parametrize("locks", ["_launch_locks", "_retry_launch_locks"])
+@pytest.mark.parametrize(
+    "launch",
+    [
+        lambda cron: cron._launch_locks["j"],
+        lambda cron: cron._retry_launch_locks["j"],
+        lambda cron: cron._keep_cut_retry(cron.cron_jobs["j"], 1),
+    ],
+    ids=["run", "run with values", "retry"],
+)
 async def test_backfill_waits_for_a_launch_under_way(
-    tmp_path, monkeypatch, locks, missed, made
+    tmp_path, monkeypatch, launch, missed, made, policy
 ):
-    # Forbid would refuse one of the two
+    # Forbid would refuse one of the two, Allow would start both, and under
+    # Replace, one could end the other
     cron = Cron(None, config_yaml=_FORBID_JOB)
     await start_state(cron, _state_cfg(_state_yaml(tmp_path)))
     await _put_ledger(cron, "success", "2026-07-01T10:00:00+00:00")
     job, launched = cron.cron_jobs["j"], []
     monkeypatch.setattr(job, "onMissed", missed)
+    monkeypatch.setattr(job, "concurrencyPolicy", policy)
 
     async def fake_launch(job, *, with_retries=True):
         launched.append(job.name)
 
     cron.maybe_launch_job = fake_launch  # type: ignore[method-assign]
     now = datetime.datetime(2026, 7, 1, 10, 1, 30, tzinfo=_UTC)
-    async with getattr(cron, locks)["j"]:
+    async with launch(cron):
         backfill = asyncio.create_task(cron._run_catch_up(job, 1, 0.0, now))
         await asyncio.sleep(0.1)
         assert not launched

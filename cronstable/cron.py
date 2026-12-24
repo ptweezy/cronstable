@@ -2651,6 +2651,8 @@ class Cron:
         # jobs whose retry state this daemon has restored from the ledger or a
         # pool's queue. For an @reboot job, that attempt is the boot run.
         self._restored_retries: set[str] = set()
+        # jobs whose due retry is about to start
+        self._launching_retries: set[str] = set()
         # start of each job's interrupted run that has its row in the ledger
         self._reconciled_runs: dict[str, str] = {}
         # instant where the live schedule began, so catch-up counts missed
@@ -11343,8 +11345,9 @@ class Cron:
         """Wait until no instance of ``name`` is running or about to start
         (backfill pacing).
 
-        Without the locks, Forbid could refuse the backfill's run or a due
-        retry (see :meth:`_retry_launch_lock`), and that run would be lost.
+        Otherwise, Forbid could refuse the backfill's run or a due retry
+        (see :meth:`_retry_launch_lock`), and that run would be lost.  Allow
+        could start both at once, and under Replace, one could end the other.
 
         False when shutdown was signalled while waiting; True means "go
         ahead" (idle, or max_wait elapsed for the non-Forbid policies
@@ -11355,6 +11358,7 @@ class Cron:
             self._has_unrecorded_instance(name)
             or self._launch_locks[name].locked()
             or self._retry_launch_locks[name].locked()
+            or name in self._launching_retries
         ):
             if max_wait is not None and waited >= max_wait:
                 return not self._stop_event.is_set()
@@ -16337,8 +16341,10 @@ class Cron:
         """Save a retry again whose launch the stop cancels.
 
         Its record can already say ``launched``, and the next daemon starts
-        only a pending retry.
+        only a pending retry.  A backfill waits until this ends (see
+        :meth:`_wait_job_idle`).
         """
+        self._launching_retries.add(job.name)
         try:
             yield
         except asyncio.CancelledError:
@@ -16356,6 +16362,8 @@ class Cron:
                 if write is not None:
                     await asyncio.wait({write})
             raise
+        finally:
+            self._launching_retries.discard(job.name)
 
     def _retry_hold_reason(self, job: JobConfig) -> str | None:
         """Why ``job``'s due retry has to wait, or ``None`` when it may go.
