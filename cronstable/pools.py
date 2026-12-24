@@ -808,6 +808,8 @@ class PoolScheduler:
             body = await self._change(pool, _read_body)
         queue = _Queue(body)
         for entry in _waiting(body, limit=32):
+            if self.cron._stop_event.is_set():
+                return
             await self._admit(pool, queue, entry)
 
     async def _admit(self, pool, queue, entry):

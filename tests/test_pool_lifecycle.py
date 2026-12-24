@@ -324,6 +324,23 @@ async def test_catchup_shutdown_preserves_one_receipt(dag_cron, monkeypatch):
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_stop_during_a_tick_starts_no_further_job(dag_cron, monkeypatch):
+    cron = await make(dag_cron, monkeypatch)
+    for job in cron.cron_jobs.values():
+        await cron._pools.enqueue_job(job)
+    launch = cron.maybe_launch_job
+
+    async def stop_meanwhile(job, **kwargs):
+        cron._stop_event.set()
+        return await launch(job, **kwargs)
+
+    monkeypatch.setattr(cron, "maybe_launch_job", stop_meanwhile)
+    await cron._pools.tick()
+    assert len(cron.running_jobs) == 1
+    assert (await cron._pools.snapshot())[0]["queued"] == 1
+    await _reap_running(cron)
+
+
 async def test_resume_run_once_coalesces_while_waiting_in_pool(
     dag_cron, monkeypatch
 ):
