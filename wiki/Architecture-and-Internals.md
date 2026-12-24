@@ -1115,7 +1115,11 @@ Flow:
   (`_launch_job_locked`), after the `Forbid` check and before a `Replace`
   launch cancels the running instances. For a pooled job,
   `launch_scheduled_job` calls `_begin_retry_sequence` before it queues the
-  fire. A scheduled fire of a job with no pool that arrives while another
+  fire. The `@reboot` run of a job with `maximumRetries: -1` is the exception:
+  `PoolScheduler.enqueue` ends the earlier retries in the write that adds the
+  entry, or returns an entry of the job on this host that still waits or runs.
+  If the pool refuses the run, `_arm_next_retry` makes it the first retry. A
+  scheduled fire of a job with no pool that arrives while another
   launch of the same job holds the launch lock, such as a retry attempt that
   is starting its process, waits for the lock and leaves the retry state
   alone until it holds the lock. The concurrency policy then rules on the

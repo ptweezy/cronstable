@@ -143,7 +143,9 @@
   election, or with a `pool` on a shared state store, the job needs
   `clusterPolicy: EveryNode`. If the state store fails or is slow when the
   daemon starts, or `maxOpsPerSecond` is low, the process can start a few
-  minutes late.
+  minutes late. If the queue of the job's pool is full, the process starts
+  once the pool has room. In a pool too, only one copy starts after a crash of
+  the computer.
 - The daemon that you stop for the upgrade is still the earlier version, and
   a normal stop of it can leave such a process down. To supervise the
   process again, change a setting of the job, such as `maximumDelay`, and

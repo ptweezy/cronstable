@@ -2211,6 +2211,10 @@ class JobRetryState:
         # Durable pool generation: a settled ladder cannot be revived by
         # an already queued attempt, including after a daemon restart.
         self.pool_retry: dict[str, str] | None = None
+        # The same for each try to get a supervised process into its pool.
+        self.first_entry: str | None = None
+        # the claim under which this attempt ran in its pool
+        self.pool_claim = ""
         # True from when the scheduled fire that installed this ladder is
         # dropped until a launch takes the ladder up (see
         # Cron._unclaimed_ladder).

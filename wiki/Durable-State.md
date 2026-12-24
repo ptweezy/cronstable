@@ -853,6 +853,8 @@ and every `@reboot` job runs again. With `state` configured, a standalone
   Any other job runs again only when no marker covers this boot. The queue of a
   [pool](Resource-Pools) checks for no survivor: it starts an interrupted run
   again about 30 seconds after the crash, unless its queue deadline has passed.
+  After a restart of the computer, that start takes the place of the boot run
+  of a supervised process on the same host.
 * **Store trouble follows the policy.** When the marker cannot be read or
   written, the daemon runs the job anyway under the default `degrade`
   (at-least-once, exactly the stateless behavior). Under

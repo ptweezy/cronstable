@@ -77,6 +77,15 @@ service pass that reaches the pool applies that settlement. A failed run and
 a due retry in that state are covered under
 [retry lifecycle](Failure-Detection-and-Retries#retry-lifecycle).
 
+If a pool rejects or drops the `@reboot` run of a job with
+[`maximumRetries: -1`](Failure-Detection-and-Retries#restart-a-long-running-process),
+the run becomes the job's first retry, so its process starts once the pool
+admits it. If the run waits longer than its `queueTimeout`, the process stays
+down until the computer restarts. To supervise the process again before that,
+change a setting of the job, such as `maximumDelay`, and restart cronstable. If
+you start the job by hand instead, cronstable doesn't restart the process when
+it ends.
+
 The dashboard's **Resource pools** card shows capacity, priorities, deadlines,
 and cancellation controls. `GET /pools` exposes the same data.
 `POST /pools/{name}/queue/{key}/cancel` cancels waiting work. A manual start of

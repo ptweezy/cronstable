@@ -2,10 +2,14 @@
 
 import asyncio
 import datetime
+import functools
+import sys
+import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from cronstable.config import parse_config_string
 from cronstable.job import JobRetryState
 from cronstable.pools import NAMESPACE, PoolError, PoolScheduler
 from tests._helpers import (
@@ -193,7 +197,8 @@ async def test_catchup_waits_for_each_receipt_before_closing(
         ({"state": "running", "leaseUntil": 1e10, "expiresAt": 2e10}, 2, 1),
         # after a crash, it expires in the queue
         ({"state": "running", "leaseUntil": 1e10}, 3, 1),
-        ({"state": "running", "leaseUntil": 1e10, "held": True}, 2, 0),
+        # this daemon's claim, which it may not know of yet
+        ({"state": "running", "leaseUntil": 1e10, "owner": ":x"}, 2, 0),
         ({"state": "finished"}, 2, 1),
         ({"state": "expired"}, 3, 1),
         ({"digest": "of an older definition"}, 3, 1),
@@ -236,11 +241,11 @@ async def test_catchup_leaves_out_the_runs_of_the_pool(
         entry = body["entries"][key]
         payload = {**entry["payload"], **changes.get("payload", {})}
         entry.update({**changes, "payload": payload})
+        if "owner" in changes:
+            entry["owner"] = cron._proc_token + changes["owner"]
         return body, None
 
     await cron.state_backend.mutate_document(NAMESPACE, "database", change)
-    if "held" in changes:
-        cron._pools.held["database", key] = None
     for job.onMissed, owed in ("run-all", run_all), ("run-once", run_once):
         count, _, _ = await cron._missed_occurrences(job, now)
         assert count == owed
@@ -305,6 +310,563 @@ async def test_boot_run_that_the_queue_has_started_again(
     monkeypatch.setattr(cron, "launch_scheduled_job", launched)
     await cron._launch_boot_gated([cron.cron_jobs["one"]])
     launched.assert_not_awaited()
+
+
+# The job ``one`` keeps a process running.  Its command is the one that make()
+# sets, so a restart finds the same job.
+PROCESS = CONFIG.replace(
+    "    command: ignored\n",
+    """\
+    command:
+      - {}
+      - -c
+      - pass
+    onFailure:
+      retry:
+        maximumRetries: -1
+        initialDelay: 0.1
+        maximumDelay: 0.1
+        backoffMultiplier: 1
+""".format(sys.executable),
+    1,
+)
+
+
+async def _start_process_daemon(factory, monkeypatch, state=""):
+    monkeypatch.setattr("cronstable.platform.os_boot_id", lambda: "boot-A")
+    factory = functools.partial(factory, extra_state=state)
+    cron = await make(factory, monkeypatch, PROCESS)
+    return cron, cron.cron_jobs["one"]
+
+
+def _refuse_next_entry(cron, monkeypatch, lands, seconds=0):
+    """Let the next write to a pool time out, whether it ``lands`` or not.
+
+    Returns the list that gets the arguments of the write.
+    """
+    backend = cron.state_backend
+    mutate = backend.mutate_document
+    write = []
+
+    async def time_out(*args):
+        monkeypatch.setattr(backend, "mutate_document", mutate)
+        if lands:
+            await mutate(*args)
+        write.extend(args)
+        await asyncio.sleep(seconds)
+        raise TimeoutError
+
+    monkeypatch.setattr(backend, "mutate_document", time_out)
+    return write
+
+
+def _lose_next_answer(cron, monkeypatch):
+    """Let the next entry reach its pool, but time out all the same.
+
+    Returns the set that gets the task that asked the pool.
+    """
+    change = cron._pools._change
+    asked = set()
+
+    async def time_out(pool, action, **options):
+        result = await change(pool, action, **options)
+        if action.__name__ == "add" and not asked:
+            asked.add(asyncio.current_task())
+            raise TimeoutError
+        return result
+
+    monkeypatch.setattr(cron._pools, "_change", time_out)
+    return asked
+
+
+@pytest.mark.parametrize("lands", ["never", "before the error", "after it"])
+@pytest.mark.parametrize("then", ["retry", "queue", "restart"])
+async def test_process_that_its_pool_refuses_starts_once(
+    dag_cron, monkeypatch, caplog, lands, then
+):
+    # The boot marker is on record, so only the retry can start the process.
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    write = _refuse_next_entry(cron, monkeypatch, lands == "before the error")
+    await cron._launch_boot_gated([job])
+    assert "Job one could not enter pool database" in caplog.text
+    if lands == "after it":
+        await cron.state_backend.mutate_document(*write)
+    await asyncio.sleep(0)
+    if then == "restart":
+        cron.retry_state["one"].task.cancel()
+    await _drain_pending(cron)
+    if then == "restart":
+        cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+        await cron._launch_boot_gated([job])
+    retry = cron.retry_state["one"].task
+    if then == "queue":
+        await cron._pools.tick()  # before the retry is due
+    await asyncio.wait({retry})
+    await cron._pools.tick()
+    assert len(cron.running_jobs["one"]) == 1
+    assert len((await cron._pools.snapshot())[0]["entries"]) == 1
+    await _reap_running(cron)
+
+
+async def test_late_first_entry_adds_no_second_process(dag_cron, monkeypatch):
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    late = _refuse_next_entry(cron, monkeypatch, False)
+    await cron.launch_scheduled_job(job)
+    await cron.retry_state["one"].task
+    await cron._pools.tick()
+    assert await _reap_running(cron)
+    await cron.state_backend.mutate_document(*late)
+    assert len((await cron._pools.snapshot())[0]["entries"]) == 1
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.parametrize("entry", ["first", "first, after a retry", "retry"])
+@pytest.mark.parametrize("end", ["finished", "canceled"])
+async def test_run_of_a_late_entry_ends_for_good(
+    dag_cron, monkeypatch, entry, end, recorded
+):
+    # On a shared store, no later run settles the saved retry.
+    shared = "  topology: shared\n"
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch, shared)
+    _refuse_next_entry(cron, monkeypatch, entry != "retry")
+    await cron._launch_boot_gated([job])
+    if entry == "retry":
+        landed = _refuse_next_entry(cron, monkeypatch, True, 60)
+        while not landed:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0)
+    if entry != "retry":
+        cron.retry_state["one"].task.cancel()  # It isn't due yet.
+    await _drain_pending(cron)
+    with monkeypatch.context() as patch:
+        if not recorded:
+            refuse = AsyncMock(side_effect=OSError("refused"))
+            patch.setattr(cron.state_backend, "append_record", refuse)
+        if entry == "first, after a retry":
+            await cron.schedule_retry_job("one", 0, 1)
+        await cron._pools.tick()
+        await _drain_pending(cron)
+    # A crash would leave these records.
+    retry = await cron._newest_retry_record(cron.state_backend, "one")
+    assert (retry["kind"] == "settled") == recorded
+    if end == "canceled":
+        await cron.cancel_job_by_name("one")
+    assert await _reap_running(cron)
+    await cron._drain_completions()
+    await _drain_pending(cron)
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch, shared)
+    assert "one" not in cron.retry_state
+
+
+@pytest.mark.parametrize("end", ["edit", "edit and undo", "queueTimeout"])
+async def test_process_starts_after_its_late_entry_ends_unseen(
+    dag_cron, monkeypatch, end
+):
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    _refuse_next_entry(cron, monkeypatch, True)
+    await cron._launch_boot_gated([job])
+    cron.retry_state["one"].task.cancel()  # until the entry has ended
+    if end == "queueTimeout":
+
+        def expire(body):
+            for entry in body["entries"].values():
+                entry["expiresAt"] = 0
+            return body, None
+
+        await cron.state_backend.mutate_document(NAMESPACE, "database", expire)
+    else:
+        edited = PROCESS.replace("- pass", "- print()", 1)
+        cron._apply_reload(parse_config_string(edited, ""))
+        await cron._pools.tick()  # cancels the entry of the old definition
+        if end == "edit and undo":
+            cron._apply_reload(parse_config_string(PROCESS, ""))
+    await cron.schedule_retry_job("one", 0, 1)
+    await cron._pools.tick()
+    assert await _reap_running(cron)
+
+
+@pytest.mark.parametrize(
+    "lease, first",
+    [
+        (0, "queue"),
+        (0, "queue while the retry asks"),
+        (0, "retry"),
+        (1e10, "retry"),
+        (1e10, "retry, and the pool never learns"),
+        (1e10, "restart"),
+    ],
+)
+@pytest.mark.parametrize("refused", [False, True])
+async def test_process_whose_end_the_pool_misses_starts_once(
+    dag_cron, monkeypatch, lease, first, refused
+):
+    # The queue starts the run again if its lease has ended.
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    if refused:
+        _refuse_next_entry(cron, monkeypatch, False)
+    await cron._launch_boot_gated([job])
+    if refused:  # The run is the first retry.
+        await asyncio.wait({cron.retry_state["one"].task})
+    await cron._pools.tick()
+    (run,) = cron.running_jobs["one"]
+    (ticket,) = cron._pools.held.values()
+    await run.wait()
+    run.retcode = 1
+    if first == "restart":
+        cron._stop_event.set()  # the retry is saved, but doesn't start
+    await cron._handle_finished_job(run)
+    await cron._drain_completions()
+    retry = cron.retry_state["one"].task
+
+    def lose_the_end(body, leaseUntil=lease):
+        body["entries"][ticket.key].update(
+            state="running",
+            owner=ticket.owner,
+            leaseUntil=leaseUntil,
+            expiresAt=2e10,
+        )
+        return body, None
+
+    mutate = cron.state_backend.mutate_document
+    await mutate(NAMESPACE, "database", lose_the_end)
+    if first == "queue":
+        await cron._pools.tick()
+    elif first == "queue while the retry asks":
+        retry_current = cron._pools.retry_current
+
+        async def slow(guard):
+            monkeypatch.setattr(cron._pools, "retry_current", retry_current)
+            await cron._pools.tick()
+            return await retry_current(guard)
+
+        monkeypatch.setattr(cron._pools, "retry_current", slow)
+    elif first == "restart":
+        await _drain_pending(cron)
+        cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+        retry = cron.retry_state["one"].task
+    await asyncio.wait({retry})
+    if first == "restart":
+        lose_the_end = functools.partial(lose_the_end, leaseUntil=0)
+        await mutate(NAMESPACE, "database", lose_the_end)
+    elif first == "retry, and the pool never learns":  # after a crash
+
+        def end_leases(body, now):
+            for entry in body["entries"].values():
+                entry["leaseUntil"] = 0
+
+        await cron._pools._change("database", end_leases)
+    else:
+        await cron._pools.finish(ticket)
+    await cron._pools.tick()
+    assert len(cron.running_jobs["one"]) == 1
+    assert not (await cron._pools.snapshot())[0]["queued"]
+    await _reap_running(cron)
+
+
+async def test_retry_that_asks_again_keeps_its_process(dag_cron, monkeypatch):
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    await cron.launch_scheduled_job(job)
+    await cron._pools.tick()
+    (run,) = cron.running_jobs["one"]
+    await run.wait()
+    run.retcode = 1
+    retry = _lose_next_answer(cron, monkeypatch)
+    await cron._handle_finished_job(run)
+    while not retry:
+        await asyncio.sleep(0.01)
+    await cron._pools.tick()  # starts the process again
+    await asyncio.wait(retry)
+    await cron._pools.tick()  # stops a process whose entry has ended
+    assert [ticket.valid for ticket in cron._pools.held.values()] == [True]
+    await _reap_running(cron)
+
+
+@pytest.mark.parametrize("refused", ["late", "full queue"])
+async def test_canceled_first_entry_stays_canceled(
+    dag_cron, monkeypatch, refused
+):
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    pools = cron._pools
+    if refused == "late":
+        _refuse_next_entry(cron, monkeypatch, True)
+        others = []
+    else:
+        others = [await pools.enqueue(cron.cron_jobs["two"]) for _ in "1234"]
+    await cron._launch_boot_gated([job])
+    retry = cron.retry_state["one"].task
+    for entry in others:
+        await pools.cancel("database", entry["id"])
+    if others:
+        await retry
+    (entry,) = [
+        e for e in (await pools.snapshot())[0]["entries"] if e["job"] == "one"
+    ]
+    await pools.cancel("database", entry["id"])
+    await retry
+    await _drain_pending(cron)
+    assert not (await pools.snapshot())[0]["queued"]
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    assert "one" not in cron.retry_state
+
+
+@pytest.mark.parametrize(
+    "guard, leads, waits",
+    [
+        (None, True, [1, 2, 4, 8, 16, 30, 30]),
+        (None, False, [1] * 7),
+        ({}, True, [1] * 7),
+    ],
+)
+async def test_only_the_wait_of_a_refused_boot_run_grows(
+    dag_cron, monkeypatch, caplog, guard, leads, waits
+):
+    caplog.set_level("INFO")
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    state = cron.retry_state["one"] = JobRetryState(1, 1, 1)
+    state.pool_retry = guard
+    allows = Mock(side_effect=[leads] * 7 + [True])
+    monkeypatch.setattr(cron, "_cluster_allows", allows)
+    decide = AsyncMock(side_effect=["defer"] * 7 * leads + ["launch"])
+    monkeypatch.setattr(cron, "_retry_consume_decision", decide)
+    sleep = AsyncMock()
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "sleep", sleep)
+        await cron.schedule_retry_job("one", 0, 1)
+    assert [call.args[0] for call in sleep.await_args_list] == [0, *waits]
+    assert (
+        "retry (#1) deferred; re-checking in 1.0 seconds" in caplog.text
+    ) == leads
+
+
+async def test_process_waits_for_room_in_the_queue(dag_cron, monkeypatch):
+    monkeypatch.setattr("cronstable.cron.RETRY_GATE_RECHECK_FLOOR", 0.1)
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    for _ in range(4):
+        await cron.start_job("two")
+    await cron.launch_scheduled_job(job)
+    retry = cron.retry_state["one"].task
+    await asyncio.sleep(0.3)
+    assert not retry.done()
+    await cron._pools.tick()
+    await _reap_running(cron)
+    await retry
+    await cron._pools.tick()
+    await _reap_running(cron)
+    await cron._pools.tick()
+    assert len(cron.running_jobs["one"]) == 1
+    await _reap_running(cron)
+
+
+@pytest.mark.parametrize("retries, queued", [(-1, 0), (3, 1)])
+async def test_cancel_during_the_first_entry(
+    dag_cron, monkeypatch, caplog, retries, queued
+):
+    # A process ends with its retries, but the run of a job goes on.
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    _allow_retries(job, retries)
+    flush = cron._pools._flush_retry_settlements
+
+    async def cancel(pool):
+        if "one" in cron.retry_state:
+            monkeypatch.setattr(cron._pools, "_flush_retry_settlements", flush)
+            await cron.cancel_job_retries("one")
+
+    monkeypatch.setattr(cron._pools, "_flush_retry_settlements", cancel)
+    retry = AsyncMock()
+    monkeypatch.setattr(cron, "_arm_next_retry", retry)
+    await cron.launch_scheduled_job(job)
+    refusal = "Job one could not enter pool database: canceled"
+    assert (refusal in caplog.text) != queued
+    assert (await cron._pools.snapshot())[0]["queued"] == queued
+    retry.assert_not_awaited()
+
+
+async def test_refused_boot_run_leaves_the_saved_retry(dag_cron, monkeypatch):
+    # After a crash at this point, only the saved retry starts the process.
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    saved = cron.retry_state["one"] = JobRetryState(1, 1, 1)
+    entry = await cron._pools.enqueue_job(job)
+    await cron._pools.finish(
+        await cron._pools.acquire("database", entry["id"])
+    )
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    _refuse_next_entry(cron, monkeypatch, False)
+    await cron.launch_scheduled_job(job)
+    await cron.launch_scheduled_job(job)  # the next retry counts as this run
+    cron.retry_state["one"].task.cancel()
+    assert not (await cron._pools.snapshot())[0]["queued"]
+    assert await cron._pools.retry_current(saved.pool_retry)
+    await cron.schedule_retry_job("one", 0, 1)
+    assert not await cron._pools.retry_current(saved.pool_retry)
+
+
+@pytest.mark.parametrize(
+    "case, queued",
+    [
+        ("same host", 1),
+        ("no host", 1),  # an entry of an earlier version
+        ("other host", 2),
+        ("elected node", 1),
+        ("canceled", 1),
+        ("by hand", 2),
+    ],
+)
+async def test_boot_run_joins_the_interrupted_run_of_the_process(
+    dag_cron, monkeypatch, case, queued
+):
+    # If the boot marker can't be read, the boot run starts again.
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    state = cron.retry_state["one"] = JobRetryState(1, 1, 1)
+    state.next_delay()
+    old = await cron._pools.enqueue_job(job, manual=case == "by hand")
+    lease = time.time() + 30 if case == "canceled" else 0
+
+    def interrupt(body):
+        entry = body["entries"][old["id"]]
+        entry.update(
+            state="running", leaseUntil=lease, expiresAt=time.time() + 60
+        )
+        if case == "no host":
+            del entry["payload"]["host"]
+        return body, None
+
+    await cron.state_backend.mutate_document(NAMESPACE, "database", interrupt)
+    if case == "canceled":
+        await cron.cancel_job_retries("one")
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    if case in ("other host", "elected node"):
+        cron._state_host = "other"
+    cron._elect_leader_configured = case == "elected node"
+    await cron.launch_scheduled_job(job)
+    pool = (await cron._pools.snapshot())[0]
+    assert pool["queued"] == queued
+    joined = case in ("same host", "no host", "elected node")
+    assert len(pool["entries"]) == (1 if joined else 2)
+    assert max(e["expiresAt"] for e in pool["entries"]) > time.time() + 60
+    if case == "same host":
+        # The process goes on where the interrupted run was.
+        await cron._pools.tick()
+        assert cron.retry_state["one"].count == 1
+        await _reap_running(cron)
+
+
+@pytest.mark.parametrize(
+    "host, ran_in, boot, starts",
+    [
+        ("this host", "boot-A", "boot-B", True),
+        ("this host", "boot-A", "boot-A", False),
+        ("this host", "boot-A", None, False),  # can't be read
+        ("this host", None, "boot-B", False),
+        ("other host", "boot-A", "boot-B", False),
+    ],
+)
+@pytest.mark.parametrize("ran_long", [False, True])
+async def test_process_starts_at_once_after_a_restart_of_the_computer(
+    dag_cron, monkeypatch, host, ran_in, boot, starts, ran_long
+):
+    # The lease of the run before the restart still seems to be valid, and
+    # keeps the last slot. If it ended after a jump of the clock, so could
+    # the wait for it.
+    before, job = await _start_process_daemon(dag_cron, monkeypatch)
+    await before._launch_boot_gated([job])
+    if host == "other host":
+        before._state_host = host
+    await before._pools.enqueue_job(job, manual=True)
+    monkeypatch.setattr("cronstable.platform.os_boot_id", lambda: ran_in)
+    await before._pools.tick()
+    assert len(before.running_jobs["one"]) == 2
+
+    def go_on(body, now):
+        for entry in list(body["entries"].values()):
+            if ran_long:  # than its queueTimeout
+                entry["expiresAt"] = 0
+            # The runs before these have finished.
+            old = {**entry, "id": "old " + entry["id"], "state": "finished"}
+            body["entries"][old["id"]] = old
+
+    await before._pools._change("database", go_on)
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    monkeypatch.setattr("cronstable.platform.os_boot_id", lambda: boot)
+    cron.retry_state["one"] = JobRetryState(1, 1, 1)
+    await cron._pools.enqueue_job(job)
+    await cron._pools.tick()
+    assert len(cron.running_jobs.get("one", [])) == starts
+    (pool,) = await cron._pools.snapshot()
+    states = [entry["state"] for entry in pool["entries"]]
+    # The queue starts the run again that someone started by hand.
+    assert states.count("running") == states.count("finished") == 2
+    assert states.count("queued") == (ran_long and not starts)
+    ended = [e for e in pool["entries"] if e["state"] == "cancelled"]
+    assert len(ended) == starts
+    assert all(entry["finishedAt"] for entry in ended)
+    for daemon in before, cron:
+        await _reap_running(daemon)
+
+
+@pytest.mark.parametrize("answer_lost", [False, True])
+async def test_saved_retry_starts_after_a_restart_of_the_computer(
+    dag_cron, monkeypatch, answer_lost
+):
+    # The process ran as the saved retry, so both have the same key. The boot
+    # marker can't be read, so the retry counts as the boot run.
+    shared = "  topology: shared\n"
+    before, job = await _start_process_daemon(dag_cron, monkeypatch, shared)
+    cron, _ = await _start_process_daemon(dag_cron, monkeypatch, shared)
+    state = before.retry_state["one"] = JobRetryState(1, 1, 1)
+    first = await before._pools.enqueue_job(job)
+    await before._pools.finish(
+        await before._pools.acquire("database", first["id"])
+    )
+    state.next_delay()
+    due = datetime.datetime.now(datetime.UTC)
+    before._persist_retry_pending(job, 1, due, state.pool_retry)
+    await before._pools.enqueue_job(job)
+    await before._pools.tick()
+    assert len(before.running_jobs["one"]) == 1
+    await _drain_pending(before)
+    monkeypatch.setattr("cronstable.platform.os_boot_id", lambda: "boot-B")
+    cron._reboot_marker_covers = AsyncMock(side_effect=OSError())
+    if answer_lost:
+        _lose_next_answer(cron, monkeypatch)
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    await cron.retry_state["one"].task
+    await cron._pools.tick()
+    assert len(cron.running_jobs["one"]) == 1
+    assert len((await cron._pools.snapshot())[0]["entries"]) == 2
+    for daemon in before, cron:
+        await _reap_running(daemon)
+
+
+async def test_boot_run_during_a_claim_starts_no_second_process(
+    dag_cron, monkeypatch
+):
+    # The entry waited for a slot when the computer restarted. Its claim has
+    # landed, but the daemon doesn't know yet, and its deadline is so near
+    # that it couldn't return to the queue.
+    before, job = await _start_process_daemon(dag_cron, monkeypatch)
+    await before._launch_boot_gated([job])
+    cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    change = cron._pools._change
+
+    async def claim(pool, action, **kwargs):
+        result = await change(pool, action, **kwargs)
+        if action.__name__ == "claim":
+            cron.retry_state["one"] = JobRetryState(1, 1, 1)
+            await cron._pools.enqueue_job(job)
+        return result
+
+    def near(body, now):
+        for entry in body["entries"].values():
+            entry["expiresAt"] = now + 10
+
+    await change("database", near)
+    monkeypatch.setattr(cron._pools, "_change", claim)
+    for _ in range(2):
+        await cron._pools.tick()
+    assert len(cron.running_jobs["one"]) == 1
+    assert len((await cron._pools.snapshot())[0]["entries"]) == 1
+    await _reap_running(cron)
 
 
 async def test_catchup_shutdown_preserves_one_receipt(dag_cron, monkeypatch):

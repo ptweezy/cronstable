@@ -12326,13 +12326,22 @@ class Cron:
             finally:
                 self._fire_tasks.discard(fire)
             return
-        await self._begin_retry_sequence(job)
+        ladder = None
+        if not self._supervised(job):
+            await self._begin_retry_sequence(job)
+        elif job.name in self.retry_state:
+            return  # its queue entry or its saved retry is the boot run
+        else:
+            ladder = self.retry_state[job.name] = self._ladder_at(job, 0)
         try:
             await self.maybe_launch_job(job)
         except (PoolError, *POOL_UNAVAILABLE) as ex:
             logger.warning(
                 "Job %s could not enter pool %s: %s", job.name, job.pool, ex
             )
+            # The boot marker keeps the next start from running the job.
+            if ladder and self.retry_state.get(job.name) is ladder:
+                await self._arm_next_retry(job.name, ladder)
 
     async def _begin_retry_sequence(
         self, job: JobConfig
@@ -12506,6 +12515,20 @@ class Cron:
         state.unclaimed = False
         return state, state
 
+    def _end_refused_run(self, name: str) -> None:
+        """End the retry of a boot run that the pool only seemed to refuse.
+
+        The process starts now, so neither the retry's timer nor its saved
+        record may start it again.
+        """
+        state = self.retry_state.get(name)
+        if state is None or not state.count or state.pool_retry is not None:
+            return
+        state.cancelled = True
+        if state.task is not None:
+            state.task.cancel()
+        self._persist_retry_settled(name, "launched", state.count)
+
     @staticmethod
     def _hand_back_retry_ladder(reclaimed: JobRetryState | None) -> None:
         """Mark a fire's ladder unclaimed: the cluster slot dropped the
@@ -12621,6 +12644,8 @@ class Cron:
                 )
                 retry_state.count = saved["count"]
                 retry_state.pool_retry = pool_ticket.payload.get("retryGuard")
+                retry_state.pool_claim = pool_ticket.owner
+                self._end_refused_run(job.name)
                 self.retry_state[job.name] = retry_state
                 self._restored_retries.add(job.name)
         run_token: str | None = None
@@ -16171,16 +16196,26 @@ class Cron:
                 # while we deliberated: nothing left to keep alive.
                 return
             recheck = max(delay, RETRY_GATE_RECHECK_FLOOR)
+            if allowed and job.pool is not None and state.pool_retry is None:
+                # A full queue can stay full for hours, and each look costs an
+                # operation on the pool's document.
+                recheck = max(
+                    recheck, min(30, recheck * 2 ** min(deferrals, 5))
+                )
             # first deferral at INFO, repeats at DEBUG (a long outage
             # with a tiny initialDelay would otherwise spam this line).
             log = logger.info if deferrals == 0 else logger.debug
             deferrals += 1
             log(
-                "Cron job %s retry (#%i) deferred: the cluster does not "
-                "currently allow this node to run it and no other node "
-                "positively owns it; re-checking in %.1f seconds",
+                "Cron job %s retry (#%i) deferred%s; re-checking in %.1f "
+                "seconds",
                 job_name,
                 retry_num,
+                # _retry_consume_ok has logged the other reasons
+                ""
+                if allowed
+                else ": the cluster does not currently allow this node to run "
+                "it and no other node positively owns it",
                 recheck,
             )
             await asyncio.sleep(recheck)
@@ -16224,8 +16259,13 @@ class Cron:
             yield
         except asyncio.CancelledError:
             state = self.retry_state.get(job.name)
-            # whatever else cancels the task ends or advances the ladder
-            if state is not None and state.count == retry_num:
+            # whatever else cancels the task ends, advances, or replaces the
+            # ladder
+            if (
+                state is not None
+                and state.count == retry_num
+                and state.task is asyncio.current_task()
+            ):
                 write = self._persist_retry_pending(
                     job, retry_num, get_now(datetime.UTC)
                 )
@@ -16522,10 +16562,17 @@ class Cron:
             state = self.retry_state.get(job_name)
             if state is None or state.cancelled:
                 return False
+            if state.count < retry_num:
+                # The run before this retry has started again, because the
+                # pool didn't learn of its end.
+                return True
+            first = state.pool_retry is None
             try:
                 if not await self._pools.retry_current(state.pool_retry):
                     state.cancelled = True
                     return False
+                if self.retry_state.get(job_name) is not state:
+                    return True  # it has started again in the meantime
                 await self._pools.enqueue_job(job)
             except (PoolError, *POOL_UNAVAILABLE) as ex:
                 if not quiet:
@@ -16536,6 +16583,11 @@ class Cron:
                         ex,
                     )
                 return False
+            if first:
+                # From here on, the entry is the boot run. Someone can cancel
+                # it, and a restart must not undo that.
+                self._persist_retry_settled(job_name, "launched", retry_num)
+                return True
             # Leave the pending ledger row in place: a restart finds this
             # same receipt, and a later completion/attempt supersedes it.
             # Settling before admission would lose a rejected retry; settling

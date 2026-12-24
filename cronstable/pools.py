@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from cronstable import _json
+from cronstable import _json, platform
 from cronstable.fingerprint import job_digest_cached
 from cronstable.state import DOC_KEEP, _DocumentUnreadable
 
@@ -80,6 +80,12 @@ class RetrySettlement:
     generation: str
     reason: str
     previous: str | None = None
+
+
+# why the dispatcher cancels an entry
+CHANGED = "job removed, disabled, or configuration changed"
+# why a supervised process gets a new entry
+RESTARTED = "the computer restarted"
 
 
 def _maintain(body: dict[str, Any], now: float) -> None:
@@ -283,11 +289,57 @@ class PoolScheduler:
         conf = self.cron.pool_config.get(job.pool)
         if conf is None:
             raise PoolError("unknown pool {!r}".format(job.pool))
+        # Only for the boot run of a supervised process, or for the retry of
+        # one that the pool seemed to refuse.
+        first = (
+            retry_state is not None
+            and retry_state.pool_retry is None
+            and self.cron._supervised(job)
+        )
+        if first:
+            # A try that timed out can have landed, and its run can be over.
+            # The dispatcher cancels it if the job has changed since.
+            generation = retry_state.first_entry = (
+                retry_state.first_entry or uuid.uuid4().hex
+            )
+            key = self._key(("first", generation, job_digest_cached(job)))
 
         def add(body, now):
+            if first and retry_state.cancelled:
+                raise PoolError("canceled")
+            if retry_state is not None and self.cron._supervised(job):
+                self._end_runs_before_boot(body, job, now)
+                # The pool may not know yet that the run before this retry
+                # has ended, and a crash could keep it from learning that. A
+                # try that timed out can have started the retry itself.
+                for old in body["entries"].values():
+                    if (
+                        old["owner"] == retry_state.pool_claim
+                        and old["id"] != key
+                    ):
+                        old.update(
+                            state="finished",
+                            reason=None,
+                            finishedAt=now,
+                            owner=None,
+                        )
+                # The queue starts a run again that a crash or a lost lease
+                # cut off.
+                old = self._process_entry(body, job)
+                if old is not None:
+                    old["expiresAt"] = max(
+                        old["expiresAt"], now + job.queueTimeout
+                    )
+                    return old
             old = body["entries"].get(key)
             if old is not None and not (
-                resume and old["state"] in ("cancelled", "expired")
+                (resume and old["state"] in ("cancelled", "expired"))
+                # Nobody has learned of a first entry that landed late, so
+                # only its run or a cancel by hand is final.
+                or (first and old["state"] == "expired")
+                or (first and old.get("reason") == CHANGED)
+                # The saved retry can be the run before the restart.
+                or old.get("reason") == RESTARTED
             ):
                 return old
             if body["slots"] != conf["slots"]:
@@ -301,6 +353,10 @@ class PoolScheduler:
             context = dict(payload or {})
             if retry_state is not None:
                 scope = self._retry_scope(job.name, context.get("targetHost"))
+                if first:
+                    # The retries of earlier runs stay valid until their
+                    # successor is in the queue.
+                    body.setdefault("retryGenerations", {})[scope] = generation
                 guard = retry_state.pool_retry or {
                     "pool": job.pool,
                     "scope": scope,
@@ -375,6 +431,7 @@ class PoolScheduler:
             "catchupAfter": catchup_after.isoformat()
             if catchup_after is not None
             else None,
+            "host": self.cron._state_host,
             "targetHost": self.cron._state_host
             if manual or job.clusterPolicy == "EveryNode"
             else None,
@@ -422,10 +479,57 @@ class PoolScheduler:
         if entry["state"] == "running":
             # The entry of a run that a crash interrupted returns to the
             # queue when its lease ends, and expires if its deadline passed.
-            return (job.pool, entry["id"]) in self.held or (
+            return self._claimed_here(entry) or (
                 entry["leaseUntil"] < entry["expiresAt"]
             )
         return entry["state"] == "queued"
+
+    def _claimed_here(self, entry):
+        """Whether ``entry`` is this daemon's.
+
+        A claim can have landed before the daemon knows and holds its ticket.
+        """
+        return (entry["owner"] or "").startswith(self.cron._proc_token + ":")
+
+    def _process_entry(self, body, job):
+        """The entry that still runs the supervised process of ``job``, or
+        None if the process needs a new one."""
+        one_node = self.cron._runs_on_one_node(job)
+        for entry in self._entries_here(body, job):
+            payload = entry["payload"]
+            if (
+                payload.get("retryGuard")
+                and (
+                    one_node
+                    # an entry of an earlier version names no host
+                    or payload.get("host") in (None, self.cron._state_host)
+                )
+                and self._still_runs(job, entry)
+                and self._retry_current(body, payload)
+            ):
+                return entry
+        return None
+
+    def _end_runs_before_boot(self, body, job, now):
+        """Cancel the entries that ran the process of ``job`` before this
+        computer restarted, whatever their leases and deadlines say."""
+        boot = platform.os_boot_id()
+        for entry in self._entries_here(body, job):
+            payload = entry["payload"]
+            host, ran_in = payload.get("ranOn") or (None, None)
+            if (
+                entry["state"] not in TERMINAL
+                and payload.get("retryGuard")
+                and host == self.cron._state_host
+                and None not in (boot, ran_in)
+                and boot != ran_in
+            ):
+                entry.update(
+                    state="cancelled",
+                    reason=RESTARTED,
+                    finishedAt=now,
+                    owner=None,
+                )
 
     async def scheduled_slots(self, job):
         """The slots of ``job`` whose runs finished in its pool or are still
@@ -444,10 +548,7 @@ class PoolScheduler:
                     if self._retry_superseded(body, payload):
                         continue
                     # another daemon's run can have begun before a missed slot
-                    if (
-                        entry["state"] == "queued"
-                        or (job.pool, entry["id"]) in self.held
-                    ):
+                    if entry["state"] == "queued" or self._claimed_here(entry):
                         waiting = True
                         entry["expiresAt"] = max(
                             entry["expiresAt"], now + job.queueTimeout
@@ -595,6 +696,7 @@ class PoolScheduler:
         if (pool, key) in self.held:
             return None, False
         owner = self.cron._proc_token + ":" + uuid.uuid4().hex
+        ran_on = [self.cron._state_host, platform.os_boot_id()]
         backend = self.cron.state_backend
         cut = False
 
@@ -617,6 +719,7 @@ class PoolScheduler:
             entry.update(
                 state="running", owner=owner, leaseUntil=now + LEASE_SECONDS
             )
+            entry["payload"]["ranOn"] = ran_on
             return copy.deepcopy(entry), False
 
         started = time.monotonic()
@@ -835,7 +938,7 @@ class PoolScheduler:
             await self.cancel(
                 pool,
                 entry["id"],
-                "job removed, disabled, or configuration changed",
+                CHANGED,
             )
             queue.left(entry)
             return
