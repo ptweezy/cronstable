@@ -655,11 +655,13 @@ class PoolScheduler:
         scopes = {self._retry_scope(name, self.cron._state_host)}
         if job is None or job.clusterPolicy != "EveryNode":
             scopes.add(self._retry_scope(name, None))
+        # all of them first, so that jobs that start together share writes
         for pool in self.cron.pool_config:
             for scope in scopes:
                 self._retry_settlements.setdefault(
                     (pool, scope), RetrySettlement(uuid.uuid4().hex, reason)
                 )
+        for pool in self.cron.pool_config:
             try:
                 await self._flush_retry_settlements(pool)
             except (PoolError, *POOL_UNAVAILABLE):
@@ -667,40 +669,47 @@ class PoolScheduler:
         self.service()
 
     async def _flush_retry_settlements(self, pool):
-        for (name, scope), settlement in list(self._retry_settlements.items()):
-            if name != pool:
-                continue
+        if not any(name == pool for name, _ in self._retry_settlements):
+            return
 
-            def settle(body, now, scope=scope, settlement=settlement):
-                generations = body.setdefault("retryGenerations", {})
+        def settle(body, now):
+            # read here, so that one write serves all jobs that start together
+            pending = {
+                scope: settlement
+                for (name, scope), settlement in (
+                    self._retry_settlements.copy().items()
+                )
+                if name == pool
+            }
+            generations = body.setdefault("retryGenerations", {})
+            settled = {}
+            for scope, settlement in pending.items():
                 current = generations.get(scope, "")
                 if settlement.previous is None:
                     settlement.previous = current
-                if current != settlement.previous:
-                    # A timed-out mutation can land after its retry. Never
-                    # repeat cancellation or overwrite a newer generation.
-                    return
-                generations[scope] = settlement.generation
-                for entry in body["entries"].values():
-                    payload = entry["payload"]
-                    retry = payload.get("retry")
-                    if (
-                        retry is None
-                        or self._retry_scope(
-                            entry["job"], payload.get("targetHost")
-                        )
-                        != scope
-                    ):
-                        continue
-                    payload["retryCancelled"] = True
-                    if entry["state"] == "queued" and retry["count"] > 0:
-                        entry.update(
-                            state="cancelled",
-                            reason=settlement.reason,
-                            finishedAt=now,
-                        )
+                # A timed-out mutation can land after its retry. Never
+                # repeat cancellation or overwrite a newer generation.
+                if current == settlement.previous:
+                    generations[scope] = settlement.generation
+                    settled[scope] = settlement
+            for entry in body["entries"].values():
+                payload = entry["payload"]
+                retry = payload.get("retry")
+                settlement = settled.get(
+                    self._retry_scope(entry["job"], payload.get("targetHost"))
+                )
+                if retry is None or settlement is None:
+                    continue
+                payload["retryCancelled"] = True
+                if entry["state"] == "queued" and retry["count"] > 0:
+                    entry.update(
+                        state="cancelled",
+                        reason=settlement.reason,
+                        finishedAt=now,
+                    )
+            return pending
 
-            await self._change(pool, settle)
+        for scope, settlement in (await self._change(pool, settle)).items():
             if self._retry_settlements.get((pool, scope)) == settlement:
                 del self._retry_settlements[(pool, scope)]
 

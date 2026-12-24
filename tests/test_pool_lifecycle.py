@@ -11,7 +11,12 @@ import pytest
 
 from cronstable.config import parse_config_string
 from cronstable.job import JobRetryState
-from cronstable.pools import NAMESPACE, PoolError, PoolScheduler
+from cronstable.pools import (
+    NAMESPACE,
+    PoolError,
+    PoolScheduler,
+    RetrySettlement,
+)
 from tests._helpers import (
     _drain_pending,
     _newest,
@@ -1264,12 +1269,40 @@ async def test_deferred_settlement_retries_before_dispatch(
     assert (await cron._pools.snapshot())[0]["queued"] == 0
 
 
-async def test_late_settlement_does_not_cancel_a_new_generation(
+async def test_jobs_that_start_together_share_a_settlement(
     dag_cron, monkeypatch
 ):
+    # Otherwise, many jobs hold up all others if the store is slow.
     cron = await make(dag_cron, monkeypatch)
-    job = cron.cron_jobs["one"]
-    _allow_retries(job)
+    cron.pool_config["other"] = cron.pool_config["database"]
+    pools = cron._pools
+    change, writes = pools._change, []
+    newer = RetrySettlement("newer", "superseded")
+
+    async def slow_change(pool, action, **kwargs):
+        writes.append(pool)
+        for job in "two", "three":
+            pools._retry_settlements.setdefault(
+                (pool, job), RetrySettlement(job, "superseded")
+            )
+        result = await change(pool, action, **kwargs)
+        pools._retry_settlements[pool, "two"] = newer
+        return result
+
+    monkeypatch.setattr(pools, "_change", slow_change)
+    await pools.settle_retries("one", "superseded")
+    assert writes == ["database", "other"]
+    assert pools._retry_settlements == {
+        ("database", "two"): newer,
+        ("other", "two"): newer,
+    }
+
+
+@pytest.mark.parametrize("peer", [False, True])
+async def test_late_settlement_does_not_cancel_a_new_generation(
+    dag_cron, monkeypatch, peer
+):
+    first = cron = await make(dag_cron, monkeypatch)
     original = cron._pools._change
     callbacks = []
 
@@ -1281,10 +1314,16 @@ async def test_late_settlement_does_not_cancel_a_new_generation(
     with monkeypatch.context() as patch:
         patch.setattr(cron._pools, "_change", timeout_after_write)
         await cron.cancel_job_retries("one")
+    if peer:  # starts the job before this daemon tries again
+        cron = await make(dag_cron, monkeypatch)
+    job = cron.cron_jobs["one"]
+    _allow_retries(job)
     await cron.launch_scheduled_job(job)
     current = cron.retry_state["one"]
     for pool, action in callbacks:
         await original(pool, action)
+    await first._pools._flush_retry_settlements("database")
+    assert not first._pools._retry_settlements
     assert await cron._pools.retry_current(current.pool_retry)
     await cron._pools.tick()
     assert cron.running_jobs["one"][0].retry_state is not None

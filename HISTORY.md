@@ -125,6 +125,10 @@
   start or an edit of `state:`. Jobs with `concurrencyScope: cluster` that
   are due together get their cluster-wide slots too. The first ones check the
   state store's file locks, and simultaneous checks don't disturb each other.
+- A job that enters a pool costs the same number of store operations, however
+  many start at the same time. At a low `maxOpsPerSecond` or on a very slow
+  network share, many pooled jobs can still make the others start several
+  seconds late.
 - When cronstable stops during a workflow run, it starts no further task after
   its last running job ends, so it can't exit before a task that it started.
   The run continues when the daemon starts again, or on another node that
