@@ -192,7 +192,9 @@
   `amd64v3`, and `arm64` images include, a webhook's server or a push relay
   can't fill the daemon's memory or hold up its jobs with data that it sends
   while a report or an alert is on its way, for example with a stream of
-  `100 Continue` responses.
+  `100 Continue` responses. A server that resets each new `https` connection
+  at once, such as a load balancer without a backend, can't crash the daemon
+  or cost it run records.
 - Push alerts that go out at the same moment share one name lookup, as webhook
   reports do, so a slow name server doesn't use up the timeout of each alert.
 - Mail reports that wait for a name server, for example while it's down, don't

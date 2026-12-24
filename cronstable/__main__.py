@@ -850,8 +850,32 @@ def _new_event_loop():  # pragma: no cover
         except ImportError:
             pass
         else:
-            return uvloop.new_event_loop()
+            loop = uvloop.new_event_loop()
+            _detach_failed_sockets(loop)
+            return loop
     return asyncio.new_event_loop()
+
+
+def _detach_failed_sockets(loop) -> None:
+    """Keep a failed connection from closing some other file.
+
+    If a server resets a connection before the TLS handshake starts, uvloop
+    0.23 closes the descriptor without telling the socket object.  Freed
+    later, the object would close whatever file has the number by then, so
+    the daemon could lose a record, or libuv could abort it.  uvloop 0.24
+    has the fix.
+    """
+    connect = loop.create_connection
+
+    async def create_connection(*args, sock=None, **kwargs):
+        try:
+            return await connect(*args, sock=sock, **kwargs)
+        except BaseException:
+            if sock is not None:
+                sock.detach()
+            raise
+
+    loop.create_connection = create_connection
 
 
 def _separate_name_lookups(loop) -> None:
