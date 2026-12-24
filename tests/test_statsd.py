@@ -1,15 +1,26 @@
 """Tests for the statsd metric emitters.
 
-Exercise the UDP client protocol's datagram/error callbacks and the
-resource-usage and resource-limit arms of the per-job metric writer.
+Exercise the UDP client protocol's datagram/error callbacks, the closing of
+its endpoints, and the resource-usage and resource-limit arms of the per-job
+metric writer.
 """
 
+import asyncio
 import logging
+import socket
+from asyncio import proactor_events
+from types import SimpleNamespace
 
 import pytest
 
 from cronstable.limits import LimitsRecord
-from cronstable.statsd import StatsdClientProtocol, StatsdJobMetricWriter
+from cronstable.statsd import (
+    StatsdClientProtocol,
+    StatsdJobMetricWriter,
+    close_endpoints,
+    in_background,
+    send_to_statsd,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -36,6 +47,50 @@ def test_client_protocol_error_received_logs_the_exception_detail(caplog):
     assert "UDP error received" in caplog.text
     # the placeholder must interpolate the actual exception, not drop it
     assert "network is unreachable" in caplog.text
+
+
+@pytest.mark.parametrize("error", [None, OSError("no route to host")])
+async def test_close_endpoints_closes_a_socket_on_windows(monkeypatch, error):
+    # asyncio's transport for Windows, on every system.  Windows reports a
+    # datagram as sent some turns of the loop after it was handed over.
+    loop = asyncio.get_running_loop()
+    address = ("127.0.0.1", 8125)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.connect(address)
+    sent = []
+
+    async def send(data):
+        for _ in range(3):
+            await asyncio.sleep(0)
+        if error is not None:
+            raise error
+        sent.append(data)
+
+    async def create_datagram_endpoint(protocol_factory, remote_addr):
+        proactor = SimpleNamespace(
+            recv=lambda sock, size: loop.create_future(),
+            send=lambda sock, data: loop.create_task(send(data)),
+        )
+        opened, protocol = loop.create_future(), protocol_factory()
+        transport = proactor_events._ProactorDatagramTransport(
+            SimpleNamespace(call_soon=loop.call_soon, _proactor=proactor),
+            sock,
+            protocol,
+            remote_addr,
+            opened,
+        )
+        await opened
+        return transport, protocol
+
+    monkeypatch.setattr(
+        loop, "create_datagram_endpoint", create_datagram_endpoint
+    )
+    for metric in ("a", "b", "c"):
+        in_background(send_to_statsd(*address, metric))
+    await close_endpoints()
+    await asyncio.sleep(0)
+    assert sock.fileno() == -1
+    assert sent == ([b"a", b"b", b"c"] if error is None else [])
 
 
 class _FakeUsage:

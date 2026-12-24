@@ -198,12 +198,17 @@ async def close_endpoints() -> None:
         if not task.cancelled() and task.exception() is None:
             transport = task.result()[0]
             # On Windows, one datagram goes out per turn of the loop, and a
-            # failed one can leave the rest queued for good.
+            # failed one can leave the rest queued for good.  On some Python
+            # versions, close() leaves the socket open in both cases, so wait
+            # for the last write, and then use abort().
             for _ in range(10_000):
-                if not transport.get_write_buffer_size():
+                if not (
+                    transport.get_write_buffer_size()
+                    or getattr(transport, "_write_fut", None)
+                ):
                     break
                 await asyncio.sleep(0)
-            transport.close()
+            transport.abort()
 
 
 #: statsd wire-format metacharacters (CR, LF, ':', '|'), deleted from a
