@@ -268,13 +268,16 @@ async def test_the_wait_of_a_first_run_starts_again(dag_cron, monkeypatch):
     assert body["entries"][entry["id"]]["expiresAt"] > entry["expiresAt"]
 
 
-@pytest.mark.parametrize("deadline, saved", [(0, 1), (2e10, None)])
+@pytest.mark.parametrize("policy", ["Leader", "EveryNode"])
+@pytest.mark.parametrize("deadline, saved", [(0, 1), (2e10, None), (None, 1)])
 async def test_interrupted_boot_run_of_a_pool(
-    dag_cron, monkeypatch, deadline, saved
+    dag_cron, monkeypatch, deadline, saved, policy
 ):
-    # until its queue deadline, the queue starts the run again
+    # Until its queue deadline, the queue starts the run again. Without a
+    # deadline, the entry has given way to those of 100 later runs.
     cron = await make(dag_cron, monkeypatch)
     job = cron.cron_jobs["one"]
+    monkeypatch.setattr(job, "clusterPolicy", policy)
     monkeypatch.setitem(job.onFailure["retry"], "maximumRetries", -1)
     state = cron.retry_state["one"] = JobRetryState(1, 1, 1)
     key = (await cron._pools.enqueue_job(job))["id"]
@@ -284,6 +287,8 @@ async def test_interrupted_boot_run_of_a_pool(
         body["entries"][key].update(
             state="running", leaseUntil=1e10, expiresAt=deadline
         )
+        if deadline is None:
+            body["entries"].clear()
         return body, None
 
     await cron.state_backend.mutate_document(NAMESPACE, "database", run)
@@ -698,6 +703,43 @@ async def test_refused_boot_run_leaves_the_saved_retry(dag_cron, monkeypatch):
     assert await cron._pools.retry_current(saved.pool_retry)
     await cron.schedule_retry_job("one", 0, 1)
     assert not await cron._pools.retry_current(saved.pool_retry)
+
+
+async def test_process_of_a_pool_whose_interrupted_run_is_read_later(
+    dag_cron, monkeypatch
+):
+    # The process ran as the first retry, and its queue deadline has passed.
+    a, job = await _start_process_daemon(dag_cron, monkeypatch)
+    b, _ = await _start_process_daemon(dag_cron, monkeypatch)
+    assert await a._reboot_boot_gate(job)  # the marker
+    state = a.retry_state["one"] = JobRetryState(0, 1, 0)
+    first = await a._pools.enqueue_job(job)
+    await a._pools.cancel("database", first["id"])
+    state.next_delay()
+    await a.schedule_retry_job("one", 0, 1)
+    await _seed_orphan_open(a, "one", attempt=1)
+    await _drain_pending(a)
+
+    def expire(body):
+        for entry in body["entries"].values():
+            entry["expiresAt"] = 0
+        return body, None
+
+    await a.state_backend.mutate_document(NAMESPACE, "database", expire)
+    b._state_rehydrated = False
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            b.state_backend,
+            "newest_record_with",
+            AsyncMock(side_effect=OSError("boom")),
+        )
+        await b._rehydrate_from_state()
+    assert "one" not in b.retry_state
+    await b._read_unread_jobs()
+    assert b.retry_state["one"].count == 2
+    await b.retry_state["one"].task
+    await b._pools.tick()
+    assert await _reap_running(b)
 
 
 @pytest.mark.parametrize(

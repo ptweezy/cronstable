@@ -15359,6 +15359,8 @@ class Cron:
         if (
             name in self.retry_state
             or self._has_unrecorded_instance(name)
+            # its pool would take the saved retry for the interrupted run
+            or (job.pool is not None and name in self._unread_jobs)
             or (
                 name in self._retry_stand_ins
                 and self._boot_survivor_running(name)

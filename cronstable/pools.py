@@ -357,13 +357,9 @@ class PoolScheduler:
                     # The retries of earlier runs stay valid until their
                     # successor is in the queue.
                     body.setdefault("retryGenerations", {})[scope] = generation
-                guard = retry_state.pool_retry or {
-                    "pool": job.pool,
-                    "scope": scope,
-                    "generation": body.get("retryGenerations", {}).get(
-                        scope, ""
-                    ),
-                }
+                guard = retry_state.pool_retry or self._current_guard(
+                    body, job.pool, scope
+                )
                 context["retryGuard"] = guard
                 context["retryCancelled"] = retry_state.cancelled
                 context["retry"] = {
@@ -569,11 +565,23 @@ class PoolScheduler:
             for entry in self._entries_here(body, job)
             if entry["payload"].get("retryGuard")
         ]
-        if not entries or any(self._still_runs(job, e) for e in entries):
+        if any(self._still_runs(job, entry) for entry in entries):
             return None
-        return max(entries, key=lambda e: e["queuedAt"])["payload"][
-            "retryGuard"
-        ]
+        if entries:
+            return max(entries, key=lambda e: e["queuedAt"])["payload"][
+                "retryGuard"
+            ]
+        # The pool has removed the entry since (see _maintain).
+        return self._current_guard(
+            body,
+            job.pool,
+            self._retry_scope(
+                job.name,
+                self.cron._state_host
+                if job.clusterPolicy == "EveryNode"
+                else None,
+            ),
+        )
 
     def catchup_key(self, job, watermark, index):
         host = (
@@ -593,6 +601,14 @@ class PoolScheduler:
     @staticmethod
     def _retry_scope(name, host):
         return json.dumps([name, host], separators=(",", ":"))
+
+    @staticmethod
+    def _current_guard(body, pool, scope):
+        return {
+            "pool": pool,
+            "scope": scope,
+            "generation": body.get("retryGenerations", {}).get(scope, ""),
+        }
 
     @staticmethod
     def restore_retry(state, record):
