@@ -22,6 +22,7 @@ import signal
 import subprocess
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
@@ -633,6 +634,47 @@ async def test_rearm_leaves_a_deferred_boot_run_alone(
 
 
 @pytest.mark.parametrize(
+    "at_rearm, at_gate",
+    [(True, OSError()), (OSError(), True), (OSError(), False)],
+)
+async def test_one_failed_read_of_the_boot_marker_starts_one_copy(
+    stateful_cron, at_rearm, at_gate
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    cron._reboot_marker_covers = AsyncMock(side_effect=[at_rearm, at_gate])
+    calls, cron.maybe_launch_job = _count_launcher()
+    await _seed_pending(cron, "r", 3, _now_utc())
+    await cron._rehydrate_retries()
+    await cron.retry_state["r"].task
+    await cron.cancel_job_retries("r")  # the retry has succeeded
+    await cron._spawn_reboot_jobs()
+    assert calls == ["r"]
+
+
+async def test_a_retry_that_is_armed_after_the_boot_gate_of_its_job(
+    stateful_cron,
+):
+    # the gate of the next job takes longer
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB
+        + '  - name: z\n    command: ls\n    schedule: "@reboot"\n'
+    )
+    await _seed_pending(cron, "r", 3, _now_utc())
+    calls, cron.maybe_launch_job = _count_launcher()
+
+    async def gate(job):
+        if job.name == "z":
+            await cron._rehydrate_retries()
+        return True
+
+    cron._reboot_boot_gate = gate
+    cron._reboot_marker_covers = AsyncMock(return_value=True)
+    await cron._spawn_reboot_jobs()
+    await cron.retry_state["r"].task
+    assert sorted(calls) == ["r", "z"]
+
+
+@pytest.mark.parametrize(
     "ran, recorded, changes, saved, wait",
     [
         (3600, {"attempt": 4}, {}, 5, 0),
@@ -736,17 +778,19 @@ async def test_interrupted_boot_run_before_a_reboot_of_the_computer(
 
 
 @pytest.mark.parametrize(
-    "topology, saved", [("single-node", None), ("shared", 1)]
+    "topology, age, saved",
+    [("single-node", 0, None), ("single-node", 60, 1), ("shared", 0, 1)],
 )
 async def test_interrupted_boot_run_that_is_on_record(
-    stateful_cron, topology, saved
+    stateful_cron, topology, age, saved
 ):
-    # on a shared store, the newest run can be a peer's
+    # the newest run can be an earlier one, or a peer's on a shared store
     cron = await stateful_cron(
         _REBOOT_KEEPALIVE_JOB, extra_state=f"  topology: {topology}\n"
     )
     now = _now_utc()
-    cron.last_run["r"] = SimpleNamespace(started_at=now, finished_at=now)
+    ended = now - datetime.timedelta(seconds=age)
+    cron.last_run["r"] = SimpleNamespace(started_at=ended, finished_at=ended)
     await _seed_orphan_open(cron, "r", attempt=0, started_at=now.isoformat())
     await cron._reconcile_inflight()
     await _drain_state_writes(cron)

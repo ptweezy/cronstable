@@ -1412,13 +1412,14 @@ async def test_rehydrate_rehydrate_retries_durable_lookup_cancelled(tmp_path):
 
 
 async def test_rehydrate_rehydrate_retries_reboot_marker_error(tmp_path):
-    # an @reboot pending whose boot-marker probe errors reads as not-covered:
-    # the stale ladder is settled (superseded-by-reboot), never re-armed.
+    # an @reboot pending whose boot-marker probe errors is re-armed: settling
+    # it would lose the retry of a boot run that the marker covers.
     cron = await _rehydrate_state_cron(tmp_path, _REBOOT_RETRY_REHYDRATE)
     await _rehydrate_seed_pending_retry(cron, attempt=1)
     cron._reboot_marker_covers = _raise_oserror5
     await cron._rehydrate_retries()
-    assert "j" not in cron.retry_state
+    assert cron.retry_state["j"].count == 1
+    await cron.cancel_job_retries("j")
 
 
 async def test_rehydrate_rehydrate_retries_reboot_marker_cancelled(tmp_path):

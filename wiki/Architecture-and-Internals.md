@@ -1195,11 +1195,13 @@ one, the preceding flow is complete and retries die with the process):
     sequence).
 
   Conversely, a *covered* marker re-arms the pending retry, which is what lets
-  an `@reboot` `maximumRetries: -1` keep-alive survive daemon restarts. If a
-  crash interrupted its run, `_reconcile_crashed_run` records that retry before
-  the re-arm. A boot run that waits for an elected owner (see "Startup pass
-  (`@reboot`)" earlier) supersedes the retry whatever the marker says. Every
-  ambiguous case settles: the bias is no-run over double-run.
+  an `@reboot` `maximumRetries: -1` keep-alive survive daemon restarts. An
+  unreadable marker re-arms it too, and `_launch_boot_gated` starts no boot run
+  beside an armed retry. If a crash interrupted its run,
+  `_reconcile_crashed_run` records that retry before the re-arm. A boot run
+  that waits for an elected owner (see "Startup pass (`@reboot`)" earlier)
+  supersedes the retry whatever the marker says. Every other ambiguous case
+  settles: the bias is no-run over double-run.
 
 For the operator-facing options, see
 [failure detection and retries](Failure-Detection-and-Retries).

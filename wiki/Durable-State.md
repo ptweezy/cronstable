@@ -706,11 +706,14 @@ A pending record is **settled instead of re-armed** when:
   supersedes the previous retry sequence.
 
 If a saved retry's validity is ambiguous, cronstable settles it rather than
-risk launching a duplicate. Persistence has its own failure window: the initial
-`pending` record is written asynchronously, so a crash before the write
-completes can prevent that retry from being restored. Rejected writes increment
-`cronstable_state_dropped_writes_total{kind="retry"}`. A failed `launched` write
-follows [`onStoreUnavailable`](#when-the-store-is-unavailable-onstoreunavailable):
+risk launching a duplicate. The exception is an `@reboot` job whose
+[boot marker](#reboot-once-per-os-boot) can't be read: its retry is re-armed
+and takes the place of the boot run. Persistence has its own failure window:
+the initial `pending` record is written asynchronously, so a crash before the
+write completes can prevent that retry from being restored. Rejected writes
+increment `cronstable_state_dropped_writes_total{kind="retry"}`. A failed
+`launched` write follows
+[`onStoreUnavailable`](#when-the-store-is-unavailable-onstoreunavailable):
 `degrade` permits the launch despite the risk of replay after a restart, while
 `fail-closed` defers it.
 
@@ -850,7 +853,8 @@ and every `@reboot` job runs again. With `state` configured, a standalone
   written, the daemon runs the job anyway under the default `degrade`
   (at-least-once, exactly the stateless behavior). Under
   `onStoreUnavailable: fail-closed`, an unverifiable marker skips the boot
-  run.
+  run. Under both policies, a [pending retry](#restart-surviving-retries) that
+  is re-armed takes the place of the boot run.
 
 Cluster mode is unaffected: `Leader`/`PreferLeader` `@reboot` deferral and
 dedupe under `electLeader` keep working through the gossip/lease `reboot_ran`

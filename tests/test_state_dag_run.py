@@ -4727,6 +4727,9 @@ async def test_a_reload_during_startup_brings_no_late_slot(
     assert await d.list_runs("d", limit=10) == []
     d.forget()  # another store begins like a new daemon
     assert "d" in d._startup_sigs
+    d.service()
+    await asyncio.wait_for(d._service_task, 10)
+    assert "d" in d._next_logical
 
 
 async def test_runs_continued_at_startup_enter_a_pool_in_turn(

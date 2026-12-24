@@ -2652,6 +2652,9 @@ class Cron:
         # jobs whose last run had no supplied values: if that run survived,
         # it stands in for a saved retry
         self._retry_stand_ins: set[str] = set()
+        # jobs whose retry state this daemon has restored from the ledger or a
+        # pool's queue. For an @reboot job, that attempt is the boot run.
+        self._restored_retries: set[str] = set()
         # instant where the live schedule began, so catch-up counts missed
         # slots up to here, even if its evaluation has to wait. Must exist
         # before update_config().
@@ -3603,6 +3606,7 @@ class Cron:
         # re-added name must not inherit a stale pid).
         self._boot_survivors = _kept(self._boot_survivors, keep)
         self._retry_stand_ins &= keep
+        self._restored_retries &= keep
         # the job set itself changed: the shared /jobs product is stale
         self._bust_response_memos()
         # Pause state survives a job-config edit (deliberately no digest
@@ -11475,7 +11479,16 @@ class Cron:
             for job in to_launch:
                 if await self._reboot_boot_gate(job):
                     gated.append(job)
-            to_launch = gated
+            to_launch = []
+            for job in gated:
+                if job.name not in self._restored_retries:
+                    to_launch.append(job)
+                    continue
+                # it can have started, and ended, while the gates waited
+                logger.info(
+                    "Job %s (@reboot): its retry counts as the boot run",
+                    job.name,
+                )
         await self._launch_concurrently(to_launch)
 
     def _defer_paused_reboot(self, name: str) -> None:
@@ -12604,6 +12617,7 @@ class Cron:
                 retry_state.count = saved["count"]
                 retry_state.pool_retry = pool_ticket.payload.get("retryGuard")
                 self.retry_state[job.name] = retry_state
+                self._restored_retries.add(job.name)
         run_token: str | None = None
         try:
             # register with the loopback state API BEFORE the child
@@ -15148,11 +15162,11 @@ class Cron:
 
         ABSOLUTE-deadline re-arming: notBefore is an instant, so the
         re-armed task sleeps only the remaining time. Invalidation is by
-        PER-JOB config digest (job_digest), not job-set id. Every
-        ambiguous case settles the ladder: no-run-on-ambiguity is the
-        documented bias. An @reboot ladder re-arms only when the boot
-        marker proves this boot already ran (a fresh boot run supersedes
-        the stale ladder). Foreign-host pending records are neither
+        PER-JOB config digest (job_digest), not job-set id. An ambiguous
+        record settles the ladder: no-run-on-ambiguity is the documented
+        bias. An @reboot ladder re-arms unless the boot marker shows that
+        this boot's run is still owed (a fresh boot run supersedes the
+        stale ladder). Foreign-host pending records are neither
         re-armed nor settled; a record older than the newest KNOWN run is
         settled as superseded. Re-armed via the ordinary
         schedule_retry_job, so gate re-checks and shutdown behave as for
@@ -15271,8 +15285,8 @@ class Cron:
                 covered = not self._is_deferrable_reboot(
                     job
                 ) and await self._reboot_marker_covers(job)
-            except Exception:  # noqa: BLE001 - unknown -> not covered
-                covered = False
+            except Exception:  # noqa: BLE001 - see _launch_boot_gated
+                covered = True
             if not covered:
                 self._persist_retry_settled(
                     name, "superseded-by-reboot", attempt
@@ -15283,6 +15297,7 @@ class Cron:
         now = get_now(datetime.UTC)
         remaining = max(0.0, (not_before - now).total_seconds())
         self.retry_state[name] = state
+        self._restored_retries.add(name)
         state.task = asyncio.create_task(
             self.schedule_retry_job(name, remaining, attempt)
         )

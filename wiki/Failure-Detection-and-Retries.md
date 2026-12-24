@@ -179,7 +179,7 @@ With `state:` configured, jobs with a nonzero `maximumRetries` persist retry rec
   - The record is older than the job's `startingDeadlineSeconds` (when set).
   - For an `@reboot` job, the machine itself rebooted, so the new boot run supersedes the previous retry sequence.
 
-  Any ambiguous case also settles: the bias is always no-run over double-run.
+  If the boot marker of an `@reboot` job can't be read, the retry is re-armed and takes the place of the boot run. Every other ambiguous case settles: the bias is no-run over double-run.
 - `@reboot` keep-alive continuity: if an `@reboot` job with `maximumRetries: -1` has a durable boot marker showing its boot run already happened during *this* OS boot, its pending retry is re-armed instead of a fresh boot run. If a crash of the daemon interrupts the run of such a job, the run counts as failed, and the next start that finds none of its processes running retries it. A keep-alive supervisor (see "Restart a long-running process" later) therefore survives daemon restarts.
 
 ### Cross-node retry resume

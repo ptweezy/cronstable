@@ -290,6 +290,23 @@ async def test_interrupted_boot_run_of_a_pool(
     assert not rec or rec["poolRetry"] == state.pool_retry
 
 
+async def test_boot_run_that_the_queue_has_started_again(
+    dag_cron, monkeypatch
+):
+    before = await make(dag_cron, monkeypatch)
+    _allow_retries(before.cron_jobs["one"])
+    await before.launch_scheduled_job(before.cron_jobs["one"])
+    cron = await make(dag_cron, monkeypatch)
+    _allow_retries(cron.cron_jobs["one"])
+    await cron._pools.tick()
+    assert await _reap_running(cron)
+    assert "one" not in cron.retry_state  # the run has succeeded
+    launched = AsyncMock()
+    monkeypatch.setattr(cron, "launch_scheduled_job", launched)
+    await cron._launch_boot_gated([cron.cron_jobs["one"]])
+    launched.assert_not_awaited()
+
+
 async def test_catchup_shutdown_preserves_one_receipt(dag_cron, monkeypatch):
     cron = await make(
         dag_cron, monkeypatch, CONFIG.replace('"@reboot"', '"* * * * *"')
