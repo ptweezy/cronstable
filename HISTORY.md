@@ -110,14 +110,17 @@
   the interrupted workflow runs, which continue in the background. If the
   configuration has pools, the next tasks of these runs go first, so scheduled
   workflow runs, retries, and sensors can start late.
-- With the default `onMissed: skip`, a workflow run that falls due while
-  cronstable starts isn't lost. It starts late, unless its
-  `startingDeadlineSeconds` has passed. If several runs of a workflow fall due
-  in that time, only the last one starts. With leader election, this needs
-  `clusterPolicy: EveryNode`, or a state store that the nodes share and a node
-  that leads as soon as it has started.
+- With the default `onMissed: skip`, a workflow run that falls due while a
+  starting cronstable reads its configuration and state isn't lost. It starts
+  late, unless its `startingDeadlineSeconds` has passed. If several runs of a
+  workflow fall due in that time, only the last one starts. With leader
+  election, this needs `clusterPolicy: EveryNode`, or a state store that the
+  nodes share and a node that leads as soon as it has started.
 - The alert for a failed workflow run goes out even if the run ends while
   cronstable scans the stored runs.
+- If you accept the same recovery preview again after another node deleted its
+  run, the daemon treats the run as a new one. It doesn't start a running task
+  a second time, and the alert for a failure goes out.
 - Several jobs or workflow tasks can enter a pool at the same moment after a
   start or an edit of `state:`. Jobs with `concurrencyScope: cluster` that
   are due together get their cluster-wide slots too. The first ones check the
@@ -141,33 +144,45 @@
   the daemon waits for the process. On a shared state store, each host
   starts its own copy again once every host has this version. With leader
   election, or with a `pool` on a shared state store, the job needs
-  `clusterPolicy: EveryNode`. If the state store fails or is slow when the
-  daemon starts, or `maxOpsPerSecond` is low, the process can start a few
-  minutes late. If the queue of the job's pool is full, the process starts
-  once the pool has room. In a pool too, only one copy starts after a crash of
-  the computer.
+  `clusterPolicy: EveryNode`. A container needs a fixed host name if the job
+  uses a `pool`. If the state store fails or is slow when the daemon starts,
+  or `maxOpsPerSecond` is low, the process can start a few minutes late. At a
+  very low limit, a process that started or failed shortly before a crash can
+  stay down, and one that had just finished can run again. If the queue of
+  the job's pool is full, the process starts once the pool has room. In a
+  pool too, only one copy starts after the computer crashed or was suspended.
 - The daemon that you stop for the upgrade is still the earlier version, and
-  a normal stop of it can leave such a process down. To supervise the
-  process again, change a setting of the job, such as `maximumDelay`, and
-  restart cronstable. If you start the job by hand instead, cronstable
-  doesn't restart the process when it ends.
+  a normal stop of it can leave such a process down. After a crash of the
+  computer, the earlier version can also leave two copies of a process in a
+  pool or, with `concurrencyPolicy: Forbid`, a pool that starts no other job
+  until the `queueTimeout` of the process ends. In each case, change a
+  setting of the process's job, such as `maximumDelay`, and restart
+  cronstable. If you start the job by hand instead, cronstable doesn't
+  restart the process when it ends. If several hosts share a state store,
+  the earlier version can also leave an old retry of an `@reboot` job in it.
+  The job then runs once more after the upgrade, even if it has succeeded
+  since.
 - With a `state:` section, a job that fails while cronstable stops keeps its
   next retry, so it runs again after the next start, however long the daemon
-  was down. To limit how late that can be, set `startingDeadlineSeconds`. A
-  stop while the job's `onFailure` report goes out or while a retry starts
-  keeps the retry too, and no `onPermanentFailure` report goes out.
-- With a `state:` section, set `maximumRetries: 0` for a job that restarts
-  cronstable or the computer. The stop can make such a job fail, for example
-  because it signals the job or because the job runs into its
-  `executionTimeout`. Its retry then restarts cronstable or the computer
-  again.
+  was down. To limit how late that can be, set `startingDeadlineSeconds`. An
+  `@reboot` job with `maximumRetries: -1` ignores that limit. A stop while the
+  job's `onFailure` report goes out or while a retry starts keeps the retry
+  too, and no `onPermanentFailure` report goes out.
+- With a `state:` section, set `maximumRetries: 0`, leave `onMissed` at
+  `skip`, and set no `pool` for a job that restarts cronstable or the
+  computer. For a workflow task that does so, leave `retries` at `0`. The stop
+  can make such a job fail, for example because it signals the job or because
+  the job runs into its `executionTimeout`. Its retry or late run then
+  restarts cronstable or the computer again. So does the queue of a pool,
+  which starts a run again that was cut off.
 - With `onMissed: run-all`, catch-up counts every run that a job missed
   between its last run and the start of the daemon, even if this node runs the
   job again or an earlier leader runs it on schedule before the count. With
   `run-once`, any run after the start, such as a retry, counts as the late
   run. A scheduled run that waits in a pool when cronstable stops runs once
-  after the next start. If a job's last catch-up run succeeds while cronstable
-  stops, the next start doesn't repeat it.
+  after the next start, and its `queueTimeout` starts again then. If a job's
+  last catch-up run succeeds while cronstable stops, the next start doesn't
+  repeat it.
 - When a stop cancels the launch of a job, cronstable gives back the job's
   cluster-wide slot and its pool slots at once. The next daemon can then
   start a run that it owes, such as a missed run or a retry, without waiting
@@ -179,8 +194,9 @@
   the store. The boot markers of `@reboot` jobs don't count against it either,
   so even at a low limit, a start can tell which of these jobs have run. The
   records of retries and of runs in progress let other operations go first, so
-  after a restart, the supervised processes don't keep the run records of other
-  jobs out of the store.
+  that after a restart, the supervised processes leave room for the run
+  records of other jobs. At a limit of 1, the store can still miss some of
+  them.
 - A webhook report doesn't follow a redirect, and the log shows an error. If
   `webhook.url` names an address that only redirects, for example from `http`
   to `https` or to the same path with a slash at the end, set it to the final

@@ -478,10 +478,10 @@ The relay implementation lives in the separate
 [ptweezy/cronstable-relay](https://github.com/ptweezy/cronstable-relay)
 repository; that file is the contract any implementation must satisfy.
 
-The trust model: the relay is not a trusted party. It receives ciphertext
-and routing metadata only (device token, sealing suite, coalescing and
-flap-suppression hashes, priority, event flag), and owns deduplication, rate
-limiting, and flap suppression. It keys deduplication and flap suppression
+The trust model: the relay is not a trusted party. A request holds only
+ciphertext and routing metadata (device token, sealing suite, coalescing and
+flap-suppression hashes, priority, event flag). The relay owns deduplication,
+rate limiting, and flap suppression. It keys deduplication and flap suppression
 on those hashes without learning what they hash. The coalescing hash names
 one alert of one run. The flap-suppression hash names the source that keeps
 alerting across runs: one job's failures or its successes on one node, one

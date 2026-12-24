@@ -758,7 +758,10 @@ stops scheduling new job runs, logs `Shutting down (after currently running
 jobs finish)...`, and then cronstable:
 
 1. Cancels all pending retry timers.
-2. Waits for currently running jobs to finish. While a job runs, the end of a
+2. Waits for currently running jobs to finish, and for those whose start is
+   under way. Right after the daemon's own start, these can be all the
+   `@reboot` jobs that it runs, except those in a [pool](Resource-Pools), which
+   the next daemon starts. While a job runs, the end of a
    [workflow](Orchestration-and-DAGs) task starts the tasks, retries, and
    sensor checks of that run that are ready at that moment. Everything else
    starts when the daemon starts again, or on another node that shares the

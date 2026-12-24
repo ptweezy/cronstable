@@ -237,11 +237,10 @@ with no built-in rename:
 * **Writes never stall scheduling.** Durable writes are fire-and-forget
   background tasks; a failed write is dropped with a warning and counted
   (`cronstable_state_dropped_writes_total`). The daemon writes the record of a
-  run in progress or of a waiting retry again later. The few *reads* on
-  scheduling paths (the depends-on-past gate, the catch-up watermark,
-  rehydration) are bounded by a 10-second timeout, past which the caller falls
-  back. An unresponsive NFS server degrades the stateful features, never job
-  launches.
+  run in progress or of a retry again later. The few *reads* on scheduling
+  paths (the depends-on-past gate, the catch-up watermark, rehydration) are
+  bounded by a 10-second timeout, past which the caller falls back. An
+  unresponsive NFS server degrades the stateful features, never job launches.
 
 The layout under `<path>/<deploymentId>/`:
 
@@ -516,9 +515,10 @@ instead of a silent gap:
   the ledger warm, before the retry re-arm), an `open` record from *this
   host* whose writing process is gone is closed (reason `reconciled-crash`)
   and a synthetic ledger row appended. If the daemon can't read a job's records
-  then, it does this for the job later, in passes about once a minute. A
-  [supervised](#restart-surviving-retries) process whose job is disabled by
-  then starts once you enable the job. Three guards keep live runs safe:
+  then, it does this for the job later, in passes about once a minute. If you
+  disable the job of a [supervised](#restart-surviving-retries) process in the
+  meantime, the process starts once you enable the job again. Three guards keep
+  live runs safe:
 
   * a record written by this very process is skipped (a `state`-section
     reload rebuilds the backend under live runs);
@@ -752,8 +752,12 @@ the job needs `clusterPolicy: EveryNode`: the boot run of a `Leader` or
 `PreferLeader` job has no boot marker, so its process can stay down after a
 restart. On a shared store, a job with a [`pool`](Resource-Pools) needs
 `clusterPolicy: EveryNode`, too. Otherwise, another host can take its run from
-the queue and start a second copy there. A process that exits with `0` has
-succeeded and stays down (see
+the queue and start a second copy there. A container that runs a job with a pool
+needs a fixed host name. If a new container has a new name, the queue and the
+boot run can start one copy each. With `clusterPolicy: EveryNode`, the
+interrupted run waits for the old name instead, and the work behind it in the
+pool waits too, until the run's `queueTimeout` ends. A process that exits with
+`0` has succeeded and stays down (see
 [restart a long-running process](Failure-Detection-and-Retries#restart-a-long-running-process)).
 
 **Cross-node retry resume.** A shared store also lets another node resume
@@ -865,8 +869,9 @@ and every `@reboot` job runs again. With `state` configured, a standalone
   Any other job runs again only when no marker covers this boot. The queue of a
   [pool](Resource-Pools) checks for no survivor: it starts an interrupted run
   again about 30 seconds after the crash, unless its queue deadline has passed.
-  After a restart of the computer, that start takes the place of the boot run
-  of a supervised process on the same host.
+  After a restart of the computer, a supervised process starts once on its host:
+  on Linux, the boot run starts it at once, and on other systems, the queue
+  does.
 * **Store trouble follows the policy.** When the marker cannot be read or
   written, the daemon runs the job anyway under the default `degrade`
   (at-least-once, exactly the stateless behavior). Under
@@ -1031,13 +1036,13 @@ their state to the collector.
 On a request-billed shared mount, a busy store (many jobs, tight schedules,
 archived output) has a literal price. `state.maxOpsPerSecond` puts a token
 bucket over **every backend operation except those on leases and boot
-markers** (burst = one second's tokens). Operations past the rate queue rather
-than fail. Except after a restart, the delay is invisible to job scheduling:
-writes are already background tasks, and bounded reads still honor their
-timeout. [Workflow](Orchestration-and-DAGs)
-scheduling waits for its store operations, as described later in this
-section. The throttling is observable as
-`cronstable_state_throttled_ops_total` /
+markers** (burst = one second's tokens). Operations past the rate wait. Most of
+them have a time limit, so a cap that is too low loses some, as described later
+in this section. Except after a restart, for retries, and while jobs enter a
+pool, the delay is invisible to job scheduling: writes are already background
+tasks, and bounded reads still honor their timeout.
+[Workflow](Orchestration-and-DAGs) scheduling waits for its store operations.
+The throttling is observable as `cronstable_state_throttled_ops_total` /
 `cronstable_state_throttle_wait_seconds_total`.
 `0` (the default) disables the limiter, the right choice for a local
 directory.
@@ -1055,7 +1060,9 @@ last records have to be in the store before the exit.
 The records of retries and of runs in progress let up to three other operations
 go first, because a start writes several of these records for each
 [supervised process](#restart-surviving-retries). Otherwise, they could keep the
-records of other jobs out of the store.
+records of other jobs out of the store. A crash loses the records that still
+wait, so a supervised process that started or failed shortly before the crash
+can stay down, and one that had just finished can run again.
 
 After a restart, a low cap can delay a supervised process by a few minutes. The
 starting daemon reads the saved retry of each job. After a crash, it also saves
@@ -1072,6 +1079,17 @@ the wait for the cap, and logs `failed to persist run record for <job>`. At
 and so can a restart with about 10 supervised processes. A job with
 [`onMissed`](#missed-run-catch-up) can then repeat the run after the next
 restart.
+
+A low cap can drop or end runs of jobs in a [pool](Resource-Pools), because
+each operation on a pool gets 5 seconds, including the wait for the cap. A
+scheduled run that can't enter the queue in that time is dropped with a
+warning. Jobs that are due later wait until all runs that are due together have
+entered their pools, so a job without a pool can start several seconds late
+too. The daemon also renews the claim of each running job about once a second.
+If a renewal takes longer than those 5 seconds, the daemon counts the claim as
+lost and cancels the process. Set the cap to at least five times the number of
+jobs that start at the same time, in a pool or not. Count each pooled job that
+runs at that time too.
 
 A low cap slows workflow
 [run retention](Orchestration-and-DAGs#retention-and-gc). A retention batch
@@ -1445,9 +1463,10 @@ families (see [metrics with Prometheus](Metrics-with-Prometheus)):
   and were dropped (`kind`: `run-record`, `checkpoint`, `retry`,
   `reboot-marker`, `inflight`, `counters`, `manifest`, `pause`, and
   `overflow` for a write shed because 8192 writes are already pending). The
-  daemon repeats an `inflight` write, and each failed try counts. **This is the
-  one to alert on**: a rising rate means the durable features are silently
-  degrading.
+  daemon repeats some [`inflight`](#in-flight-runs-and-crash-reconciliation)
+  and [`retry`](#restart-surviving-retries) writes, and each failed try counts.
+  **This is the one to alert on**: a rising rate means the durable features are
+  silently degrading.
 
 When a backend read fails at scrape time, the daemon omits the state families
 from that scrape (the job and daemon families still serve) rather than failing

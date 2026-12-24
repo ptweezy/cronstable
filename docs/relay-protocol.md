@@ -12,10 +12,10 @@ Anything that implements this contract can serve as the relay a daemon's
 The relay operates as an untrusted forwarder. The daemon seals every alert end
 to end (by default with a libsodium sealed box using X25519 and
 XSalsa20-Poly1305; see [Suites](#suites)) to each paired device's public key
-before sending it. The relay
-handles ciphertext and routing metadata only. The paired device's app
-decrypts the payload on the phone, inside its Notification Service
-Extension.
+before sending it. A request holds only ciphertext and routing metadata, and
+[Privacy guarantees](#privacy-guarantees) lists what else the relay sees. The
+paired device's app decrypts the payload on the phone, inside its Notification
+Service Extension.
 
 All fields described here are versioned under `"v": 1`. Both the relay
 envelope and the sealed plaintext carry their own `v`, so either side of the

@@ -879,10 +879,10 @@ whatever logical date they carry. [Retention](#retention-and-gc) always keeps
 the run that holds it. A DAG with no scheduled or catch-up run has no
 reference point, so it schedules forward.
 
-A date that falls due while the daemon starts isn't lost, even under `skip` or
-without a reference point. Its run starts late, unless
-`startingDeadlineSeconds` has passed. If several dates fall due in that time,
-only the last one runs, except under `run-all`.
+A date that falls due while the starting daemon reads its configuration and
+state isn't lost, even under `skip` or without a reference point. Its run
+starts late, unless `startingDeadlineSeconds` has passed. If several dates fall
+due in that time, only the last one runs, except under `run-all`.
 
 With [leader election](Clustering-and-Leader-Election), a DAG under `skip` or
 without a reference point gets such a late run only if its `clusterPolicy` is

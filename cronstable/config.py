@@ -655,8 +655,9 @@ JOB_SCALAR_FIELDS = {
     "concurrencyScope": JobScalarField(
         "node", Enum(["node", "cluster"]), "nondefault"
     ),
-    # where this job runs under cluster leader election (inert unless
-    # cluster.electLeader is set); see cronstable.cron._cluster_allows.
+    # where this job runs under cluster leader election (without
+    # cluster.electLeader, only pools use it); see
+    # cronstable.cron._cluster_allows.
     "clusterPolicy": JobScalarField(
         "Leader", Enum(["Leader", "PreferLeader", "EveryNode"]), "always"
     ),

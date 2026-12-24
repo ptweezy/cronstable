@@ -42,7 +42,10 @@ need independent progress.
 `EveryNode` jobs and manual starts remain assigned to the daemon that queued
 them. Other daemons cannot claim these entries, even with spare capacity.
 They remain waiting if that node is unavailable, until it returns or their
-queue deadline expires. Leader-owned work can move to another eligible daemon.
+queue deadline expires. If a node fails while it runs such an entry, the entry
+returns to the queue and waits in the same way. All work behind it waits too,
+on every node. To end that wait, cancel the entry. Leader-owned work can move
+to another eligible daemon.
 
 `concurrencyPolicy` still applies when work reaches the front. `Forbid` keeps
 the entry waiting for the previous instance. A DAG task waiting for capacity
