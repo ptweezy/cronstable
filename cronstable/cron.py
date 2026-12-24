@@ -2821,6 +2821,9 @@ class Cron:
         # after its pending: unordered appends could land inverted and
         # resurrect a consumed retry on the next boot.
         self._retry_write_tail: dict[str, asyncio.Task] = {}
+        # the in-flight ``launched`` write per job. It can't wait for a slow
+        # earlier write, so it isn't part of that chain.
+        self._launched_write: dict[str, asyncio.Task] = {}
         # newest in-flight pause write per job (same ordering rationale);
         # also consulted by the refresh, so a store re-read cannot clobber
         # a local change whose write has not landed yet.
@@ -16343,14 +16346,27 @@ class Cron:
         Newest-record-wins makes ordering load-bearing: an unordered
         pending/settle pair could land filename-inverted, leaving
         ``pending`` newest and resurrecting a consumed retry on the next
-        boot.
+        boot.  For the same reason, a record that still waits when a later
+        one is queued isn't written: under a low maxOpsPerSecond, the queue
+        would grow for as long as the job fails.
         """
-        return self._install_tail_task(
+
+        async def append() -> bool:
+            if self._retry_write_tail.get(name) not in (write, None):
+                return True
+            return await self._append_retry_record(name, record)
+
+        write = self._install_tail_task(
             self._retry_write_tail,
             name,
-            lambda: self._append_retry_record(name, record),
+            append,
             spawn=self._track_state_write,
+            after=(
+                self._retry_write_tail.get(name),
+                self._launched_write.get(name),
+            ),
         )
+        return write
 
     async def _append_retry_record(
         self, name: str, record: dict[str, Any]
@@ -16578,9 +16594,10 @@ class Cron:
                 failure = ex
 
         # A stop doesn't end this write, and a retry that it cuts is saved
-        # behind it (see _keep_cut_retry).
+        # behind it (see _keep_cut_retry). Later records also go behind the
+        # earlier write, which can still land.
         write = self._install_tail_task(
-            self._retry_write_tail,
+            self._launched_write,
             job_name,
             settle,
             spawn=asyncio.create_task,
