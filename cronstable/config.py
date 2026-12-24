@@ -359,9 +359,9 @@ DEFAULT_STATE: dict[str, Any] = {
     # garbage collected; <= 0 disables GC. Defaults to 7 days so a briefly
     # removed job (or a node down for a long weekend) keeps its history.
     "gcGraceSeconds": 604800,
-    # token-bucket cap on store operations per second (0 disables). Lease
-    # operations bypass the bucket: a renew queued behind bulk writes could
-    # overshoot its TTL and double-run the job the lease fences.
+    # token-bucket cap on store operations per second (0 disables). Operations
+    # on leases and boot markers bypass the bucket, because a late one can
+    # double-run a job.
     "maxOpsPerSecond": 0,
     # TTL (seconds) of the concurrencyScope: cluster slot lease, renewed at a
     # third of this while the job runs. Floor 5 (enforced): a tiny TTL leaves

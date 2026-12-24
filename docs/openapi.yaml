@@ -4164,7 +4164,9 @@ components:
           additionalProperties: true
         throttle:
           type: object
-          description: Operations that `maxOpsPerSecond` delayed. Lease operations bypass it.
+          description: >-
+            Operations that `maxOpsPerSecond` delayed. Operations on leases and
+            on the boot markers of `@reboot` jobs bypass it.
           properties:
             count: { type: integer }
             wait_seconds:

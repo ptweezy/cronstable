@@ -108,15 +108,31 @@ def test_rate_limit_wiring(tmp_path):
     assert limited._rate_limit.rate == 25.0
 
 
+async def test_leases_bypass_the_rate_limit(tmp_path):
+    # a renewal that waits behind other operations could lose its lease
+    backend = _backend(tmp_path, maxOpsPerSecond=1)
+    await backend.start()
+    backend._rate_limit = _TokenBucket(1e-9)
+    backend._rate_limit._tokens = 0.0
+    async with asyncio.timeout(5):
+        lease = await backend.acquire_lease("slot", "n1", ttl=60.0)
+        assert await backend.renew_lease(lease, ttl=60.0)
+        await backend.release_lease(lease)
+
+
 async def test_throttle_stats_counted(tmp_path):
     backend = _backend(tmp_path, maxOpsPerSecond=200)
     await backend.start()
-    # force the empty-bucket state (no refill credit): the next op waits
-    backend._rate_limit._tokens = 0.0
-    backend._rate_limit._last = None
-    await backend.list_records("runs/j")
+    for op in (
+        backend.list_records("runs/j"),
+        backend.append_record("runs/j", {"n": 1}),
+    ):
+        # force the empty-bucket state (no refill credit): the next op waits
+        backend._rate_limit._tokens = 0.0
+        backend._rate_limit._last = None
+        await op
     stats = backend.stats()
-    assert stats["throttle"]["count"] == 1
+    assert stats["throttle"]["count"] == 2
     assert stats["throttle"]["wait_seconds"] > 0.0
 
 

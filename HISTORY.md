@@ -174,7 +174,8 @@
   task, a daemon that stops tries once more before it exits. The next daemon
   then doesn't run the job again or fail the task. The last records of a stop
   don't count against `maxOpsPerSecond`, so a low limit can't keep them out of
-  the store.
+  the store. The boot markers of `@reboot` jobs don't count against it either,
+  so even at a low limit, a start can tell which of these jobs have run.
 - A webhook report doesn't follow a redirect, and the log shows an error. If
   `webhook.url` names an address that only redirects, for example from `http`
   to `https` or to the same path with a slash at the end, set it to the final

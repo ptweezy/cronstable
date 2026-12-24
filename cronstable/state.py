@@ -100,6 +100,10 @@ RECORD_MIGRATIONS: dict[
 # version stamp and the manifest anchor stream itself.
 PROTECTED_STREAMS = frozenset({"meta", "manifests"})
 
+# @reboot dedupe markers (host + boot + job digest); a redefined job or
+# unreadable marker re-runs (at-least-once).
+REBOOT_STREAM_PREFIX = "reboot/"
+
 # Age (seconds) past which an orphaned write-temp file is swept by GC; no
 # legitimate in-flight write lives near this long, so older is crash debris.
 TMP_MAX_AGE = 86400.0
@@ -1355,9 +1359,10 @@ class FilesystemStateBackend(StateBackend):
         # so bulk traffic can never starve a lease renew below its TTL.
         self._call_slots: asyncio.Semaphore | None = None
         self._lease_slots: asyncio.Semaphore | None = None
-        # Optional request-rate control (state.maxOpsPerSecond): every op
-        # takes a token before its worker thread is spawned, so a billing-
-        # sensitive mount sees a bounded request rate. 0/absent -> off.
+        # Optional request-rate control (state.maxOpsPerSecond): an op takes
+        # a token before its worker thread is spawned (_call names the
+        # exceptions), so a billing-sensitive mount sees a bounded request
+        # rate. 0/absent -> off.
         rate = float(config.get("maxOpsPerSecond") or 0)
         self._rate_limit = _TokenBucket(rate) if rate > 0 else None
         # Self-observability accumulators (see stats()).  Updated from the
@@ -1519,12 +1524,21 @@ class FilesystemStateBackend(StateBackend):
         """
         loop = asyncio.get_running_loop()
         is_lease = op.startswith("lease-")
-        if self._rate_limit is not None and not is_lease:
+        if (
+            self._rate_limit is not None
+            and not is_lease
+            and not (
+                op in ("append", "list")
+                and args[0].startswith(REBOOT_STREAM_PREFIX)
+            )
+        ):
             # take the rate token before a worker slot, so a throttled op
             # queues as a cheap pending coroutine, not a held thread slot.
             # Lease operations bypass the bucket: a renew queued behind a
             # bulk burst could overshoot its TTL, expiring a live holder's
-            # lease and double-running the job it exists to fence.
+            # lease and double-running the job it exists to fence. So do
+            # boot markers: a start that waits too long for one can run
+            # finished @reboot jobs again.
             waited = await self._rate_limit.throttle()
             if waited > 0.0:
                 with self._stats_lock:

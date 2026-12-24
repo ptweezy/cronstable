@@ -1016,10 +1016,11 @@ their state to the collector.
 
 On a request-billed shared mount, a busy store (many jobs, tight schedules,
 archived output) has a literal price. `state.maxOpsPerSecond` puts a token
-bucket over **every backend operation except lease operations** (burst = one
-second's tokens). Operations past the rate queue rather than fail. Except after
-a restart, the delay is invisible to job scheduling: writes are already
-background tasks, and bounded reads still honor their timeout. [Workflow](Orchestration-and-DAGs)
+bucket over **every backend operation except those on leases and boot
+markers** (burst = one second's tokens). Operations past the rate queue rather
+than fail. Except after a restart, the delay is invisible to job scheduling:
+writes are already background tasks, and bounded reads still honor their
+timeout. [Workflow](Orchestration-and-DAGs)
 scheduling waits for its store operations, as described later in this
 section. The throttling is observable as
 `cronstable_state_throttled_ops_total` /
@@ -1031,9 +1032,11 @@ Lease operations bypass the bucket deliberately: a lease renew queued behind
 a burst of bulk writes could overshoot its TTL, expiring a live holder's
 lease and double-running the very job the lease exists to fence. The
 coordination traffic is a handful of small operations per running slot-gated
-job, so exempting it costs little. At a stop, the limit ends after the current
-scheduling pass, because the last records have to be in the store before the
-exit.
+job, so exempting it costs little. The
+[boot markers](#reboot-once-per-os-boot) of `@reboot` jobs bypass it too,
+because a start that can't read one within 10 seconds can run a finished job
+again. At a stop, the limit ends after the current scheduling pass, because the
+last records have to be in the store before the exit.
 
 After a restart, a low cap can delay a
 [supervised process](#restart-surviving-retries) by a few minutes. The starting
@@ -1411,9 +1414,8 @@ families (see [metrics with Prometheus](Metrics-with-Prometheus)):
 * `cronstable_state_throttled_ops_total` /
   `cronstable_state_throttle_wait_seconds_total`: the
   [`maxOpsPerSecond`](#rate-limiting-maxopspersecond) limiter (emitted once
-  nonzero; lease operations never show up here, because they
-  [bypass the bucket](#rate-limiting-maxopspersecond); a queued renew
-  could overshoot its TTL and double-run the job the lease fences);
+  nonzero; operations on leases and boot markers never show up here, because
+  they [bypass the bucket](#rate-limiting-maxopspersecond));
 * `cronstable_state_dropped_writes_total{kind}`: durable writes that failed
   and were dropped (`kind`: `run-record`, `checkpoint`, `retry`,
   `reboot-marker`, `inflight`, `counters`, `manifest`, `pause`, and

@@ -164,6 +164,7 @@ from cronstable.resources import (
     resolve_node_history_config,
 )
 from cronstable.state import (
+    REBOOT_STREAM_PREFIX,
     Lease,
     StateBackend,
     _DocumentUnreadable,
@@ -314,10 +315,8 @@ RETRY_STREAM_PREFIX = "retries/"
 # Ladder records retained per job (only the newest is ever read back, or a
 # host's own newest, see _records_kept).
 RETRY_STREAM_KEEP = 8
-# @reboot dedupe markers (host + boot + job digest); a redefined job or
-# unreadable marker re-runs (at-least-once).
-REBOOT_STREAM_PREFIX = "reboot/"
-# Markers retained per job; several standalone hosts may share one store.
+# @reboot markers retained per job; several standalone hosts may share one
+# store.
 REBOOT_STREAM_KEEP = 32
 # Other records retained per @reboot job on a shared store: the newest of
 # each host, but not of every container that ever ran.
