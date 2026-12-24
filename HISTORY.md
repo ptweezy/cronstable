@@ -246,6 +246,17 @@
 - When an edit of `web:` cuts off the live log of a job, the log ends without
   an `end` event, because the run goes on. The web and terminal dashboards
   connect again and show the run up to its last line.
+- When you edit `state:` while jobs run, the jobs keep their locks, and their
+  `cronstable` commands keep working. A job that waits for a lock keeps
+  waiting, other jobs start on schedule, and cronstable records the runs that
+  end during the edit. When the certificate of the job API is renewed, running
+  jobs also keep their locks, and their commands keep working if
+  `jobApi.listen` names a port.
+- An edit that changes `jobApi.listen` or sets `jobApi.enabled: false` ends
+  the access of running jobs, and cronstable holds their locks until they
+  end. An edit that changes the store (`path` or `deploymentId`) or removes
+  `state:` also ends their access, and other jobs can take their locks. A
+  command that waits for a lock then fails with exit code `1`.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities

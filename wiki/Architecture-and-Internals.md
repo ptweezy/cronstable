@@ -222,8 +222,8 @@ often.
    The same `try` block then reconciles the observability overlay
    (`start_stop_observability`), the state backend (`start_stop_state`), and
    push (`start_stop_push`). When `start_stop_state` opens a store, it starts
-   push and the job API before the rehydrate, which can raise alerts and
-   launch runs.
+   push, and the job API if none is running, before the rehydrate, which can
+   raise alerts and launch runs.
 
 3. **Web app start/stop.**
    `await self.start_stop_web_app(config.web_config, config.mcp_config)`
@@ -372,10 +372,12 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    for the notifications under way. The last writes to the state store get up to
    five seconds too. They repeat the records from step 1 and each completion of
    a pool entry (`PoolScheduler.tick`) or a workflow task
-   (`DagScheduler._retry_completions`) that the store refused.
+   (`DagScheduler._retry_completions`) that the store refused. Meanwhile,
+   requests in progress on a server that a reload replaced get up to four
+   seconds to finish.
 4. If a web server is running, logs `"Stopping http server"` and
-   `await self.web_runner.cleanup()`. Requests in progress, including those on
-   a server that a reload replaced, get up to four seconds to finish.
+   `await self.web_runner.cleanup()`. Requests in progress get up to four
+   seconds to finish.
 
 `signal_shutdown` calls `self._stop_event.set()`. The platform shutdown handler
 invokes it (`SIGINT`/`SIGTERM` on POSIX, Ctrl-C/Ctrl-Break on Windows; see "The

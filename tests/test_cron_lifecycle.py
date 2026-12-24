@@ -5614,11 +5614,10 @@ async def test_stop_lifts_the_rate_limit(tmp_path, run_cron):
     cron, backend = await _owe_a_run(tmp_path, extra=extra)
     task = run_cron(cron)
     await _wait_until(lambda: len(cron.running_jobs) == 2)
-    # an edit of ``state:`` leaves the slots in the store that granted them
+    # a job's command can wait in a backend that an edit replaced
     older = _backend(tmp_path)
     await older.start()
-    for ticket in cron._pools.held.values():
-        ticket.backend = older
+    cron._state_backends.add(older)
     for store in older, cron.state_backend:
         store._rate_limit = _TokenBucket(0.001)
         store._rate_limit._tokens = 0.0

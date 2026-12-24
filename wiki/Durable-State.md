@@ -118,7 +118,7 @@ serve otherwise) takes these sub-keys:
 | `maxArtifactBytes` | `67108864` | Cap on one artifact payload in bytes; a larger put is refused. |
 | `lockTtlSeconds` | `30` | TTL of a [job mutex/semaphore](#mutex-and-semaphore) lease, renewed by the daemon at a third of the TTL. Must be `>= 5`, for the same reason as `slotTtlSeconds`. |
 | `allowNonLoopbackBind` | `false` | Explicit opt-in required for `listen` to bind a non-loopback host. If you enable it on a plaintext `http://` address, the daemon logs a warning at startup: per-run bearer tokens and staged job secrets then cross the network in the clear. Give the endpoint an `https://` address with the `tls` rows that follow, or terminate TLS in front of it. |
-| `tls.cert` | *(none)* | Certificate (chain) an `https://` `listen` serves; required together with `tls.key`. The TLS context is built once at startup, so replacing these files takes effect on the next daemon restart. Client certificates are not required here: the per-run bearer token already authenticates the caller. See [listener TLS](Listener-TLS). |
+| `tls.cert` | *(none)* | Certificate (chain) an `https://` `listen` serves; required together with `tls.key`. When these files change, the next reload pass restarts the listener. Client certificates are not required here: the per-run bearer token already authenticates the caller. See [listener TLS](Listener-TLS). |
 | `tls.key` | *(none)* | Private key for `tls.cert`. |
 | `tls.ca` | *(none)* | Trust anchor handed to every job as `CRONSTABLE_STATE_CACERT`, so the [job-facing CLI](CLI-Reference#job-facing-state-commands) can verify a certificate no public root signed. It verifies the endpoint. It does not authenticate jobs, and a job has no way to turn verification off. |
 
@@ -1159,6 +1159,16 @@ strings; an unknown scheduled time is the empty string):
 The commands read these; you rarely touch them directly. Set
 `state.jobApi.enabled: false` to keep the durable scheduler features while
 injecting nothing and running no endpoint.
+
+An edit of `state:` that keeps the store (the same `path` and `deploymentId`)
+doesn't interrupt running jobs: their commands, secrets, and locks keep
+working. To replace the certificate, see
+[Certificate rotation](Listener-TLS#certificate-rotation). If the edit changes
+`jobApi.listen` or sets `jobApi.enabled: false`, the jobs that started earlier
+lose their access, and the daemon holds their locks until their runs end. An
+edit that changes the store or removes `state:` also ends the access of running
+jobs. Their locks stay in the previous store and expire there, so another job
+can take the same lock while the first one still runs.
 
 A [workflow](Orchestration-and-DAGs) task also sees the `CRONSTABLE_DAG_*`
 variables that identify its run, and one `CRONSTABLE_PARAM_<NAME>` variable

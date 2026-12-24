@@ -3,6 +3,7 @@ import datetime
 import inspect
 import os
 import socket
+import sys
 import threading
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from tests._helpers import (
     _wait_until,
     bare_http_raises,
     begin_request,
+    close_at_test_end,
 )
 from tests.conftest import Req, _cron
 
@@ -2641,6 +2643,36 @@ async def test_a_request_that_arrives_with_an_edit_gets_its_answer(
     assert answer == b"HTTP/1.1 200"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the loop loses a connection that it accepts as a listener closes",
+)
+@pytest.mark.parametrize("turns", range(5))
+async def test_a_client_that_connects_during_an_edit_gets_an_answer(
+    start_web_app, turns
+):
+    # it connects ``turns`` loop turns after the edit begins
+    cron = cronstable.cron.Cron(None, config_yaml=_WEB_ONE_JOB)
+    await start_web_app(cron, {"listen": ["http://127.0.0.1:0"]})
+    address = cron.web_runner.addresses[0]
+
+    async def request():
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        reader, writer = await asyncio.open_connection(*address)
+        close_at_test_end(writer.close)
+        writer.write(b"GET /version HTTP/1.1\r\nHost: x\r\n\r\n")
+        return await asyncio.wait_for(reader.read(12), 5)
+
+    edited, answer = await asyncio.gather(
+        cron.start_stop_web_app(None), request(), return_exceptions=True
+    )
+    assert edited is None
+    # on a slow machine, the client can connect or send its request too late
+    closed = answer == b"" or isinstance(answer, ConnectionError)
+    assert closed or answer == b"HTTP/1.1 200"
+
+
 @pytest.mark.parametrize("replaced", [False, True])
 async def test_a_stop_cuts_a_request_in_progress_short(
     tmp_path, monkeypatch, run_cron, replaced
@@ -2650,20 +2682,25 @@ async def test_a_stop_cuts_a_request_in_progress_short(
     monkeypatch.setattr("cronstable.cron.next_sleep_interval", lambda *a: 30)
     config = tmp_path / "c.yaml"
     config.write_text(
-        _WEB_ONE_JOB + "web:\n  listen:\n    - http://127.0.0.1:0\n"
+        _WEB_ONE_JOB
+        + "web:\n  listen:\n    - http://127.0.0.1:0\n"
+        + "state:\n  path: {}\n".format(tmp_path / "state")
     )
     cron = cronstable.cron.Cron(str(config))
     task = run_cron(cron)
     await _wait_until(lambda: cron.web_config is not None)
     port = cron.web_runner.addresses[0][1]
     reader = await begin_request(port, "/jobs/alpha/pause")
+    answer = asyncio.create_task(reader.read())
     if replaced:
         edited = dict(cron.web_config, headers={"X-New": "1"})
         await asyncio.wait_for(cron.start_stop_web_app(edited), 5)
+        # its time runs beside the 5 s of the last writes, not after them
+        cron._track_state_write(asyncio.wait({answer}))
     cron.signal_shutdown()
-    await asyncio.wait_for(task, 5)
+    await asyncio.wait_for(task, 4)
     assert not cron._web_drains
-    assert await asyncio.wait_for(reader.read(), 5) == b""
+    assert await asyncio.wait_for(answer, 5) == b""
 
 
 # ---------------------------------------------------------------------------

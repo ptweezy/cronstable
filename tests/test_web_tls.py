@@ -17,6 +17,7 @@ a ``try`` with ``cleanup()`` in ``finally``.
 """
 
 import asyncio
+import os
 import re
 import ssl
 
@@ -30,6 +31,7 @@ from cronstable.config import (
     parse_config_string,
 )
 from cronstable.cron import Cron, web_site_from_url
+from cronstable.jobapi import RunContext
 from tests._helpers import (
     _backend,
     _free_port,
@@ -125,10 +127,11 @@ def test_listener_tls_loadable_absent_block_is_true():
     assert tlsutil.listener_tls_loadable({}) is True
 
 
-def test_listener_tls_loadable_missing_files_is_false(tmp_path):
+@pytest.mark.parametrize("name", ["nope.pem", "a\0b"])
+def test_listener_tls_loadable_missing_files_is_false(tmp_path, name):
     assert (
         tlsutil.listener_tls_loadable(
-            {"cert": str(tmp_path / "nope.pem"), "key": str(tmp_path / "n.key")}
+            {"cert": str(tmp_path / name), "key": str(tmp_path / "n.key")}
         )
         is False
     )
@@ -174,7 +177,12 @@ def test_tls_file_signature_changes_on_in_place_rotation(tmp_path):
     cert.write_bytes(b"one")
     before = tlsutil.tls_file_signature({"cert": str(cert)}, ("cert",))
     cert.write_bytes(b"one-and-a-bit")
-    assert tlsutil.tls_file_signature({"cert": str(cert)}, ("cert",)) != before
+    after = tlsutil.tls_file_signature({"cert": str(cert)}, ("cert",))
+    assert after != before
+    # an edit can name another file with the same size and time
+    other = tmp_path / "d.pem"
+    os.link(cert, other)
+    assert tlsutil.tls_file_signature({"cert": str(other)}, ("cert",)) != after
 
 
 def test_build_listener_ssl_context_requires_clients_only_with_a_ca(tmp_path):
@@ -1008,25 +1016,30 @@ async def test_plaintext_job_api_has_no_tls_signature(tmp_path):
     cron = Cron(None)
     try:
         await start_state(cron, cfg)
-        first = cron._job_api
-        assert first is not None
+        assert cron._job_api is not None
+        first = cron._job_api._runner
         assert cron._job_api_tls_signature is None
         # an unchanged reload reaches the rotation arm but does nothing
         await start_state(cron, cfg)
-        assert cron._job_api is first
+        assert cron._job_api._runner is first
     finally:
         await cron.start_stop_state(None)
 
 
-async def test_job_api_in_place_rotation_restarts_only_the_listener(tmp_path):
+@pytest.mark.parametrize("edited", [False, True])
+async def test_job_api_in_place_rotation_restarts_only_the_listener(
+    tmp_path, edited
+):
     # The jobApi https listener's analogue of
     # test_in_place_rotation_restarts_the_listener: the state config is
     # byte-identical across a rotation, so only the file signature notices it.
     # The restart rebuilds ONLY the listener: the store backend, and the
-    # object identity that proves it, are untouched.
+    # object identity that proves it, are untouched. With `edited`, the same
+    # pass also applies another config.
     tls = _write_tls(tmp_path)
     port = _free_port()
-    cfg = _state_cfg(_job_api_state_yaml(tmp_path / "store", port, tls))
+    yaml = _job_api_state_yaml(tmp_path / "store", port, tls)
+    cfg = _state_cfg(yaml)
     cron = Cron(None)
     try:
         await start_state(cron, cfg)
@@ -1034,9 +1047,12 @@ async def test_job_api_in_place_rotation_restarts_only_the_listener(tmp_path):
         backend = cron.state_backend
         assert first is not None
         assert cron._job_api_tls_signature is not None
+        listener = first._runner
+        first.register_run(RunContext("tok", "r", "j", 0, None, "h", "j"))
+        held = await first.locks.acquire("tok", "global", "m")
         # an unchanged config with unchanged files leaves both in place
         await start_state(cron, cfg)
-        assert cron._job_api is first
+        assert first._runner is listener
         assert cron.state_backend is backend
 
         # rotate IN PLACE: overwrite the configured cert/key paths with fresh
@@ -1044,45 +1060,54 @@ async def test_job_api_in_place_rotation_restarts_only_the_listener(tmp_path):
         rotated = _write_tls(tmp_path, cn="rotated")
         for field in ("cert", "key"):
             _copy_bytes(rotated[field], tls[field])
+        if edited:
+            cfg = _state_cfg(yaml + "  maxRunsPerJob: 200\n")
         await start_state(cron, cfg)
-        # the listener was rebuilt; the backend was NOT
+        # the listener was rebuilt; the backend only by an edit
         assert cron._job_api is not None
-        assert cron._job_api is not first
-        assert cron.state_backend is backend
+        assert (cron.state_backend is backend) is not edited
         # and the NEW certificate is what the endpoint serves now: a client
-        # pinning the rotated CA completes the handshake (401 is the endpoint
-        # answering on its own terms, over TLS)
+        # pinning the rotated CA completes the handshake. A running job keeps
+        # its token and its lock.
         async with aiohttp.ClientSession() as session:
-            async with session.get(
-                cron._job_api.base_url + "/v1/run",
+            async with session.post(
+                cron._job_api.base_url + "/v1/lock/release",
                 ssl=_client_ctx(rotated["ca"]),
-                headers={"Authorization": "Bearer nope"},
+                headers={"Authorization": "Bearer tok"},
+                json={"token": held["token"]},
             ) as resp:
-                assert resp.status == 401
+                assert await resp.json() == {"released": True}
     finally:
         await cron.start_stop_state(None)
 
 
+@pytest.mark.parametrize("edited", [False, True])
 async def test_job_api_half_written_rotation_keeps_the_old_listener(
-    tmp_path, caplog
+    tmp_path, caplog, edited
 ):
     # A half-written rotation (cert-manager / Vault / a Kubernetes secret
     # refresh is not atomic across the files) must keep the working endpoint up
-    # and retry, not tear it down and then fail to rebuild.
+    # and retry, not tear it down and then fail to rebuild. So must an edit
+    # that names a bad file.
     tls = _write_tls(tmp_path)
     port = _free_port()
     cfg = _state_cfg(_job_api_state_yaml(tmp_path / "store", port, tls))
     cron = Cron(None)
     try:
         await start_state(cron, cfg)
-        first = cron._job_api
-        assert first is not None
+        assert cron._job_api is not None
+        first = cron._job_api._runner
+        if edited:
+            tls["cert"] = str(tmp_path / "other.pem")
+            cfg = _state_cfg(
+                _job_api_state_yaml(tmp_path / "store", port, tls)
+            )
         # overwrite the cert with garbage: the signature changes (a rotation is
         # detected) but the new material will not build a context
         with open(tls["cert"], "wb") as fh:
             fh.write(GARBAGE_PEM)
         await start_state(cron, cfg)
-        assert cron._job_api is first
-        assert "not yet loadable" in caplog.text
+        assert cron._job_api._runner is first
+        assert caplog.text.count("not yet loadable") == 1
     finally:
         await cron.start_stop_state(None)

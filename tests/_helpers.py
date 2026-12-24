@@ -104,9 +104,6 @@ async def start_state(cron, cfg):
 async def stop_cron_state(cron):
     """Stop the state backend and its loopback job API listener."""
     await cron.start_stop_state(None)
-    # If a test stopped or replaced cron.state_backend, start_stop_state
-    # might leave the listener open. Close it explicitly.
-    await cron._stop_job_api()
 
 
 # --- the host clock ---------------------------------------------------------

@@ -440,8 +440,14 @@ Two properties are worth planning around:
 **The `state.jobApi` listener has its own in-place rotation check** for `cert`
 and `key`. It skips `ca`, because jobs read that file fresh on each run. On the
 next reload pass after a change, once the new files load, the daemon restarts
-that listener alone. If the rebind fails, the endpoint stays down until the
-state config next changes.
+that listener alone. Running jobs keep their locks. If `listen` names a port and
+the `ca` file stays at its path, they also keep their access: their requests get
+10 seconds to arrive in full, and then up to two minutes to finish, so a longer
+wait for a lock ends with an error. If the CA changes too, put both the old and
+the new CA certificate into the `ca` file before you replace `cert` and `key`.
+With the new one alone, the jobs' commands fail until that reload pass, for up
+to a minute. If the rebind fails, the endpoint stays down until the state config
+next changes, and only jobs that start after that can use it.
 
 ## Troubleshooting
 

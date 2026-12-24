@@ -1454,9 +1454,12 @@ class DagScheduler:
         while True:
             await asyncio.sleep(period)
             lease = self._owned.get(ref)
-            backend = self._backend()
-            if lease is None or backend is None:
+            if lease is None:
                 return
+            backend = self._backend()
+            if backend is None:
+                # an edit's backend couldn't start; the next one renews
+                continue
             try:
                 renewed = await asyncio.wait_for(
                     backend.renew_lease(lease, DAG_LEASE_TTL),
@@ -4878,7 +4881,7 @@ class DagScheduler:
         the new store's active runs are re-adopted from scratch by
         :meth:`reconcile_on_boot`, which reruns because the backend swap
         cleared ``_state_rehydrated``.  No store ops here; the old backend is
-        already gone.
+        already stopped.
 
         ``same_store``: the replacement backend serves the same documents
         (a ``state`` edit that keeps the store identity), so queued

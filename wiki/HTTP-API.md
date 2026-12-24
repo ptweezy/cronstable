@@ -1362,8 +1362,8 @@ store cannot answer:
   workflow with no schedule, because the request is not validated without a
   store. The request writes nothing.
 - A store operation of the backfill fails with an I/O error, takes longer
-  than 10 seconds, or meets a run document that it cannot read, or the state
-  store stops during the request, as on a reload of the `state` section.
+  than 10 seconds, or meets a run document that it cannot read, or an edit
+  leaves the daemon without a store during the request.
   The runs written before the fault stay, a write that timed out can still
   land, and the same request then answers `200` and counts those runs in
   `existing`. A run
@@ -2195,7 +2195,7 @@ section but `jobApi.enabled: false`, never starts it and injects nothing.
 | `maxArtifactBytes` | int | `67108864` (64 MiB) | Reject an artifact payload larger than this many bytes with `413`. `0` means no limit. |
 | `lockTtlSeconds` | float | `30` | Default lease TTL for a job lock (minimum `5`; a smaller value is a `ConfigError`). The daemon renews it at a third of the TTL while the job holds it. |
 | `allowNonLoopbackBind` | bool | `false` | Explicit opt-in for a non-loopback `listen` host; without it such a host is a `ConfigError` (the endpoint serves per-run tokens and staged secrets). Combined with a plaintext `http://` listen it logs a warning at startup naming the exposure. |
-| `tls` | map (`cert`/`key`/`ca`) | (none) | Serves an `https://` `listen` from `cert`/`key` (required together). `ca` is the trust anchor injected into jobs as `CRONSTABLE_STATE_CACERT` so the job CLI can verify an internally-issued certificate. The context is built once at startup: rotating these files needs a daemon restart. See [listener TLS](Listener-TLS). |
+| `tls` | map (`cert`/`key`/`ca`) | (none) | Serves an `https://` `listen` from `cert`/`key` (required together). `ca` is the trust anchor injected into jobs as `CRONSTABLE_STATE_CACERT` so the job CLI can verify an internally-issued certificate. When the `cert` or `key` file changes, the next reload pass restarts the listener. See [listener TLS](Listener-TLS#certificate-rotation). |
 
 The server derives its own transport-level body cap from these limits (the
 larger of the two, plus envelope headroom), so an oversized request body is
@@ -2238,7 +2238,7 @@ so the response tells a caller nothing beyond the status. Other outcomes:
 | `413` | A value or artifact larger than the configured `maxValueBytes` / `maxArtifactBytes`. | `{"error": "..."}` |
 | `404` | A `get` for a key, cursor, artifact, or secret that is not set. The reason names it, and the scoped three name the scope too. | `{"error": "..."}` |
 | `500` | An unexpected failure inside the endpoint. The reason is in the cronstable log, not the body. | `{"error": "..."}` |
-| `503` | The state store is unavailable or a backend call timed out. | `{"error": "..."}` |
+| `503` | The state store moved or is unavailable, a backend call timed out, or the run ended during a lock request. | `{"error": "..."}` |
 
 ### Scopes
 
@@ -2289,9 +2289,12 @@ window (`0` is a permanent claim).
 The lock is a fleet-wide mutex (or a semaphore, with `permits > 1`) held as a
 TTL lease that the daemon renews for as long as the job holds it and releases
 the instant the job releases it or the run ends, so a job that crashes or does
-not unlock never leaks a lock. `permits` outside `1`-`1024` is rejected up
-front with a `400`: the acquire pass probes permits sequentially, so the cap
-keeps a fully-contended pass bounded.
+not unlock never leaks a lock. An edit that changes the store or removes
+`state:` ends the renewal, and the lease then expires in the previous store.
+See [the injected environment](Durable-State#the-injected-environment).
+`permits` outside `1`-`1024` is rejected up front with a `400`: the acquire
+pass probes permits sequentially, so the cap keeps a fully-contended pass
+bounded.
 
 `wait: true` retries for up to `blockSeconds` before giving up. Without it the
 call makes a single pass over the permits and returns `{acquired: false}` when

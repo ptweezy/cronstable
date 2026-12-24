@@ -65,6 +65,9 @@ MAX_LOCK_PERMITS = 1024
 # keeping a crashed holder's lease reclaimable.
 MAX_LOCK_TTL = 30 * 86400.0
 
+#: Why a lock request fails if its run ends meanwhile.
+_RUN_ENDED = "the run has lost its access to the store"
+
 
 def _json_response(payload: Any, *, status: int = 200) -> web.Response:
     """A JSON ``web.Response``.
@@ -257,7 +260,7 @@ class JobLockManager:
     ) -> None:
         self._backend_getter = backend_getter
         self._base_holder = base_holder
-        self._ttl = max(5.0, float(ttl))
+        self.set_ttl(ttl)
         # whether a run token is still a live, registered run.  A blocking
         # acquire can win its lease *after* its run has already ended (the run
         # was killed while the acquire request sat in the wait loop); recording
@@ -268,6 +271,10 @@ class JobLockManager:
         self._is_run_live = is_run_live
         self._holds: dict[str, _LockHold] = {}
         self._run_holds: dict[str, set[str]] = {}
+
+    def set_ttl(self, ttl: float) -> None:
+        """Set the TTL of an acquire that names none. A hold keeps its own."""
+        self._ttl = max(5.0, float(ttl))
 
     @staticmethod
     def _slot_lease_name(scope: str, name: str, slot: int) -> str:
@@ -298,9 +305,6 @@ class JobLockManager:
             raise JobStateError(
                 "permits must be <= {}".format(MAX_LOCK_PERMITS)
             )
-        backend = self._backend_getter()
-        if backend is None:
-            raise JobStateError("state backend is unavailable", status=503)
         if ttl is None:
             ttl = self._ttl
         else:
@@ -318,6 +322,10 @@ class JobLockManager:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, block_seconds) if wait else None
         while True:
+            # read for each pass, because an edit of `state:` replaces it
+            backend = self._backend_getter()
+            if backend is None:
+                raise JobStateError("state backend is unavailable", status=503)
             for slot in range(permits):
                 lease_name = self._slot_lease_name(scope, name, slot)
                 try:
@@ -335,9 +343,9 @@ class JobLockManager:
                         # record a hold or start a renewer for a dead run (it
                         # would pin the lease until the daemon restarts, since
                         # finish_run already ran and found nothing to release).
-                        # Hand the lease straight back and report not-acquired.
+                        # Hand the lease straight back.
                         await self._safe_release(backend, lease)
-                        return {"acquired": False, "runEnded": True}
+                        raise JobStateError(_RUN_ENDED, status=503)
                     return await self._record_hold(
                         backend,
                         run_token,
@@ -351,6 +359,9 @@ class JobLockManager:
             if deadline is None or loop.time() >= deadline:
                 return {"acquired": False}
             await asyncio.sleep(min(1.0, max(0.05, self._ttl / 10)))
+            if not self._is_run_live(run_token):
+                # the run ended, or the API stops and waits for this request
+                raise JobStateError(_RUN_ENDED, status=503)
 
     @staticmethod
     async def _safe_release(backend: StateBackend, lease: Lease) -> None:
@@ -485,24 +496,58 @@ class JobStateAPI:
         config: dict[str, Any],
     ) -> None:
         self._backend_getter = backend_getter
-        self._config = config
+        self._config: dict[str, Any] = {}
         self._runs: dict[str, RunContext] = {}
         self._runner: web.AppRunner | None = None
         self._base_url: str | None = None
-        self._max_value_bytes = int(config.get("maxValueBytes") or 0)
-        self._max_artifact_bytes = int(config.get("maxArtifactBytes") or 0)
         self.locks = JobLockManager(
-            backend_getter,
+            lambda: self._backend_getter(),  # stop() replaces it
             base_holder,
-            float(config.get("lockTtlSeconds") or 30),
+            0,  # configure() sets it
             is_run_live=lambda token: token in self._runs,
         )
+        self.configure(config)
 
     # --- lifecycle -------------------------------------------------------
 
+    def configure(self, config: dict[str, Any]) -> bool:
+        """Apply ``config`` and return whether the running listener fits it.
+
+        The limits and the lock TTL apply at once. Another address needs a
+        new listener: see :meth:`detach_runner`. So does another certificate,
+        which ``Cron._maybe_restart_job_api_for_tls`` notices.
+        """
+        same_address = bool(config.get("enabled", True)) and (
+            config.get("listen") == self._config.get("listen")
+        )
+        if not same_address:
+            self._end_access()
+        self._config = config
+        self._max_value_bytes = int(config.get("maxValueBytes") or 0)
+        self._max_artifact_bytes = int(config.get("maxArtifactBytes") or 0)
+        self.locks.set_ttl(float(config.get("lockTtlSeconds") or 30))
+        return same_address and self._runner is not None
+
+    def _end_access(self) -> None:
+        """Refuse the tokens of the running jobs.
+
+        The jobs go on sending them to the old address, where another local
+        account can listen now.
+        """
+        for ctx in self._runs.values():
+            ctx.token_bytes = b""
+
+    def detach_runner(self) -> web.AppRunner | None:
+        """Give the listener's runner to the caller, who takes it down.
+
+        The runs stay registered and keep their locks.
+        """
+        runner, self._runner = self._runner, None
+        return runner
+
     @property
     def base_url(self) -> str | None:
-        return self._base_url
+        return self._base_url if self._runner is not None else None
 
     @property
     def cacert(self) -> str | None:
@@ -544,10 +589,8 @@ class JobStateAPI:
         )
 
     async def start(self) -> None:
-        app = web.Application(
-            middlewares=self._middlewares(),
-            client_max_size=self._client_max_size(),
-        )
+        address, self._base_url = self._base_url, None
+        app = web.Application(middlewares=self._middlewares())
         app.add_routes(self._routes())
         runner = web.AppRunner(app, shutdown_timeout=netutil.SHUTDOWN_TIMEOUT)
         await runner.setup()
@@ -586,19 +629,26 @@ class JobStateAPI:
         self._base_url = "{}://{}".format(
             scheme, netutil.netloc(advertise, bound_port)
         )
+        if self._base_url != address:
+            # `listen` names no port, or the previous start failed
+            self._end_access()
         self._runner = runner
         logger.info("state job API listening on %s", self._base_url)
 
     async def stop(self) -> None:
         # release every still-held lock before dropping the server, so a
         # shutdown does not leave the fleet's locks pinned for a whole TTL.
-        for token in list(self._runs):
-            await self.locks.release_all(token)
+        # The runs end first, or a waiting one could take a released lock.
+        tokens = list(self._runs)
         self._runs.clear()
+        for token in tokens:
+            await self.locks.release_all(token)
+        # a slow request to a listener that was replaced can end after the
+        # store has moved, and must not reach the new one
+        self._backend_getter = lambda: None
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
-            self._base_url = None
 
     # --- run registry ----------------------------------------------------
 
@@ -781,12 +831,15 @@ class JobStateAPI:
 
     # --- request helpers -------------------------------------------------
 
-    @staticmethod
-    async def _json_body(request: web.Request) -> dict[str, Any]:
+    def _capped(self, request: web.Request) -> web.Request:
+        """``request`` with the body cap of the present limits."""
+        return request.clone(client_max_size=self._client_max_size())
+
+    async def _json_body(self, request: web.Request) -> dict[str, Any]:
         if not request.can_read_body:
             return {}
         try:
-            body = await request.json()
+            body = await self._capped(request).json()
         except web.HTTPRequestEntityTooLarge:
             # the transport cap fired while reading the body: that is a
             # truthful 413, not "not valid JSON" -- let it out unmasked.
@@ -976,7 +1029,7 @@ class JobStateAPI:
         ctx = self._run(request)
         scope = self._scope(ctx, request.query.get("scope"))
         name = self._require(request.query.get("name"), "name")
-        data = await request.read()
+        data = await self._capped(request).read()
         record = await jobstate.artifact_put(
             self._backend(),
             scope,

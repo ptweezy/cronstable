@@ -25,6 +25,7 @@ import ssl
 import stat
 import sys
 import time
+import weakref
 import zlib
 from collections import defaultdict, deque
 from collections.abc import (
@@ -2737,6 +2738,8 @@ class Cron:
         # durable state backend when a `state` section is configured; None
         # keeps the classic stateless behavior.
         self.state_backend: StateBackend | None = None
+        # every backend that an operation can still wait in, for the stop
+        self._state_backends: weakref.WeakSet[StateBackend] = weakref.WeakSet()
         # in-flight fire-and-forget durable writes, tracked so they are not
         # GC'd mid-flight and can be flushed at shutdown; durability never
         # gates the loop.
@@ -2906,9 +2909,9 @@ class Cron:
         # locks behave, else the reason they cannot be trusted. Reset when
         # the backend is rebuilt.
         self._slot_fidelity: str | None = None
-        # store_identity of the store holding this process's slot leases;
-        # kept across a failed restart so a move or section removal during
-        # that outage still drops them.
+        # store_identity of the store holding this process's slot leases and
+        # job locks; kept across a failed restart so a move or section
+        # removal during that outage still drops them.
         self._slot_store: tuple[str, str] | None = None
         # jobs whose interrupted run or saved retry the scans at the start
         # couldn't read, as they were defined then
@@ -2917,11 +2920,14 @@ class Cron:
         # nodes, if any (single-flight; see _retry_claim_scan).
         self._retry_claim_task: asyncio.Task | None = None
         # the loopback job-state API, built when state.jobApi starts and
-        # torn down with the backend; None keeps the classic behavior (no
-        # endpoint, no injected CRONSTABLE_STATE_* env).
+        # torn down when the store moves or goes away; None keeps the classic
+        # behavior (no endpoint, no injected CRONSTABLE_STATE_* env).
         self._job_api: "JobStateAPI | None" = None
+        # the backend that API serves: after an edit whose backend couldn't
+        # start, still the previous one
+        self._job_api_backend: StateBackend | None = None
         # job-API analogue of _web_tls_signature (same in-place-rotation
-        # rationale); cleared by _stop_job_api.
+        # rationale); None while there is no listener.
         self._job_api_tls_signature: dict[str, Any] | None = None
         # the durable DAG orchestrator; inert until `dags:` plus a state
         # backend are configured. Constructed here so every path has it.
@@ -3092,6 +3098,9 @@ class Cron:
         # again, because the drain restarted the pools' tasks for a failed
         # write
         await self._pools.close()
+        # a runner that a reload took down gets no more time than its successor
+        for drain in self._web_drains:
+            drain.cancel()
         if self.state_backend is not None:
             # one last unthrottled counter snapshot; joins the pending
             # writes and is flushed (bounded) below.
@@ -3127,13 +3136,13 @@ class Cron:
             logger.info("Stopping state backend")
             await self.state_backend.stop()
             self.state_backend = None
+        else:
+            # the job API outlives a backend that an edit couldn't replace
+            await self._stop_job_api()
 
         await self._node_sampler.stop_history()
         # the mDNS advert must go before the listener it points at.
         await self._bonjour.stop()
-        # a runner that a reload took down gets no more time than this one
-        for drain in self._web_drains:
-            drain.cancel()
         if self.web_runner is not None:
             logger.info("Stopping http server")
             self._web_held.retain(())
@@ -3154,12 +3163,11 @@ class Cron:
     def _lift_rate_limits(self) -> None:
         """End ``maxOpsPerSecond``, for the last records of a stop.
 
-        A pooled job's end goes to the store that granted its slot.
+        Also in the backends that a reload replaced: a job's command can wait
+        there, and a pooled job's end goes to the store that granted its slot.
         """
-        granted = {ticket.backend for ticket in self._pools.held.values()}
-        for backend in granted | {self.state_backend}:
-            if backend is not None:
-                backend.lift_rate_limit()
+        for backend in self._state_backends:
+            backend.lift_rate_limit()
 
     async def _stop_retries(self) -> None:
         """Start no more retries.
@@ -8378,26 +8386,29 @@ class Cron:
         self._web_token_files_signature = None
         return None
 
-    async def _retire_web_runner(self, runner: web.AppRunner) -> None:
+    async def _retire_web_runner(
+        self, runner: web.AppRunner, grace: float = 0.25
+    ) -> None:
         """Take ``runner`` down after a reload.
 
-        Its https:// and unix:// listeners close here, so that the next
-        runner can bind. A task finishes its requests, because the scheduler
-        waits for this method and a request can take as long as a job's
-        ``killTimeout``.
+        Its listeners close here, so that the next runner can bind, except
+        for those in ``_web_held``. A task finishes its requests, because the
+        scheduler waits for this method and a request can take as long as a
+        job's ``killTimeout``. A request is lost unless it arrives in full
+        within ``grace`` seconds.
         """
         # asyncio sets a connection up a loop turn after it accepts it, and
-        # leaves the client waiting if the listener closes in between
-        for _ in range(3):
-            await asyncio.sleep(0)
+        # leaves the client waiting if the listener closes in between. A
+        # timer wakes this task after a turn's setups, sleep(0) before them.
+        await asyncio.sleep(0.001)
         for site in runner.sites:
             await site.stop()
-        drain = asyncio.create_task(self._drain_web_runner(runner))
+        drain = asyncio.create_task(self._drain_web_runner(runner, grace))
         self._web_drains.add(drain)
         drain.add_done_callback(self._web_drains.discard)
 
     @staticmethod
-    async def _drain_web_runner(runner: web.AppRunner) -> None:
+    async def _drain_web_runner(runner: web.AppRunner, grace: float) -> None:
         """Give ``runner``'s requests two minutes, then clean it up.
 
         A stop cancels this, which leaves them the runner's own timeout.
@@ -8406,7 +8417,7 @@ class Cron:
         assert server is not None
         try:
             # a connection that was just accepted still sends its request
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(grace)
             server.pre_shutdown()
             await runner.shutdown()
             await server.shutdown(60)
@@ -9151,12 +9162,10 @@ class Cron:
                 self._last_run_scan_task = None
             self._last_run_scan_owed = []
             await backend.stop()
-            self.state_backend = None
-            # the loopback job-state API belongs to this backend generation
-            # (its per-run tokens and staged secrets are meaningless against a
-            # different store): stop it here, and a replacement is started
-            # below if the new config still wants one.
-            await self._stop_job_api()
+            # after an edit that keeps the store, this backend serves it
+            # until the new one has started
+            if self._slot_store is None:
+                self.state_backend = None
             # a replacement backend (different path/namespace) serves a
             # different store: let it warm the dashboard history for jobs
             # that have none in memory yet, instead of serving the old
@@ -9188,7 +9197,19 @@ class Cron:
             # store backend stays, but the job API's TLS certificate may have
             # rotated in place under it. Cheap stat-compare once per pass.
             await self._maybe_restart_job_api_for_tls(state_config)
-        if state_config is not None and self.state_backend is None:
+        if self._slot_store is None:
+            # The store moved or went away. The tokens of the running jobs
+            # end with it, and their locks lapse there.
+            self._job_api_backend = None
+            await self._retire_job_api_listener()
+            await self._stop_job_api()
+        if state_config is not None and (
+            self.state_backend is None
+            or state_config != self.state_backend.config
+        ):
+            if self._job_api is not None:
+                # its listener and limits don't wait for the store
+                await self._start_job_api(state_config)
             try:
                 # Construct INSIDE the try (dir creation + write probe can
                 # raise OSError). BOUNDED: a hard-hung mount blocks the
@@ -9207,8 +9228,10 @@ class Cron:
                     "state: failed to start: %s",
                     str(ex) or type(ex).__name__,
                 )
+                self.state_backend = None
                 return
-            self.state_backend = backend
+            self.state_backend = self._job_api_backend = backend
+            self._state_backends.add(backend)
             self._slot_store = store
             self._state_max_runs = state_config.get("maxRunsPerJob", 0)
             if self._state_max_runs == 1:
@@ -9256,15 +9279,28 @@ class Cron:
             # logged and swallowed: the scheduler's own durable features do
             # not depend on it. It starts before the rehydrate, which can
             # launch workflow tasks and overdue retries.
-            await self._start_job_api(state_config)
+            if self._job_api is None:
+                await self._start_job_api(state_config)
             # warm the in-memory history from the ledger the first time a
             # backend comes up, so a restart's dashboard/status is populated at
             # once instead of blank until each job next runs.
             await self._rehydrate_from_state()
 
-    async def _start_job_api(self, state_config: StateConfig) -> None:
-        """Stand up the loopback job-state API for this backend, if enabled."""
+    async def _start_job_api(
+        self, state_config: StateConfig, *, rebind: bool = False
+    ) -> None:
+        """Make the loopback job-state API fit the config.
+
+        The running jobs keep their locks. The API gets a new listener if
+        its address or certificate changed, or with ``rebind``.
+        """
         job_api_cfg = dict(state_config.get("jobApi") or {})
+        api = self._job_api
+        if api is not None:
+            if api.configure(job_api_cfg) and not rebind:
+                await self._maybe_restart_job_api_for_tls(state_config)
+                return
+            await self._retire_job_api_listener()
         if not job_api_cfg.get("enabled", True):
             return
         # lazy import (like state_admin and the lease backends): the module
@@ -9286,11 +9322,12 @@ class Cron:
             tls_signature = tlsutil.tls_file_signature(
                 job_api_tls, tlsutil.JOB_API_TLS_KEYS
             )
-        api = JobStateAPI(
-            lambda: self.state_backend,
-            base_holder=self._slot_holder(),
-            config=job_api_cfg,
-        )
+        if api is None:
+            api = JobStateAPI(
+                lambda: self._job_api_backend,
+                base_holder=self._slot_holder(),
+                config=job_api_cfg,
+            )
         try:
             await asyncio.wait_for(api.start(), timeout=STATE_OP_TIMEOUT)
         except (TimeoutError, OSError, ValueError) as ex:
@@ -9304,6 +9341,16 @@ class Cron:
             return
         self._job_api = api
         self._job_api_tls_signature = tls_signature
+
+    async def _retire_job_api_listener(self) -> None:
+        """Take the job API's listener down after a reload."""
+        if self._job_api is None:
+            return
+        self._job_api_tls_signature = None
+        runner = self._job_api.detach_runner()
+        if runner is not None:
+            # a job can be in the middle of a large upload
+            await self._retire_web_runner(runner, grace=10)
 
     async def _stop_job_api(self) -> None:
         api = self._job_api
@@ -9335,11 +9382,11 @@ class Cron:
     async def _maybe_restart_job_api_for_tls(
         self, state_config: StateConfig
     ) -> None:
-        """Restart the job API listener if its TLS cert/key rotated in place.
+        """Restart the job API listener if its TLS cert/key changed.
 
-        Called on an otherwise no-op reload; only the listener is rebuilt,
-        the backend and its leases are untouched. Gated on the new
-        material actually loading: a half-written rotation would tear a
+        Called on every reload; only the listener is rebuilt, the
+        backend and its leases are untouched. Gated on the new material
+        actually loading: a half-written rotation would tear a
         working endpoint down and fail to rebuild it. The rebind itself is
         not pre-validated (make-before-break is infeasible on one port); a
         failed rebind leaves the endpoint down until the state config next
@@ -9359,8 +9406,7 @@ class Cron:
             "state: job API TLS certificate files changed, restarting the "
             "loopback state endpoint"
         )
-        await self._stop_job_api()
-        await self._start_job_api(state_config)
+        await self._start_job_api(state_config, rebind=True)
 
     def _track_state_write(
         self, coro: Coroutine[Any, Any, Any]
@@ -13406,10 +13452,9 @@ class Cron:
                 return
             backend = self.state_backend
             if backend is None:
-                # a same-store rebuild spans several awaits between the
-                # old backend's stop() and the replacement's start(); the
-                # lease is still ours, so wait (the finish path retires a
-                # renewer whose store never returns).
+                # an edit's backend couldn't start; the lease is still ours,
+                # so wait (the finish path retires a renewer whose store
+                # never returns).
                 continue
             try:
                 recs = await asyncio.wait_for(

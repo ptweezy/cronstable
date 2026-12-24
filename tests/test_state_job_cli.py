@@ -1202,6 +1202,27 @@ def test_lock_release_verb(job_cli):
     assert http.calls[0]["json"] == {"token": "T"}
 
 
+def test_lock_run_release_reads_a_renewed_ca_file(job_cli, monkeypatch):
+    # a renewal can replace the CA file while the wrapped command runs. The
+    # opener from the acquire comes first, because the listener serves the
+    # previous certificate until the daemon's next reload pass.
+    monkeypatch.setattr(jobcli, "_TLS_OPENERS", {"ca.pem": object()})
+    http = _FakeHTTP(_LOCK_OK)
+    openers = []
+
+    def renewed(method, path, **kwargs):
+        if path == "/v1/lock/release":
+            openers.append(len(jobcli._TLS_OPENERS))
+            if len(openers) == 1:
+                raise jobcli._CliError("x") from webclient.TLSError("x")
+        return http(method, path, **kwargs)
+
+    argv = ["lock", "run", "l", "--", sys.executable, "-c", "pass"]
+    assert job_cli(argv, renewed) == 0
+    assert openers == [1, 0]
+    assert http.calls[-1]["path"] == "/v1/lock/release"
+
+
 def test_lock_run_swallows_release_failure(job_cli):
     import sys as real_sys
 

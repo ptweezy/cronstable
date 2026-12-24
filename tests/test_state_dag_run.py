@@ -3008,6 +3008,9 @@ async def test_renew_loop_retries_then_drops_on_takeover(
     fresh = Lease("dag-run/lin/rk1", "h#1", 2, 9e18)
     cron._dag._owned[ref] = first
     outcomes = [TimeoutError(), RuntimeError("blip"), fresh, None]
+    # at first there is no store: an edit's backend couldn't start
+    backends = [None] + [cron.state_backend] * 4
+    monkeypatch.setattr(cron._dag, "_backend", lambda: backends.pop(0))
 
     async def scripted(lease, ttl):
         outcome = outcomes.pop(0)
