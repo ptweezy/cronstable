@@ -20,6 +20,7 @@ import json
 import os
 import socket
 import socketserver
+import time
 import zlib
 from zoneinfo import ZoneInfo
 
@@ -270,13 +271,18 @@ async def _wait_until(
       returned False flat; the final re-check here is strictly more
       forgiving, never stricter).
     """
-    for _ in range(tries):
+    # On Windows before Python 3.13, the loop's clock ticks every 15.6 ms, so a
+    # busy loop doesn't sleep, and all tries can fall into one tick.
+    end = time.perf_counter() + tries * interval
+    tried = 0
+    while tried < tries or time.perf_counter() < end:
         if pred():
             return True
         await asyncio.sleep(interval)
+        tried += 1
     if raise_on_timeout:
         raise AssertionError(
-            "condition not met within {} tries".format(tries)
+            "condition not met within {} tries".format(tried)
         )
     return pred()
 

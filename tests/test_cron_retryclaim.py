@@ -466,12 +466,13 @@ async def test_retryclaim_records_stay_behind_a_slow_pending(
     import types
 
     cron = cronstable.cron.Cron(None, config_yaml=TWO_JOBS)
-    began, appended = [], []
+    began, appended, land = [], [], asyncio.Event()
 
     async def _append(stream, record, **k):
         began.append(record["kind"])
         if record["kind"] == "pending":
-            await asyncio.sleep(0.2)
+            await land.wait()
+            await asyncio.sleep(0.05)
         appended.append(record.get("reason", "pending"))
 
     cron.state_backend = types.SimpleNamespace(append_record=_append)
@@ -485,6 +486,7 @@ async def test_retryclaim_records_stay_behind_a_slow_pending(
     if pending == 2:  # a run beside the retry fails during the wait
         cron._persist_retry_pending(cron.cron_jobs["alpha"], 2, due)
     assert await launch
+    land.set()
     while began.count("pending") < pending:
         await asyncio.sleep(0.01)
     cron._persist_retry_settled("alpha", "succeeded", 1)
@@ -1120,6 +1122,14 @@ def test_retryclaim_retry_record_claimable_deadline_exceeded():
         "at": old,
     }
     assert cron._retry_record_claimable("j", job, rec) is None
+
+
+def test_retryclaim_retry_record_claimable_within_deadline():
+    cron = cronstable.cron.Cron(None, config_yaml=_RETRYCLAIM_RETRY_JOB_DEADLINE)
+    job = cron.cron_jobs["j"]
+    record = _retryclaim_foreign(cron, job, secs_stale=30)
+    record["kind"] = "handoff"  # it needs no grace period
+    assert cron._retry_record_claimable("j", job, record)[0] == 1
 
 
 # --- _cluster_owner_moved -------------------------------------------------

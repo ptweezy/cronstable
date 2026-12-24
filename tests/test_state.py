@@ -6271,15 +6271,34 @@ async def test_call_releases_slot_when_thread_spawn_fails(fs_backend):
         parked = list(state._IDLE_WORKERS)
         state._IDLE_WORKERS.clear()
     try:
-        with pytest.raises(RuntimeError, match="cannot spawn"):
-            await backend.derive_max("runs/j", "ts")
+        for _ in range(state.BULK_CALL_SLOTS):
+            with pytest.raises(RuntimeError, match="cannot spawn"):
+                await backend.list_records("runs/j")
     finally:
         state.threading.Thread = original
         with state._IDLE_WORKERS_LOCK:
             state._IDLE_WORKERS.extend(parked)
 
-    # the slot was returned: a normal op still completes afterwards.
-    assert await backend.derive_max("runs/j", "ts") is None
+    assert not backend._busy
+    # the slots were returned: a normal op still completes afterwards.
+    async with asyncio.timeout(5):
+        assert await backend.derive_max("runs/j", "ts") is None
+
+
+async def test_a_read_that_waits_for_a_worker_is_not_reading(fs_backend):
+    answers = threading.Event()
+    others = [
+        asyncio.create_task(fs_backend._call("other", answers.wait, 30))
+        for _ in range(state.BULK_CALL_SLOTS)
+    ]
+    try:
+        await asyncio.sleep(0)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(fs_backend.list_records("runs/j"), 0.05)
+        assert not fs_backend.is_busy("list", "runs/j")
+    finally:
+        answers.set()
+        await asyncio.gather(*others)
 
 
 def test_replace_windows_retry_loop_forced(tmp_path, monkeypatch):

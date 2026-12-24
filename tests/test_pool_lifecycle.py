@@ -145,11 +145,15 @@ async def test_scheduled_admission_failure_is_contained(
     dag_cron, monkeypatch, error
 ):
     cron = await make(dag_cron, monkeypatch)
+    job = cron.cron_jobs["one"]
+    _allow_retries(job)
     monkeypatch.setattr(
         cron._pools, "enqueue_job", AsyncMock(side_effect=error)
     )
-    await cron.launch_scheduled_job(cron.cron_jobs["one"])
+    await cron.launch_scheduled_job(job)
     assert not cron.running_jobs
+    # Only a supervised process asks the pool again.
+    assert cron.retry_state["one"].task is None
 
 
 async def test_catchup_waits_for_each_receipt_before_closing(
@@ -279,25 +283,33 @@ async def test_interrupted_boot_run_of_a_pool(
     job = cron.cron_jobs["one"]
     monkeypatch.setattr(job, "clusterPolicy", policy)
     monkeypatch.setitem(job.onFailure["retry"], "maximumRetries", -1)
-    state = cron.retry_state["one"] = JobRetryState(1, 1, 1)
-    key = (await cron._pools.enqueue_job(job))["id"]
-    del cron.retry_state["one"]
 
-    def run(body):
-        body["entries"][key].update(
-            state="running", leaseUntil=1e10, expiresAt=deadline
-        )
-        if deadline is None:
-            body["entries"].clear()
-        return body, None
+    async def boot_run(**now):
+        state = cron.retry_state["one"] = JobRetryState(1, 1, 1)
+        key = (await cron._pools.enqueue_job(job))["id"]
+        del cron.retry_state["one"]
 
-    await cron.state_backend.mutate_document(NAMESPACE, "database", run)
+        def update(body):
+            body["entries"][key].update(now)
+            if deadline is None:
+                body["entries"].clear()
+            return body, None
+
+        await cron.state_backend.mutate_document(NAMESPACE, "database", update)
+        return state.pool_retry
+
+    # Neither an earlier boot's run nor one that someone starts by hand counts.
+    await boot_run(state="finished", queuedAt=0)
+    await cron._pools.enqueue_job(job, manual=True)
+    guard = await boot_run(
+        state="running", leaseUntil=1e10, expiresAt=deadline
+    )
     await _seed_orphan_open(cron, "one", attempt=0)
     await cron._reconcile_inflight()
     await _drain_pending(cron)
     rec = await _newest(cron, "retries/one")
     assert (rec and rec["attempt"]) == saved
-    assert not rec or rec["poolRetry"] == state.pool_retry
+    assert not rec or rec["poolRetry"] == guard
 
 
 async def test_boot_run_that_the_queue_has_started_again(
@@ -615,31 +627,41 @@ async def test_canceled_first_entry_stays_canceled(
 
 
 @pytest.mark.parametrize(
-    "guard, leads, waits",
+    "delay, pool, guard, leads, waits",
     [
-        (None, True, [1, 2, 4, 8, 16, 30, 30]),
-        (None, False, [1] * 7),
-        ({}, True, [1] * 7),
+        (0, "database", None, True, [1, 2, 4, 8, 16, 30, 30]),
+        (60, "database", None, True, [60] * 7),
+        (0, None, None, True, [1] * 7),
+        (0, "database", None, False, [1] * 7),
+        (0, "database", {}, True, [1] * 7),
     ],
 )
 async def test_only_the_wait_of_a_refused_boot_run_grows(
-    dag_cron, monkeypatch, caplog, guard, leads, waits
+    dag_cron, monkeypatch, caplog, delay, pool, guard, leads, waits
 ):
     caplog.set_level("INFO")
     cron, job = await _start_process_daemon(dag_cron, monkeypatch)
+    job.pool = pool
+    monkeypatch.setattr(cron, "maybe_launch_job", AsyncMock())
     state = cron.retry_state["one"] = JobRetryState(1, 1, 1)
     state.pool_retry = guard
     allows = Mock(side_effect=[leads] * 7 + [True])
     monkeypatch.setattr(cron, "_cluster_allows", allows)
     decide = AsyncMock(side_effect=["defer"] * 7 * leads + ["launch"])
     monkeypatch.setattr(cron, "_retry_consume_decision", decide)
-    sleep = AsyncMock()
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
     with monkeypatch.context() as patch:
         patch.setattr(asyncio, "sleep", sleep)
-        await cron.schedule_retry_job("one", 0, 1)
-    assert [call.args[0] for call in sleep.await_args_list] == [0, *waits]
+        patch.setattr(time, "perf_counter", lambda: sum(slept))
+        await cron.schedule_retry_job("one", delay, 1)
+    assert slept == [delay, *waits]
     assert (
-        "retry (#1) deferred; re-checking in 1.0 seconds" in caplog.text
+        f"retry (#1) deferred; re-checking in {waits[0]}.0 seconds"
+        in caplog.text
     ) == leads
 
 
