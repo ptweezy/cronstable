@@ -2850,6 +2850,13 @@ class Cron:
         # the instance that each job's newest open record names, until
         # the reaper records the job's last instance (see _settle_inflight).
         self._inflight_named: dict[str, RunningJob] = {}
+        # the jobs with an in-flight record that the store refused, and
+        # whether a closed one has to be the newest if no run is left (see
+        # _repeat_refused_records).
+        self._refused_inflight: dict[str, bool] = {}
+        # each job's newest retry record that the store refused
+        self._refused_retries: dict[str, dict[str, Any]] = {}
+        self._refused_records_task: asyncio.Task | None = None
         # latched when a @reboot marker op times out during startup, so the
         # remaining @reboot jobs apply the policy without more I/O instead
         # of serially stalling the first pass on a hung mount.
@@ -3029,6 +3036,9 @@ class Cron:
 
         logger.info("Shutting down (after currently running jobs finish)...")
         self._lift_rate_limits()
+        # already here, because a stop that signals only the daemon kills it
+        # during the drain below if a process runs forever
+        self._track_state_write(self._repeat_refused_records())
         await self._stop_retries()
         # Stop the launch-adjacent background work before the drain: a
         # Replace pursuit could otherwise LAUNCH a job mid-shutdown, and
@@ -3086,10 +3096,11 @@ class Cron:
                 "Flushing %d pending state write(s)",
                 len(self._pending_state_writes),
             )
-            # repeat the completions that the store refused: no heartbeat or
-            # workflow pass is left to do it
+            # repeat what the store refused: no heartbeat, workflow pass, or
+            # housekeeping pass is left to do it
             self._track_state_write(self._pools.tick())
             self._track_state_write(self._dag._retry_completions(float("inf")))
+            self._track_state_write(self._repeat_refused_records())
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(5):
                     while pending := (
@@ -9378,6 +9389,13 @@ class Cron:
                 self._gc_task = self._track_state_write(
                     self._collect_state_garbage()
                 )
+            if (self._refused_inflight or self._refused_retries) and (
+                self._refused_records_task is None
+                or self._refused_records_task.done()
+            ):
+                self._refused_records_task = self._track_state_write(
+                    self._repeat_refused_records()
+                )
             if (
                 now >= self._retry_claim_next
                 and (self._unread_jobs or self._retry_resume_active())
@@ -13671,27 +13689,35 @@ class Cron:
         stream = self._inflight_stream(job.name)
         try:
             # Bounded: a wedged mount must not hang this tracked task and
-            # pile up _pending_state_writes.
+            # pile up _pending_state_writes. A supervised process gets more
+            # time, because a crash without the record leaves it down.
             await asyncio.wait_for(
                 backend.append_record(
                     stream,
                     record,
                     **self._records_kept(job.name, INFLIGHT_STREAM_KEEP),
                 ),
-                timeout=STATE_OP_TIMEOUT,
+                timeout=STATE_OP_TIMEOUT * (6 if self._supervised(job) else 1),
             )
         except Exception as ex:  # noqa: BLE001 - fire-and-forget
             self.metrics.state_write_dropped("inflight")
             logger.warning(
-                "state: failed to record the in-flight run of %s: %s",
+                "state: failed to record the in-flight run of %s; trying "
+                "again in about a minute: %s",
                 job.name,
-                ex,
+                str(ex) or type(ex).__name__,
             )
+            self._refused_inflight[job.name] = False
 
     async def _persist_inflight_closed(
-        self, name: str, reason: str = "finished"
+        self, name: str, reason: str = "finished", *, final: bool = False
     ) -> None:
-        """Record that ``name`` went 1 -> 0 live instances on this node."""
+        """Record that ``name`` went 1 -> 0 live instances on this node.
+
+        ``final`` is for a supervised process that gets no retry. Without the
+        record, the next start would run it again, so the daemon doesn't give
+        up the write.
+        """
         backend = self.state_backend
         if backend is None:
             return
@@ -13702,6 +13728,8 @@ class Cron:
             "reason": reason,
             "at": get_now(datetime.UTC).isoformat(),
         }
+        if name in self._refused_inflight:
+            self._refused_inflight[name] = final
         try:
             await asyncio.wait_for(
                 backend.append_record(
@@ -13709,15 +13737,21 @@ class Cron:
                     record,
                     **self._records_kept(name, INFLIGHT_STREAM_KEEP),
                 ),
-                timeout=STATE_OP_TIMEOUT,
+                timeout=None if final else STATE_OP_TIMEOUT,
             )
         except Exception as ex:  # noqa: BLE001 - fire-and-forget
             self.metrics.state_write_dropped("inflight")
             logger.warning(
                 "state: failed to close the in-flight record of %s: %s",
                 name,
-                ex,
+                str(ex) or type(ex).__name__,
             )
+            self._refused_inflight[name] = final
+
+    def _close_inflight(self, name: str, final: bool) -> None:
+        self._queue_inflight_write(
+            name, lambda: self._persist_inflight_closed(name, final=final)
+        )
 
     def _settle_inflight(self, job: RunningJob, last_instance: bool) -> None:
         """Update the job's in-flight record once the reaper has recorded
@@ -13733,8 +13767,10 @@ class Cron:
         if last_instance:
             self._inflight_named.pop(name, None)
             if self.state_backend is not None:
-                self._queue_inflight_write(
-                    name, lambda: self._persist_inflight_closed(name)
+                self._close_inflight(
+                    name,
+                    final=self._supervised(job.config)
+                    and (job.cancelled or not job.failed),
                 )
             return
         if self._inflight_named.get(name) is not job:
@@ -13758,6 +13794,52 @@ class Cron:
                     run.config, run, started_at=run.started_at
                 ),
             )
+
+    async def _repeat_refused_records(self) -> None:
+        """Write the records again that the store refused.
+
+        Without the record of its start or its retry, a crash would leave a
+        supervised process down. A refused record can also land late and hide
+        a newer one. One job at a time, because running jobs need the store
+        too.
+        """
+        for name in list(self._refused_inflight):
+            backend = self.state_backend
+            if backend is None:
+                return
+            if backend.is_busy("append", self._inflight_stream(name)):
+                continue  # it hangs, and each one keeps a worker of the store
+            final = self._refused_inflight.pop(name, None)
+            run = self._inflight_named.get(name)
+            if run is not None:
+                self._renew_inflight(run)
+            elif final:
+                self._close_inflight(name, final)
+            else:
+                continue
+            await asyncio.wait(
+                {self._inflight_write_tail[name]}, timeout=STATE_OP_TIMEOUT
+            )
+        for name in list(self._refused_retries):
+            backend = self.state_backend
+            if backend is None:
+                return
+            if self._has_unrecorded_instance(name):
+                continue  # The retry has started.
+            record = self._refused_retries.pop(name, None)
+            job = self.cron_jobs.get(name)
+            if (
+                record is not None
+                and job is not None
+                and (name in self.retry_state or record["kind"] == "settled")
+                # else it could hide a newer record of a peer
+                and (
+                    self._peers_supervise(job)
+                    or not backend.supports_shared_locking()
+                )
+            ):
+                write = self._queue_retry_write(name, record)
+                await asyncio.wait({write}, timeout=STATE_OP_TIMEOUT)
 
     async def _bounded_boot_scan(
         self,
@@ -13845,7 +13927,7 @@ class Cron:
         raises, because it can be the newest one.
         """
         backend = self.state_backend
-        if backend is not None and backend.is_reading(stream):
+        if backend is not None and backend.is_busy("list", stream):
             raise OSError("the last read hasn't ended yet")
         return await asyncio.wait_for(
             read(stream, *args, strict=True, **kwargs),
@@ -16315,7 +16397,7 @@ class Cron:
         Carries the ABSOLUTE deadline and the job's config digest:
         everything a restart needs to re-arm the ladder. Returns the
         write task so the caller can ORDER later ladder writes after it.
-        Its result says whether the store took the record.
+        Its result is False if the store refused the record.
         """
         if self.state_backend is None:
             self._note_retry_write_dropped(job.name, "pending")
@@ -16396,8 +16478,12 @@ class Cron:
         async def append() -> bool:
             if self._retry_write_tail.get(name) not in (write, None):
                 return True
-            return await self._append_retry_record(name, record)
+            taken = await self._append_retry_record(name, record)
+            if not taken and self._retry_write_tail.get(name) is write:
+                self._refused_retries[name] = record
+            return taken
 
+        self._refused_retries.pop(name, None)
         write = self._install_tail_task(
             self._retry_write_tail,
             name,
@@ -16618,12 +16704,7 @@ class Cron:
         # and the superseded-by-run re-arm guard is the backstop.
         prev = self._retry_write_tail.get(job_name)
         if prev is not None and not prev.done():
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(prev), timeout=STATE_OP_TIMEOUT
-                )
-            except TimeoutError:
-                pass
+            await asyncio.wait({prev}, timeout=STATE_OP_TIMEOUT)
         record = {
             "kind": "settled",
             "reason": "launched",
@@ -16650,6 +16731,7 @@ class Cron:
         # A stop doesn't end this write, and a retry that it cuts is saved
         # behind it (see _keep_cut_retry). Later records also go behind the
         # earlier write, which can still land.
+        refused = self._refused_retries.pop(job_name, None)
         write = self._install_tail_task(
             self._launched_write,
             job_name,
@@ -16667,6 +16749,8 @@ class Cron:
         if failure is not None:
             self.metrics.state_write_dropped("retry")
             if fail_closed:
+                if refused is not None:
+                    self._refused_retries[job_name] = refused
                 if not quiet:
                     logger.warning(
                         "Cron job %s retry (#%i) deferred: cannot settle "

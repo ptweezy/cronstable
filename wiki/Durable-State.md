@@ -236,10 +236,12 @@ with no built-in rename:
 
 * **Writes never stall scheduling.** Durable writes are fire-and-forget
   background tasks; a failed write is dropped with a warning and counted
-  (`cronstable_state_dropped_writes_total`). The few *reads* on scheduling paths
-  (the depends-on-past gate, the catch-up watermark, rehydration) are bounded
-  by a 10-second timeout, past which the caller falls back. An unresponsive
-  NFS server degrades the stateful features, never job launches.
+  (`cronstable_state_dropped_writes_total`). The daemon writes the record of a
+  run in progress or of a waiting retry again later. The few *reads* on
+  scheduling paths (the depends-on-past gate, the catch-up watermark,
+  rehydration) are bounded by a 10-second timeout, past which the caller falls
+  back. An unresponsive NFS server degrades the stateful features, never job
+  launches.
 
 The layout under `<path>/<deploymentId>/`:
 
@@ -496,13 +498,20 @@ instead of a silent gap:
   them, a run that is still live ahead of one that has ended, with that
   run's pid and the instant it started. A `closed` record follows the last
   run. After a crash, the reconciled row therefore names a run that has no
-  row of its own. This is on for every job whenever `state` is configured,
-  with no per-job option. On a request-billed mount the cost is a few extra
-  fire-and-forget writes (plus prunes) per run: at most one `open` record when
-  a run starts, and at most one record when a run is recorded. Each request to
-  cancel a run adds an `open` record without a retry attempt. A
-  [supervised](#restart-surviving-retries) command that ends while a process
-  that it started keeps the output open can add one too.
+  row of its own. If the write of an `open` record fails or takes too long,
+  the daemon repeats it about once a minute while the run lasts. The limit is
+  10 seconds, or a minute for a [supervised](#restart-surviving-retries)
+  process, which a crash without the record leaves down. The daemon also repeats
+  a failed `closed` record of such a process if the process gets no retry, so
+  that a later start doesn't run it again. It repeats these writes one after the
+  other, because running jobs need the store too. This is on for every job
+  whenever `state` is configured, with no per-job option. On a request-billed
+  mount the cost is a few extra fire-and-forget writes (plus prunes) per run: at
+  most one `open` record when a run starts, and at most one record when a run is
+  recorded. Each request to cancel a run adds an `open`
+  record without a retry attempt. A [supervised](#restart-surviving-retries)
+  command that ends while a process that it started keeps the output open can
+  add one too.
 * **Same-host reconciliation at rehydration.** Once per backend start (after
   the ledger warm, before the retry re-arm), an `open` record from *this
   host* whose writing process is gone is closed (reason `reconciled-crash`)
@@ -715,8 +724,11 @@ risk launching a duplicate. The exception is an `@reboot` job whose
 and takes the place of the boot run. Persistence has its own failure window:
 the initial `pending` record is written asynchronously, so a crash before the
 write completes can prevent that retry from being restored. Rejected writes
-increment `cronstable_state_dropped_writes_total{kind="retry"}`. A failed
-`launched` write follows
+increment `cronstable_state_dropped_writes_total{kind="retry"}`. While the retry
+waits, the daemon repeats a rejected `pending` record about once a minute and
+when it stops. On a shared store, it does so only for an `@reboot` job, because
+the record could hide a newer one of another node. A failed `launched` write
+follows
 [`onStoreUnavailable`](#when-the-store-is-unavailable-onstoreunavailable):
 `degrade` permits the launch despite the risk of replay after a restart, while
 `fail-closed` defers it.
@@ -1432,9 +1444,9 @@ families (see [metrics with Prometheus](Metrics-with-Prometheus)):
 * `cronstable_state_dropped_writes_total{kind}`: durable writes that failed
   and were dropped (`kind`: `run-record`, `checkpoint`, `retry`,
   `reboot-marker`, `inflight`, `counters`, `manifest`, `pause`, and
-  `overflow` for a write shed because 8192 writes are already pending).
-  **This is the one to
-  alert on**: a rising rate means the durable features are silently
+  `overflow` for a write shed because 8192 writes are already pending). The
+  daemon repeats an `inflight` write, and each failed try counts. **This is the
+  one to alert on**: a rising rate means the durable features are silently
   degrading.
 
 When a backend read fails at scrape time, the daemon omits the state families

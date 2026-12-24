@@ -854,9 +854,9 @@ class StateBackend(abc.ABC):
         """End ``maxOpsPerSecond``, for the last operations before the exit."""
         return None
 
-    def is_reading(self, stream: str) -> bool:
-        """Whether a read of ``stream`` goes on, maybe one that hangs and
-        whose caller has given up."""
+    def is_busy(self, op: str, stream: str) -> bool:
+        """Whether an ``op`` ("append" or "list") on ``stream`` goes on, maybe
+        one that hangs and whose caller has given up."""
         return False
 
     # --- durable immutable records ---------------------------------------
@@ -1409,8 +1409,9 @@ class FilesystemStateBackend(StateBackend):
         self._inflight_lease = 0
         self._inflight_peak_bulk = 0
         self._inflight_peak_lease = 0
-        # The stream of each read that has a worker thread (see is_reading).
-        self._reading: list[str] = []
+        # Each append and read that has a worker thread, as its operation and
+        # its stream (see is_busy).
+        self._busy: list[tuple[str, str]] = []
         # Per-stream countdown gating the prune an append can carry (see
         # append_record's ``prune_keep``).  Written from worker threads,
         # hence the lock.  Keyed by the stream's on-disk TOKEN, not its
@@ -1594,15 +1595,15 @@ class FilesystemStateBackend(StateBackend):
         # hung-store case the cap exists for.
         await slots.acquire()
         self._enter_inflight(is_lease)
-        if op == "list":
-            self._reading.append(args[0])
+        if stream:
+            self._busy.append((op, stream))
         future: asyncio.Future = loop.create_future()
 
         def _free() -> None:
             slots.release()
             self._exit_inflight(is_lease)
-            if op == "list":
-                self._reading.remove(args[0])
+            if stream:
+                self._busy.remove((op, stream))
 
         def _resolve(result: Any, exc: BaseException | None) -> None:
             _free()
@@ -1796,8 +1797,8 @@ class FilesystemStateBackend(StateBackend):
         if self._rate_limit is not None:
             self._rate_limit.rate = self._rate_limit.burst = 1e9
 
-    def is_reading(self, stream: str) -> bool:
-        return stream in self._reading
+    def is_busy(self, op: str, stream: str) -> bool:
+        return (op, stream) in self._busy
 
     # --- record store ----------------------------------------------------
 

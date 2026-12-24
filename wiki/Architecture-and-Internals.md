@@ -335,8 +335,10 @@ backend's `reboot_ran` path.
 When `_stop_event` is set the `while` loop exits and `Cron.run` logs
 `"Shutting down (after currently running jobs finish)..."`, then:
 
-1. Lifts the limit of `state.maxOpsPerSecond` (`_lift_rate_limits`) and cancels
-   pending retries (`_stop_retries`). Without a state backend, it calls
+1. Lifts the limit of `state.maxOpsPerSecond` (`_lift_rate_limits`), writes the
+   records of runs in progress and of waiting retries again that the state store
+   refused (`_repeat_refused_records`), and cancels pending retries
+   (`_stop_retries`). Without a state backend, it calls
    `cancel_job_retries(name)` for every entry of `self.retry_state`. With
    one, it cancels only the timer tasks. Either way, a retry whose process is
    already starting (`Cron._spawn`) goes on. Each pending durable retry record
@@ -368,8 +370,8 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    five seconds to end (`DagScheduler.finish_passes`). Then `Cron.run` waits for
    the reports of finished jobs, however long they take, and up to five seconds
    for the notifications under way. The last writes to the state store get up to
-   five seconds too. They repeat each completion of a pool entry
-   (`PoolScheduler.tick`) or a workflow task
+   five seconds too. They repeat the records from step 1 and each completion of
+   a pool entry (`PoolScheduler.tick`) or a workflow task
    (`DagScheduler._retry_completions`) that the store refused.
 4. If a web server is running, logs `"Stopping http server"` and
    `await self.web_runner.cleanup()`.

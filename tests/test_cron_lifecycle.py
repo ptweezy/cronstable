@@ -5597,15 +5597,20 @@ async def test_stop_during_the_launch_of_a_catch_up_run(
     assert len(runs) == 1 + made
 
 
-async def test_stop_lifts_the_rate_limit(tmp_path, run_cron):
-    release = tmp_path / "release"
+def _lasting_job(release):
+    """The job ``k``, which runs until the file ``release`` exists."""
     script = (
         "import os, time\nfor _ in range(200):\n"
         "    os.path.exists({!r}) and exit()\n    time.sleep(0.05)"
     ).format(str(release))
-    extra = "    pool: p\n  - name: k\n    schedule: '@reboot'\n{}\n{}".format(
-        yaml_command([sys.executable, "-c", script]), _POOLED.replace("1", "2")
+    return "  - name: k\n    schedule: '@reboot'\n{}\n".format(
+        yaml_command([sys.executable, "-c", script])
     )
+
+
+async def test_stop_lifts_the_rate_limit(tmp_path, run_cron):
+    release = tmp_path / "release"
+    extra = "    pool: p\n" + _lasting_job(release) + _POOLED.replace("1", "2")
     cron, backend = await _owe_a_run(tmp_path, extra=extra)
     task = run_cron(cron)
     await _wait_until(lambda: len(cron.running_jobs) == 2)
@@ -5629,6 +5634,72 @@ async def test_stop_lifts_the_rate_limit(tmp_path, run_cron):
     records = await backend.list_records("catchup/j", newest_first=True)
     await backend.stop()
     assert records[0]["kind"] == "close"
+
+
+async def test_stop_records_the_end_that_the_store_refused(
+    tmp_path, run_cron
+):
+    # Without it, the next start would run a finished process again.
+    cron, backend = await _owe_a_run(tmp_path, missed="skip")
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.state_backend is not None)
+    close = cron._pools.close
+
+    async def refused_during_the_stop():
+        cron._refused_inflight["j"] = True
+        await close()
+
+    cron._pools.close = refused_during_the_stop
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=5)
+    (record,) = await backend.list_records("inflight/j")
+    await backend.stop()
+    assert record["kind"] == "closed"
+
+
+async def test_stop_records_a_refused_start_at_once(tmp_path, run_cron):
+    # The stop of a container kills a daemon that waits for a process.
+    release = tmp_path / "release"
+    cron, backend = await _owe_a_run(
+        tmp_path, extra=_lasting_job(release), missed="skip"
+    )
+    task = run_cron(cron)
+    await _wait_until(lambda: "k" in cron.running_jobs)
+    await _wait_until(lambda: not cron._pending_state_writes)
+    records = await backend.list_records("inflight/k")
+    cron._refused_inflight["k"] = False
+    cron.signal_shutdown()
+    async with asyncio.timeout(5):
+        while await backend.list_records("inflight/k") == records:
+            await asyncio.sleep(0.05)
+    assert "k" in cron.running_jobs
+    release.touch()
+    await asyncio.wait_for(task, timeout=5)
+    await backend.stop()
+
+
+async def test_stop_records_a_refused_retry(tmp_path, monkeypatch, run_cron):
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(f"state:\n  path: {tmp_path}\n" + _RETRY_DRAIN_JOB)
+    append, down = FilesystemStateBackend.append_record, True
+
+    async def append_record(self, stream, *args, **kwargs):
+        if down and stream == "retries/test":
+            raise PermissionError
+        return await append(self, stream, *args, **kwargs)
+
+    monkeypatch.setattr(FilesystemStateBackend, "append_record", append_record)
+    cron = cronstable.cron.Cron(str(config))
+    task = run_cron(cron)
+    await _wait_until(lambda: cron._refused_retries)
+    down = False
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=5)
+    backend = _backend(tmp_path)
+    await backend.start()
+    (record,) = await backend.list_records("retries/test")
+    await backend.stop()
+    assert record["kind"] == "pending"
 
 
 @pytest.mark.parametrize("stored", [True, False])
