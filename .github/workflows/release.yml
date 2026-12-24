@@ -1270,9 +1270,11 @@ jobs:
                   {
                     sh -c "$RUST_SETUP_CMD"
                     # OpenSSL needs perl IPC::Cmd and Time::Piece, which the
-                    # image lacks. Do not add perl-bignum: bigint is in base
-                    # perl here, and yum fails on that package name.
-                    perl -MIPC::Cmd -MTime::Piece -e 1 2>/dev/null || retry 5 yum install -y perl-IPC-Cmd perl-Time-Piece
+                    # s390x image lacks. Do not add perl-bignum: bigint is in
+                    # base perl here, and yum fails on that package name. The
+                    # image also enables clefos-rh, which has neither package,
+                    # so a refusal there must not stop yum.
+                    perl -MIPC::Cmd -MTime::Piece -e 1 2>/dev/null || retry 5 yum install -y --setopt=clefos-rh.skip_if_unavailable=true perl-IPC-Cmd perl-Time-Piece
                     sh pyinstaller/build_openssl.sh /src/.openssl-${{ matrix.arch }}
                   } || pq_ready=0
                   PATH=/opt/cargo/bin:$PATH
