@@ -870,7 +870,10 @@ def test_anonymous_viewer_with_a_wrong_token_gets_the_modal(browser, tmp_path):
             assert page.inner_text("#modalTitle") == "Access token required"
             page.click("#tokenClear")
             page.wait_for_selector("#rows tr[data-job]")
-            assert page.inner_text("#authLabel") == "view only"
+            page.wait_for_function(
+                "document.getElementById('authLabel').textContent === "
+                "'view only'"
+            )
 
 
 @pytest.mark.parametrize("replacement", [None, e2e.VIEW_TOKEN])
