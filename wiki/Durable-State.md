@@ -1038,15 +1038,26 @@ because a start that can't read one within 10 seconds can run a finished job
 again. At a stop, the limit ends after the current scheduling pass, because the
 last records have to be in the store before the exit.
 
-After a restart, a low cap can delay a
-[supervised process](#restart-surviving-retries) by a few minutes. The starting
-daemon reads the saved retry of each job. After a crash, it also saves a retry
-for each process that the crash ended. If one of these operations takes longer
-than 10 seconds, including the wait for the cap, the daemon logs a warning such
-as `retry re-arm timed out reading <job>` and comes back to the jobs that are
-left about once a minute. At `maxOpsPerSecond: 1`, about 10 jobs can be enough
-for that. A store that takes that long to answer has the same effect without a
-cap.
+The records of retries and of runs in progress let up to three other operations
+go first, because a start writes several of these records for each
+[supervised process](#restart-surviving-retries). Otherwise, they could keep the
+records of other jobs out of the store.
+
+After a restart, a low cap can delay a supervised process by a few minutes. The
+starting daemon reads the saved retry of each job. After a crash, it also saves
+a retry for each process that the crash ended. If one of these operations takes
+longer than 10 seconds, including the wait for the cap, the daemon logs a
+warning such as `retry re-arm timed out reading <job>` and comes back to the
+jobs that are left about once a minute. At `maxOpsPerSecond: 1`, about 10 jobs
+can be enough for that. A store that takes that long to answer has the same
+effect without a cap.
+
+The daemon drops a run record that it can't write within 10 seconds, including
+the wait for the cap, and logs `failed to persist run record for <job>`. At
+`maxOpsPerSecond: 1`, several jobs that end at the same time can cause that,
+and so can a restart with about 10 supervised processes. A job with
+[`onMissed`](#missed-run-catch-up) can then repeat the run after the next
+restart.
 
 A low cap slows workflow
 [run retention](Orchestration-and-DAGs#retention-and-gc). A retention batch

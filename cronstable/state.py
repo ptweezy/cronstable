@@ -103,6 +103,12 @@ PROTECTED_STREAMS = frozenset({"meta", "manifests"})
 # @reboot dedupe markers (host + boot + job digest); a redefined job or
 # unreadable marker re-runs (at-least-once).
 REBOOT_STREAM_PREFIX = "reboot/"
+# Durable retry-ladder stream, newest record wins: "pending" (ABSOLUTE
+# notBefore + config digest) re-arms at boot, "settled" resolves it.
+RETRY_STREAM_PREFIX = "retries/"
+# In-flight run stream, newest wins: "open" at first live instance, "closed"
+# at last; a crash leaves "open" so takeover surfaces the interrupted run.
+INFLIGHT_STREAM_PREFIX = "inflight/"
 
 # Age (seconds) past which an orphaned write-temp file is swept by GC; no
 # legitimate in-flight write lives near this long, so older is crash debris.
@@ -776,29 +782,48 @@ class _TokenBucket:
         self.burst = max(1.0, rate)
         self._tokens = self.burst
         self._last: float | None = None
+        self._waiting = [0, 0]  # operations that don't yield, and that do
+        self._passed = 0  # how many went since one that yields
 
-    async def throttle(self) -> float:
+    async def throttle(self, yields: bool = False) -> float:
         """Take one token, sleeping until one is available.
+
+        An operation that ``yields`` lets the others go first, but only three
+        in a row, so that it doesn't wait forever.
 
         Returns the seconds slept (0.0 when a token was free), so the caller
         can account throttling separately from store latency.
         """
         loop = asyncio.get_running_loop()
         waited = 0.0
-        while True:
-            now = loop.time()
-            if self._last is not None:
-                self._tokens = min(
-                    self.burst, self._tokens + (now - self._last) * self.rate
-                )
-            self._last = now
-            if self._tokens >= 1.0:
-                self._tokens -= 1.0
-                return waited
-            # at most a second, because the limit can end (lift_rate_limit)
-            need = min(1.0, (1.0 - self._tokens) / self.rate)
-            waited += need
-            await asyncio.sleep(need)
+        self._waiting[yields] += 1
+        try:
+            while True:
+                now = loop.time()
+                if self._last is not None:
+                    self._tokens = min(
+                        self.burst,
+                        self._tokens + (now - self._last) * self.rate,
+                    )
+                self._last = now
+                # After three others, it's the turn of one that yields.
+                left = max(0, 3 - self._passed)
+                needed = 1.0
+                if yields and left:
+                    needed += self._waiting[False]
+                elif not yields and not left:
+                    needed += min(1, self._waiting[True])
+                if self._tokens >= needed:
+                    self._tokens -= 1.0
+                    self._passed = 0 if yields else self._passed + 1
+                    return waited
+                # at most a second, because the limit can end (lift_rate_limit)
+                need = min(needed - self._tokens, left + 1.0) / self.rate
+                need = min(1.0, need)
+                waited += need
+                await asyncio.sleep(need)
+        finally:
+            self._waiting[yields] -= 1
 
 
 class StateBackend(abc.ABC):
@@ -1524,13 +1549,11 @@ class FilesystemStateBackend(StateBackend):
         """
         loop = asyncio.get_running_loop()
         is_lease = op.startswith("lease-")
+        stream = args[0] if args and op in ("append", "list") else ""
         if (
             self._rate_limit is not None
             and not is_lease
-            and not (
-                op in ("append", "list")
-                and args[0].startswith(REBOOT_STREAM_PREFIX)
-            )
+            and not stream.startswith(REBOOT_STREAM_PREFIX)
         ):
             # take the rate token before a worker slot, so a throttled op
             # queues as a cheap pending coroutine, not a held thread slot.
@@ -1538,8 +1561,16 @@ class FilesystemStateBackend(StateBackend):
             # bulk burst could overshoot its TTL, expiring a live holder's
             # lease and double-running the job it exists to fence. So do
             # boot markers: a start that waits too long for one can run
-            # finished @reboot jobs again.
-            waited = await self._rate_limit.throttle()
+            # finished @reboot jobs again. The records of retries and of runs
+            # in progress let others go first: a start writes several for each
+            # supervised process, and what waits too long is dropped, such as
+            # a run record or a pooled run.
+            waited = await self._rate_limit.throttle(
+                yields=op == "append"
+                and stream.startswith(
+                    (RETRY_STREAM_PREFIX, INFLIGHT_STREAM_PREFIX)
+                )
+            )
             if waited > 0.0:
                 with self._stats_lock:
                     self._throttled_ops += 1

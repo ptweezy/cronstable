@@ -175,7 +175,10 @@
   then doesn't run the job again or fail the task. The last records of a stop
   don't count against `maxOpsPerSecond`, so a low limit can't keep them out of
   the store. The boot markers of `@reboot` jobs don't count against it either,
-  so even at a low limit, a start can tell which of these jobs have run.
+  so even at a low limit, a start can tell which of these jobs have run. The
+  records of retries and of runs in progress let other operations go first, so
+  after a restart, the supervised processes don't keep the run records of other
+  jobs out of the store.
 - A webhook report doesn't follow a redirect, and the log shows an error. If
   `webhook.url` names an address that only redirects, for example from `http`
   to `https` or to the same path with a slash at the end, set it to the final

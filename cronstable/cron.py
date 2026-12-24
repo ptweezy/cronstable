@@ -164,7 +164,9 @@ from cronstable.resources import (
     resolve_node_history_config,
 )
 from cronstable.state import (
+    INFLIGHT_STREAM_PREFIX,
     REBOOT_STREAM_PREFIX,
+    RETRY_STREAM_PREFIX,
     Lease,
     StateBackend,
     _DocumentUnreadable,
@@ -309,9 +311,6 @@ CATCHUP_IDLE_WAIT_LIMIT = 30.0
 # Gate re-check floor so a tiny backoff cannot hot-loop on a closed cluster
 # gate. See schedule_retry_job.
 RETRY_GATE_RECHECK_FLOOR = 1.0
-# Durable retry-ladder stream, newest record wins: "pending" (ABSOLUTE
-# notBefore + config digest) re-arms at boot, "settled" resolves it.
-RETRY_STREAM_PREFIX = "retries/"
 # Ladder records retained per job (only the newest is ever read back, or a
 # host's own newest, see _records_kept).
 RETRY_STREAM_KEEP = 8
@@ -357,9 +356,7 @@ COUNTER_STREAM_KEEP = 4
 # Floor between counter snapshots (they ride the per-run persist task); the
 # tail is flushed at shutdown.
 COUNTER_SNAPSHOT_INTERVAL = 15.0
-# In-flight run stream, newest wins: "open" at first live instance, "closed"
-# at last; a crash leaves "open" so takeover surfaces the interrupted run.
-INFLIGHT_STREAM_PREFIX = "inflight/"
+# In-flight records retained per job.
 INFLIGHT_STREAM_KEEP = 8
 # Slot-signalling stream (cluster-scoped Replace cancels); the slot LEASE
 # shares the same "slots/<name>" name in the lease namespace.
