@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -5257,7 +5258,8 @@ async def test_mail_report_ehlo_names_the_host(
 @pytest.mark.parametrize("own_name", ["client.test", "client"])
 def test_mail_reports_hold_up_no_other_lookup_or_thread(monkeypatch, own_name):
     # While a name server is down, more mail reports wait than any pool has
-    # threads.  A host whose name has no dot is looked up before the server.
+    # threads, so they share a lookup.  A host whose name has no dot is looked
+    # up before the server.
     job_config, report = _mail_report_config()
     job = _mail_job_mock(job_config)
     answer = threading.Event()
@@ -5268,7 +5270,9 @@ def test_mail_reports_hold_up_no_other_lookup_or_thread(monkeypatch, own_name):
         answer.wait()
         raise socket.gaierror
 
-    def getaddrinfo(host, *args, **kwargs):
+    def getaddrinfo(host, port, *, flags=0, **kwargs):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
         return [host] if host == "hooks.test" else wait()
 
     monkeypatch.setattr(cronstable.job, "gethostname", lambda: own_name)
@@ -5286,7 +5290,7 @@ def test_mail_reports_hold_up_no_other_lookup_or_thread(monkeypatch, own_name):
         threads = main.executor_workers()
         try:
             async with asyncio.timeout(10):
-                while len(waiting) < threads:
+                while not waiting:
                     await asyncio.sleep(0.01)
                 await asyncio.to_thread(bool)
                 # A full default pool doesn't hold up a lookup either.
@@ -5297,6 +5301,7 @@ def test_mail_reports_hold_up_no_other_lookup_or_thread(monkeypatch, own_name):
                 name = await loop.getnameinfo(("127.0.0.1", 80), numeric)
             assert found == ["hooks.test"]
             assert name == ("127.0.0.1", "80")
+            assert waiting == [1]
         finally:
             answer.set()
             await asyncio.gather(*blocked, return_exceptions=True)
@@ -5307,6 +5312,420 @@ def test_mail_reports_hold_up_no_other_lookup_or_thread(monkeypatch, own_name):
         main._run_daemon(cron, loop, shutdown_handlers=False)
     finally:
         loop.close()
+
+
+async def test_equal_name_lookups_share_one(monkeypatch, caplog):
+    answer = threading.Event()
+    asked = []
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            if host == "192.0.2.1":
+                return [host]
+            raise socket.gaierror
+        asked.append(host)
+        if (port, flags) != (80, 0):
+            return [port, flags]
+        answer.wait(30)
+        if host == "down.test":
+            raise socket.gaierror
+        return [host]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    lookups = [
+        loop.create_task(loop.getaddrinfo("up.test", 80)) for _ in range(3)
+    ]
+    try:
+        for _ in range(2):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    await loop.getaddrinfo("down.test", 80)
+        # uvloop asks for each address that it connects to.
+        assert await loop.getaddrinfo("192.0.2.1", 80) == ["192.0.2.1"]
+        await _wait_until(lambda: len(asked) == 2)
+        # Another port or other flags have another answer.
+        assert await loop.getaddrinfo("up.test", 443) == [443, 0]
+        assert await loop.getaddrinfo("up.test", 80, flags=1) == [80, 1]
+        lookups.pop().cancel()
+    finally:
+        answer.set()
+    one, two = await asyncio.gather(*lookups)
+    assert one == two == ["up.test"]
+    assert one is not two
+    assert sorted(asked) == ["down.test", *["up.test"] * 3]
+    await asyncio.sleep(0.05)
+    async with asyncio.timeout(10):
+        while len(asked) == 4:  # the next caller asks again
+            with pytest.raises(socket.gaierror):
+                await loop.getaddrinfo("down.test", 80)
+    gc.collect()
+    assert not caplog.records
+    await _lookup_threads_end()
+
+
+async def _lookup_threads_end():
+    # A container's process limit counts the threads.
+    await _wait_until(
+        lambda: not [
+            thread
+            for thread in threading.enumerate()
+            if thread.name.startswith("cronstable-names")
+        ]
+    )
+
+
+async def test_name_lookups_that_hang(monkeypatch):
+    monkeypatch.setattr(main, "_MAX_LOOKUP_THREADS", 4)
+    answer = threading.Event()
+    hung = []
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        if host != "up.test" and (host != "once.test" or host not in hung):
+            hung.append(host)
+            answer.wait(30)
+        return [host]
+
+    def look_up(host):
+        return loop.create_task(loop.getaddrinfo(host, 80))
+
+    async def give_up(host):
+        nonlocal late
+        lookup = look_up(host)
+        await asyncio.sleep(0)
+        await _wait_until(lambda: host in hung)
+        late += 61
+        with pytest.raises(socket.gaierror):
+            await lookup
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    try:
+        await give_up("once.test")
+        # The next caller asks again.
+        assert await look_up("once.test") == ["once.test"]
+        for _ in range(3):
+            await give_up("hangs.test")
+        # Half of the threads stay free for other names.
+        assert hung == ["once.test", "hangs.test"]
+        assert await look_up("up.test") == ["up.test"]
+        # The threads that hang count too.
+        lookups = [look_up(f"{number}.test") for number in range(3)]
+        await _wait_until(lambda: len(hung) == 4)
+        await asyncio.sleep(0.05)
+        assert len(hung) == 4
+    finally:
+        answer.set()
+    await asyncio.gather(*lookups)
+    await _lookup_threads_end()
+
+
+@pytest.mark.parametrize("over", [True, False])
+async def test_name_lookups_after_a_shared_error(monkeypatch, over):
+    asked, answer = [], threading.Event()
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        answer.wait(30)
+        if len(asked) == 1 or not over:
+            raise socket.gaierror(socket.EAI_AGAIN, "down")
+        return [host]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    lookups = asyncio.gather(
+        *(loop.getaddrinfo("mail.test", 25) for _ in range(4)),
+        return_exceptions=True,
+    )
+    await _wait_until(lambda: asked)
+    answer.set()
+    first, *others = await lookups
+    assert isinstance(first, socket.gaierror)
+    # They came after the lookup had begun, so its error can be out of date.
+    for found in others:
+        assert found == ["mail.test"] if over else isinstance(found, OSError)
+    assert len(asked) == 2
+
+
+async def test_a_late_answer_keeps_the_newer_name_lookup(monkeypatch):
+    answers = [threading.Event(), threading.Event()]
+    asked = []
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        number = len(asked)
+        answers[number - 1].wait(30)
+        return [number]
+
+    def look_up():
+        return loop.create_task(loop.getaddrinfo("mail.test", 25))
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    try:
+        first = look_up()
+        await _wait_until(lambda: asked)
+        late += 61
+        with pytest.raises(socket.gaierror):
+            await first
+        lookups = [look_up()]
+        await _wait_until(lambda: len(asked) == 2)
+        answers[0].set()
+        await asyncio.sleep(0.1)
+        lookups.append(look_up())
+        await asyncio.sleep(0.05)
+        assert len(asked) == 2
+    finally:
+        for answer in answers:
+            answer.set()
+    assert await asyncio.gather(*lookups) == [[2], [2]]
+
+
+async def test_name_lookups_while_no_thread_can_start(monkeypatch, caplog):
+    # for example, because a job uses up a container's process limit
+    asked, answer, second = [], threading.Event(), threading.Event()
+
+    def refuse(thread):
+        raise RuntimeError("can't start new thread")
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        if host == "down.test":
+            answer.wait(30)
+        elif host == "2.hooks":
+            second.set()
+        elif host == "1.hooks":
+            second.wait(30)  # The other one has a thread, too.
+        return [host, threading.current_thread().name]
+
+    def look_up(*names):
+        return [loop.create_task(loop.getaddrinfo(n, 80)) for n in names]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    names = [f"{number}.test" for number in range(3)]
+    other = asyncio.new_event_loop()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", refuse)
+            main._separate_name_lookups(other)  # a daemon starts even then
+            found = await asyncio.gather(*look_up(*names))
+            assert [name for name, _thread in found] == names
+            down, *waiting = look_up("down.test", "1.hooks", "2.hooks")
+            await _wait_until(lambda: "down.test" in asked)
+        late += 5  # The spare thread is still busy.
+        for name, thread in await asyncio.gather(*waiting):
+            assert name.endswith("hooks")
+            assert thread.startswith("cronstable-names")
+    finally:
+        answer.set()
+        other.close()
+    await down
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse)
+        await loop.getaddrinfo("last.test", 80)
+    late += 5  # It's done, so no thread starts for it.
+    await asyncio.sleep(0.05)
+    await _lookup_threads_end()
+    hosts = [*names, "1.hooks", "2.hooks", "down.test", "last.test"]
+    assert sorted(asked) == sorted(hosts)
+    assert not caplog.records
+
+
+async def test_name_lookup_once_threads_can_start_again(monkeypatch):
+    asked, answer = [], threading.Event()
+
+    def refuse(thread):
+        raise RuntimeError("can't start new thread")
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        if host.endswith("down"):
+            answer.wait(30)
+        return [host]
+
+    def look_up(name):
+        return loop.create_task(loop.getaddrinfo(name, 80))
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    down = [look_up("1.down")]
+    try:
+        await _wait_until(lambda: "1.down" in asked)
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", refuse)
+            down += look_up("2.down"), look_up("3.down")
+            await _wait_until(lambda: "2.down" in asked)
+        alert = look_up("hooks")
+        # The thread that starts for it takes an older lookup.
+        await _wait_until(lambda: "3.down" in asked)
+        late += 5
+        assert await alert == ["hooks"]
+        assert not any(lookup.done() for lookup in down)
+    finally:
+        answer.set()
+    await asyncio.gather(*down)
+    await _lookup_threads_end()
+
+
+async def test_name_lookup_that_its_pool_starts_no_thread_for(monkeypatch):
+    # Before Python 3.13, the pool can take a busy thread for a free one.
+    asked, answer, items = [], threading.Event(), []
+    submit = ThreadPoolExecutor.submit
+
+    def count(pool, item):
+        items.append(item)
+        return submit(pool, item)
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        if host == "down":
+            answer.wait(30)
+        return [host]
+
+    def look_up(name):
+        return loop.create_task(loop.getaddrinfo(name, 80))
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    down = look_up("down")
+    try:
+        await _wait_until(lambda: asked)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ThreadPoolExecutor, "_adjust_thread_count", lambda pool: None
+            )
+            alert = look_up("hooks")
+            await asyncio.sleep(0.05)
+        assert asked == ["down"]
+        late += 5
+        assert await alert == ["hooks"]
+        # While all of them run, no other thread starts.
+        monkeypatch.setattr(ThreadPoolExecutor, "submit", count)
+        for _ in range(100):
+            late += 5
+            await asyncio.sleep(0.001)
+        assert not items
+        with pytest.raises(socket.gaierror):
+            await down
+    finally:
+        answer.set()
+    await _lookup_threads_end()
+
+
+async def test_name_lookup_that_waits_too_long_for_a_thread(monkeypatch):
+    monkeypatch.setattr(main, "_MAX_LOOKUP_THREADS", 1)
+    answer = threading.Event()
+    asked, items = [], []
+    submit = ThreadPoolExecutor.submit
+
+    def count(pool, item):
+        items.append(item)
+        return submit(pool, item)
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        answer.wait(30)
+        return [host]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", count)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    try:
+        lookups = [
+            loop.create_task(loop.getaddrinfo(name, 80))
+            for name in ("running", "waiting", "waiting")
+        ]
+        await _wait_until(lambda: asked)
+        for _ in range(100):
+            late += 5
+            lookups.append(loop.create_task(loop.getaddrinfo("waiting", 80)))
+            await asyncio.sleep(0.001)
+        # One that hangs for good doesn't fill the queue.
+        assert items.count(items[0]) < 20
+        late += 61
+        for lookup in lookups:
+            # not CancelledError, which would end the caller
+            with pytest.raises(socket.gaierror):
+                await lookup
+    finally:
+        answer.set()
+    await _lookup_threads_end()
+    assert asked == ["running"]
+
+
+async def test_queued_name_lookup_ends_with_its_last_caller(monkeypatch):
+    monkeypatch.setattr(main, "_MAX_LOOKUP_THREADS", 1)
+    answer = threading.Event()
+    asked = []
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        answer.wait(30)
+        return [host]
+
+    def look_up(*names):
+        return [loop.create_task(loop.getaddrinfo(n, 80)) for n in names]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    lookups = look_up("running")
+    try:
+        await _wait_until(lambda: asked)
+        stays, *leave = look_up("shared", "shared", "dropped", "again")
+        await asyncio.sleep(0)
+        for task in leave:
+            task.cancel()
+        lookups += [stays, *look_up("again")]
+        await asyncio.wait(leave)
+    finally:
+        answer.set()
+    found = await asyncio.gather(*lookups)
+    assert found == [["running"], ["shared"], ["again"]]
+    assert asked == ["running", "shared", "again"]
 
 
 @pytest.mark.parametrize("starttls", [False, True])

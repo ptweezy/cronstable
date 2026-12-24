@@ -115,9 +115,15 @@ a job that sets `user` there. Windows uses the Proactor loop. POSIX also wires
 `SIGHUP` to an immediate reload.
 `_run_daemon` also installs an explicitly sized,
 named default thread pool (see `executor_workers()`). Most name lookups run in
-other threads. Mail reports have separate ones, because each report makes its
-own lookups, which can take long while a name server is down. With uvloop, the
-lookups for mail servers, statsd hosts, and listeners run in uvloop's own
+other threads, because they can take long while a name server is down. Callers
+there that look up the same name and port for the same kind of connection at
+the same time share one lookup. If it fails, callers that came after its start
+ask once more, because the outage can be over. The webhook reports and push
+alerts to one host count as one caller, because aiohttp shares their lookup.
+These threads end when no lookup runs. One spare thread stays, because no
+other can start while a job uses up a container's process limit. While lookups
+wait for it, the daemon tries every 5 seconds to start another. With uvloop,
+the lookups for mail servers, statsd hosts, and listeners run in uvloop's own
 threads, two at a time.
 
 `main_loop` parses arguments (`-c/--config`, `-l/--log-level`,

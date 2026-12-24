@@ -8,7 +8,6 @@ import logging
 import ntpath
 import os
 import re
-import socket
 import subprocess
 import sys
 import threading
@@ -16,8 +15,6 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import format_datetime
@@ -282,15 +279,6 @@ EXIT_POLL_INTERVAL = 0.25
 # completion sequence, so an unbounded stall would hold up retry arming. On
 # expiry the report is logged as failed and the socket released.
 MAIL_REPORT_TIMEOUT = 60.0
-
-# Only mail reports use these threads.  Each report makes its own name lookups,
-# so while a name server is down, a burst of reports can fill any pool.
-MAIL_LOOKUP_THREADS = ThreadPoolExecutor(32, "cronstable-mail")
-# Where the name lookups of the current task run, if not in the usual threads
-# (cronstable.__main__._separate_name_lookups).
-LOOKUP_THREADS: ContextVar[ThreadPoolExecutor | None] = ContextVar(
-    "LOOKUP_THREADS", default=None
-)
 
 
 class _MirrorWriter:
@@ -1099,14 +1087,11 @@ class MailReporter(Reporter):
         # connect (with its STARTTLS upgrade), login or send raises
         # (including the CancelledError a wait_for timeout injects), so a
         # failing SMTP server can't leak a connection per report.
-        LOOKUP_THREADS.set(MAIL_LOOKUP_THREADS)
         try:
-            if smtp.local_hostname is None:
+            loop = asyncio.get_running_loop()
+            if smtp.local_hostname is None and hasattr(loop, "getfqdn"):
                 # aiosmtplib would look it up in the default pool.
-                loop = asyncio.get_running_loop()
-                smtp.local_hostname = await loop.run_in_executor(
-                    MAIL_LOOKUP_THREADS, socket.getfqdn
-                )
+                smtp.local_hostname = await loop.getfqdn()
             await smtp.connect()
             if username and password:
                 # aiosmtplib >=2 takes username/password as positional args.
