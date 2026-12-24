@@ -24,6 +24,7 @@ import dataclasses
 import datetime
 import json
 import logging
+import os
 import sys
 import threading
 
@@ -2220,6 +2221,40 @@ async def test_combined_advance_reconciles_crashed_task_inline(
     flag.write_text("go")
     body = await _drive(cron, "rc", run_key)
     assert body["state"] == dag.SUCCESS
+
+
+@pytest.mark.parametrize("owned", [True, False])
+@pytest.mark.parametrize("pid, attempt", [(os.getpid, 1), (os.getppid, 0)])
+async def test_crashed_task_whose_pid_is_in_use(dag_cron, pid, attempt, owned):
+    # a restarted container can give the daemon or its jobs the task's pid
+    yaml = (
+        "dags:\n  - name: up\n    tasks:\n"
+        "      - id: a\n        command: 'x'\n        retries: 1\n"
+    )
+    cron = await dag_cron(yaml)
+    _set_cmd(cron, "up", "a", [_PY, "-c", "pass"])
+    dagcfg, ref = cron.cron_dags["up"], ("up", "manual-crashed")
+    await cron._dag._create_doc(dagcfg, ref[1], None, "manual")
+    if owned:
+        assert await cron._dag._try_own(dagcfg, ref, advance=False)
+
+    def _crash(body):
+        body["tasks"]["a"].update(
+            state=dag.RUNNING,
+            proc="dead-daemon#deadbeef",
+            pid=pid(),
+            host=cron._state_host,
+        )
+        return body, None
+
+    ns = dag.DAG_RUN_NS_PREFIX + "up"
+    await cron.state_backend.mutate_document(ns, ref[1], _crash)
+    if owned:
+        await cron._dag.advance_one(ref)
+    else:
+        assert await cron._dag._try_own(dagcfg, ref, advance=False)
+    body = await cron._dag.get_run(*ref)
+    assert body["tasks"]["a"]["attempt"] == attempt
 
 
 async def test_failed_batch_pid_write_does_not_fail_tasks(tmp_path, dag_cron):

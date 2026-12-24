@@ -128,6 +128,10 @@
   shares the state store. If the last job fails the run, cronstable waits up
   to five seconds for the run's notification. The daemon that you stop for the
   upgrade is still the earlier version, so upgrade while no workflow runs.
+- If a container restarts while a workflow task runs, the task counts as
+  interrupted: it gets its next attempt, or its run fails. That also holds if
+  the new daemon, one of its threads, or one of its jobs has the process ID
+  that the task had.
 - When cronstable stops, a job that waits in a pool doesn't start. It keeps
   its place in the pool for the next start.
 - With a `state:` section, a process that an `@reboot` job with

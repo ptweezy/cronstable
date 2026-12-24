@@ -954,7 +954,8 @@ collected by any node.
 If a node crashes, its lease lapses and a peer adopts the run, reconciling from
 the durable state:
 
-- a task recorded `running` whose process is gone (a dead pid, or a foreign
+- a task recorded `running` whose process is gone (a dead pid, a pid that
+  belongs to the daemon, one of its threads, or one of its jobs, or a foreign
   owner proven dead by the lease lapse) is retried if attempts remain, else
   failed;
 - a sensor mid-poke is re-poked;

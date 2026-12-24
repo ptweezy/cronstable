@@ -364,6 +364,11 @@ class _DagRef:
     poke: int | None = None
 
 
+def _task_process_alive(pid: int) -> bool:
+    """Whether the process that a previous daemon started for a task runs."""
+    return bool(platform.pid_alive(pid)) and not platform.is_own_process(pid)
+
+
 class DagScheduler:
     """Drives every DAG's runs: schedules, advances, launches, reconciles."""
 
@@ -1858,7 +1863,7 @@ class DagScheduler:
         # RMWs on every owned run's wake and after every task completion.
         transform = self._wrap(
             dag.reconcile_and_plan(
-                spec, now, proc, host, platform.pid_alive, self._may_launch()
+                spec, now, proc, host, _task_process_alive, self._may_launch()
             )
         )
         body, combined = await self._mutate(ref[0], ref[1], transform)
@@ -3236,7 +3241,7 @@ class DagScheduler:
                 _now(),
                 self._cron._proc_token,
                 self._cron._state_host,
-                platform.pid_alive,
+                _task_process_alive,
             )
         )
         stored, changed = await self._mutate(ref[0], ref[1], transform)

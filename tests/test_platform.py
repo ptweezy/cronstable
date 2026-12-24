@@ -1,9 +1,11 @@
 import asyncio
+import concurrent.futures
 import logging
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 
@@ -968,6 +970,32 @@ def test_process_start_time_pins_pid_identity():
     assert first is not None and first > 0
     assert platform.process_start_time(os.getpid()) == first
     assert platform.process_start_time(-1) is None
+
+
+def test_is_own_process():
+    script = """
+import subprocess, sys
+command = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+with subprocess.Popen(command, stdin=subprocess.PIPE) as child:
+    print(child.pid, flush=True)
+    sys.stdin.read()
+"""
+    with (
+        subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as child,
+        concurrent.futures.ThreadPoolExecutor() as pool,
+    ):
+        thread = pool.submit(threading.get_native_id).result()
+        assert platform.is_own_process(os.getpid())
+        assert platform.is_own_process(child.pid)
+        assert platform.is_own_process(int(child.stdout.readline()))
+        # only Linux numbers threads and processes together
+        assert platform.is_own_process(thread) == (sys.platform == "linux")
+    assert not platform.is_own_process(os.getppid())
+    assert not platform.is_own_process(-1)
 
 
 @pytest.mark.skipif(

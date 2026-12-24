@@ -1111,6 +1111,24 @@ def process_start_time(pid: int) -> float | None:
 START_TIMES_KEEP_ORDER = sys.platform == "linux"
 
 
+def is_own_process(pid: int) -> bool:
+    """Whether ``pid`` is this process, a thread of it, or a descendant.
+
+    A previous daemon can't have left such a process, unless a shell that ran
+    it has become this process with ``exec``. A restarted container hands out
+    the same pids again. ``False`` if unknown.
+    """
+    own = os.getpid()
+    if pid == own or os.path.exists("/proc/self/task/{}".format(pid)):
+        return True
+    try:
+        import psutil
+
+        return any(p.pid == own for p in psutil.Process(pid).parents())
+    except Exception:  # noqa: BLE001 - any failure -> cannot tell
+        return False
+
+
 # --- Advisory exclusive file locking -------------------------------------
 @contextlib.contextmanager
 def exclusive_file_lock(
