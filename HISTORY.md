@@ -234,6 +234,13 @@
   is down. The metrics go out in the background, the start metric first, and
   `duration` covers only the run. When cronstable stops, it waits for the
   metrics that are under way.
+- When an edit of `web:`, a renewed token, or a renewed certificate replaces
+  the web server, jobs start on schedule, and requests that have just arrived
+  get their answers. The old server finishes its requests in the background
+  and has up to two minutes for them.
+- When cronstable stops, requests in progress get up to four seconds, on the
+  web server, on the cluster listener, and on the job API. A long download
+  over a slow connection can be cut off.
 - When the reader of a live log falls far behind, cronstable stops with exit
   code `0`, and an edit of `web:` takes effect.
 - When an edit of `web:` cuts off the live log of a job, the log ends without

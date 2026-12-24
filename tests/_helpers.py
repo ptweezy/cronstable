@@ -435,6 +435,22 @@ def _free_port():
             return port
 
 
+async def begin_request(port, path, headers="", ssl=None):
+    """Send a POST without its two-byte body, and return its reader.
+
+    The server answers ``100 Continue`` as the request's handler starts, so
+    the handler is waiting for the body when this returns.
+    """
+    reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ssl)
+    close_at_test_end(writer.close)
+    writer.write(
+        "POST {} HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
+        "Expect: 100-continue\r\n{}\r\n".format(path, headers).encode()
+    )
+    await reader.readuntil(b"\r\n\r\n")
+    return reader
+
+
 class LoopbackHTTPServer(http.server.HTTPServer):
     """An ``http.server.HTTPServer`` that skips the lookup of its own name.
 

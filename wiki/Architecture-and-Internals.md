@@ -374,7 +374,8 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    a pool entry (`PoolScheduler.tick`) or a workflow task
    (`DagScheduler._retry_completions`) that the store refused.
 4. If a web server is running, logs `"Stopping http server"` and
-   `await self.web_runner.cleanup()`.
+   `await self.web_runner.cleanup()`. Requests in progress, including those on
+   a server that a reload replaced, get up to four seconds to finish.
 
 `signal_shutdown` calls `self._stop_event.set()`. The platform shutdown handler
 invokes it (`SIGINT`/`SIGTERM` on POSIX, Ctrl-C/Ctrl-Break on Windows; see "The
@@ -552,8 +553,10 @@ merging, and defaults application all happen inside `parse_config*`. See
 `start_stop_web_app(web_config)` reconciles a single `aiohttp` `AppRunner`:
 
 - If a runner exists and the new `web_config` is `None` or differs from the
-  currently applied `self.web_config`, the old server is cleaned up and
-  `self.web_runner` is reset to `None`.
+  currently applied `self.web_config`, `_retire_web_runner` closes the old
+  server's `https://` and `unix://` listeners and finishes its requests in a
+  task, and `self.web_runner` becomes `None` or the replacement, which takes
+  over the `http://` listeners that it still needs.
 - If a `web_config` with a nonempty `listen` list exists and no runner is
   running, a new `web.Application` is built. When `authToken` or scoped
   `authTokens` entries are configured, `_resolve_web_tokens` resolves each

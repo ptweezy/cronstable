@@ -42,7 +42,7 @@ from typing import (
 import aiohttp
 from aiohttp import web
 
-from cronstable import _gzip, _json, tlsutil
+from cronstable import _gzip, _json, netutil, tlsutil
 from cronstable.config import ClusterConfig
 from cronstable.fingerprint import SCHEME_VERSION
 from cronstable.leadership import LeadershipBackend
@@ -1626,7 +1626,7 @@ class ClusterManager(LeadershipBackend):
                 web.post("/reboot-ran", self._handle_reboot_ran),
             ]
         )
-        runner = web.AppRunner(app)
+        runner = web.AppRunner(app, shutdown_timeout=netutil.SHUTDOWN_TIMEOUT)
         await runner.setup()
         try:
             host, port = _split_host_port(self.config["listen"])

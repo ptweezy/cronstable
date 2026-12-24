@@ -8,6 +8,7 @@ import threading
 import aiohttp
 import pytest
 
+from cronstable import netutil
 from cronstable.cluster import (
     MAX_ADVERTISED_REBOOT_JOBS,
     MAX_PEER_RESPONSE_BYTES,
@@ -39,7 +40,7 @@ from cronstable.cluster import (
 )
 from cronstable.config import DEFAULT_CLUSTER, ConfigError, parse_config_string
 from cronstable.fingerprint import SCHEME_VERSION
-from tests._helpers import _free_port, _wait_until
+from tests._helpers import _free_port, _wait_until, begin_request
 from tests._helpers import _write_tls as _mint_tls
 
 NOW = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
@@ -2421,6 +2422,16 @@ async def test_poll_round_counts_an_unreachable_peer(no_tls):
         assert peer.failed_rounds == 2
     finally:
         await mgr.stop()
+
+
+async def test_stop_cuts_a_request_in_progress_short(no_tls, monkeypatch):
+    # the scheduler and the daemon's exit both wait for stop()
+    monkeypatch.setattr(netutil, "SHUTDOWN_TIMEOUT", 0.05)
+    port = _free_port()
+    mgr = _mgr([], listen="127.0.0.1:%d" % port, connectTimeout=60)
+    await mgr.start()
+    await begin_request(port, "/reboot-ran")
+    await asyncio.wait_for(mgr.stop(), 5)
 
 
 def test_unconfirmed_contenders_folds_only_quorate_vouched(no_tls):

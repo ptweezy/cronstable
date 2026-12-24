@@ -549,7 +549,7 @@ class JobStateAPI:
             client_max_size=self._client_max_size(),
         )
         app.add_routes(self._routes())
-        runner = web.AppRunner(app)
+        runner = web.AppRunner(app, shutdown_timeout=netutil.SHUTDOWN_TIMEOUT)
         await runner.setup()
         scheme, host, port = self._bind_target()
         # Built HERE rather than in __init__ so a bad certificate lands inside

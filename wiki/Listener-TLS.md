@@ -429,12 +429,13 @@ Two properties are worth planning around:
   next reload. A half-written rotation therefore costs a log line, not an
   outage.
 * **The restart briefly drops open connections.** An `https://` listener
-  closes before its replacement binds the same port. Requests in progress are
-  dropped, and so are the long-lived **SSE log streams** the dashboard and the
-  TUI hold open. Those streams reconnect on their own, and the visible effect
-  is a tailing log view that blips and resumes. Time noisy rotations
-  accordingly. `http://` listeners in the same `listen` list keep their
-  sockets through the restart.
+  closes before its replacement binds the same port. Requests that have
+  arrived in full finish, but idle connections close, and so do the
+  long-lived **SSE log streams** the dashboard and the TUI hold open. A job's
+  log reconnects on its own, and the live logs panel then shows the run's
+  lines again. The log of a workflow task stops until you leave its tab and
+  open it again. Time noisy rotations accordingly. `http://` listeners in the
+  same `listen` list keep their sockets through the restart.
 
 **The `state.jobApi` listener has its own in-place rotation check** for `cert`
 and `key`. It skips `ca`, because jobs read that file fresh on each run. On the

@@ -2720,11 +2720,14 @@ class Cron:
         self._mcp: Any | None = None
         # live SSE log tails per app generation, ended (via the sentinel)
         # BEFORE aiohttp's shutdown wait: a tail never finishes on its own
-        # and would freeze teardown for the full 60s timeout. None marks an
-        # app whose teardown has begun, which refuses new tails.
+        # and would hold up the teardown until that wait times out. None
+        # marks an app whose teardown has begun, which refuses new tails.
         self._web_sse_queues: dict[
             Any, dict[asyncio.Queue, JobOutputStream] | None
         ] = {}
+        # the tasks that finish the requests of web runners that a reload
+        # took down (see _retire_web_runner)
+        self._web_drains: set[asyncio.Task] = set()
         # the leadership backend, when a cluster section is configured
         self.cluster_manager: LeadershipBackend | None = None
         # optional election-inert second gossip manager so non-gossip
@@ -3128,10 +3131,14 @@ class Cron:
         await self._node_sampler.stop_history()
         # the mDNS advert must go before the listener it points at.
         await self._bonjour.stop()
+        # a runner that a reload took down gets no more time than this one
+        for drain in self._web_drains:
+            drain.cancel()
         if self.web_runner is not None:
             logger.info("Stopping http server")
             self._web_held.retain(())
             await self.web_runner.cleanup()
+        await _wait_up_to(5, self._web_drains)
         # finish the last metrics, then close the pooled statsd UDP
         # endpoints (otherwise reclaimed only at loop GC, with a
         # ResourceWarning). Safe to call twice.
@@ -7974,11 +7981,10 @@ class Cron:
     async def _web_on_shutdown(self, app: web.Application) -> None:
         """End every live SSE tail so the web app can tear down promptly.
 
-        Runs inside ``web_runner.cleanup()`` BEFORE aiohttp waits its 60s
-        shutdown timeout: a tail handler never returns on its own, so an
-        open tail would stall scheduling for the full timeout. The queue
-        sentinel reuses the end-of-output path. Tails of a newer app
-        generation keep running.
+        Runs BEFORE aiohttp waits for the requests in progress: a tail
+        handler never returns on its own, so an open tail would use up that
+        wait. The queue sentinel reuses the end-of-output path. Tails of a
+        newer app generation keep running.
         """
         tails = self._web_sse_queues.get(app) or {}
         self._web_sse_queues[app] = None
@@ -8364,13 +8370,48 @@ class Cron:
             logger.info("web: %s, restarting http server", reason)
             return self.web_runner
         logger.info("web: %s, stopping http server", reason)
+        await self._retire_web_runner(self.web_runner)
         self._web_held.retain(())
-        await self.web_runner.cleanup()
         self.web_runner = None
         self._web_tcp_bound = []
         self._web_tls_signature = None
         self._web_token_files_signature = None
         return None
+
+    async def _retire_web_runner(self, runner: web.AppRunner) -> None:
+        """Take ``runner`` down after a reload.
+
+        Its https:// and unix:// listeners close here, so that the next
+        runner can bind. A task finishes its requests, because the scheduler
+        waits for this method and a request can take as long as a job's
+        ``killTimeout``.
+        """
+        # asyncio sets a connection up a loop turn after it accepts it, and
+        # leaves the client waiting if the listener closes in between
+        for _ in range(3):
+            await asyncio.sleep(0)
+        for site in runner.sites:
+            await site.stop()
+        drain = asyncio.create_task(self._drain_web_runner(runner))
+        self._web_drains.add(drain)
+        drain.add_done_callback(self._web_drains.discard)
+
+    @staticmethod
+    async def _drain_web_runner(runner: web.AppRunner) -> None:
+        """Give ``runner``'s requests two minutes, then clean it up.
+
+        A stop cancels this, which leaves them the runner's own timeout.
+        """
+        server = runner.server
+        assert server is not None
+        try:
+            # a connection that was just accepted still sends its request
+            await asyncio.sleep(0.25)
+            server.pre_shutdown()
+            await runner.shutdown()
+            await server.shutdown(60)
+        finally:
+            await runner.cleanup()
 
     async def start_stop_web_app(
         self,
@@ -8528,13 +8569,17 @@ class Cron:
                     handler = getattr(self, handler_name)
                 routes.append(web.route(method, path, handler))
             app.add_routes(routes)
-            runner = web.AppRunner(app, access_log_class=_access_log_class())
+            runner = web.AppRunner(
+                app,
+                access_log_class=_access_log_class(),
+                shutdown_timeout=netutil.SHUTDOWN_TIMEOUT,
+            )
             await runner.setup()
             # The held listeners pass new connections to this runner from
             # here on; the retiring one drains only its own.
             self.web_runner = runner
             if retiring is not None:
-                await retiring.cleanup()
+                await self._retire_web_runner(retiring)
             # https:// and unix:// sites bind afresh below, so a held
             # listener the new config drops must release its port first.
             self._web_held.retain(_held_listen_keys(web_config["listen"]))

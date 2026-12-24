@@ -36,6 +36,7 @@ from tests._helpers import (
     _state_cfg,
     _wait_until,
     _write_tls,
+    begin_request,
     start_state,
 )
 
@@ -833,7 +834,9 @@ async def test_in_place_rotation_restarts_the_listener(tmp_path):
         rotated = _write_tls(tmp_path, cn="rotated")
         for field in ("cert", "key"):
             _copy_bytes(rotated[field], config["tls"][field])
-        await cron.start_stop_web_app(config)
+        # a request in progress doesn't keep the port from the new listener
+        await begin_request(port, "/jobs/a/pause", ssl=_client_ctx(tls["ca"]))
+        await asyncio.wait_for(cron.start_stop_web_app(config), 5)
         assert cron.web_runner is not None
         assert cron.web_runner is not first
         # and the NEW certificate is what is served now

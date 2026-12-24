@@ -25,7 +25,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 
-from cronstable import jobapi
+from cronstable import jobapi, netutil
 from cronstable.config import parse_config_string
 from cronstable.cron import Cron
 from cronstable.job import RunningJob
@@ -43,6 +43,7 @@ from tests._helpers import (
     _instant_sleep,
     _state_cfg,
     bare_http_raises,
+    begin_request,
     start_state,
 )
 
@@ -753,6 +754,19 @@ async def test_finish_run_revokes_token(job_api):
     await job_api.api.finish_run("tok")
     r = await job_api.session.get(job_api.url("/v1/run"))
     assert r.status == 401  # token no longer valid
+
+
+async def test_stop_cuts_a_request_in_progress_short(
+    job_api_factory, monkeypatch
+):
+    # the scheduler and the daemon's exit both wait for stop()
+    monkeypatch.setattr(netutil, "SHUTDOWN_TIMEOUT", 0.05)
+    api = (await job_api_factory()).api
+    port = int(api.base_url.rpartition(":")[2])
+    await begin_request(
+        port, "/v1/kv/set", "Authorization: Bearer tok\r\n"
+    )
+    await asyncio.wait_for(api.stop(), 5)
 
 
 # --------------------------------------------------------------------------
