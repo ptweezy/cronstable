@@ -222,7 +222,7 @@ async def test_rehydrate_reconcile_inflight_reads_jobs_concurrently(tmp_path):
     opened = asyncio.Event()
     release = asyncio.Event()
 
-    async def _newest(stream, field, value):
+    async def _newest(stream, field, value, *, strict):
         state["in_flight"] += 1
         state["high"] = max(state["high"], state["in_flight"])
         if state["high"] >= need:
@@ -1243,16 +1243,20 @@ async def _seed_two_overlapping_successes(cron):
     cron._record_run("j", _mem_run5("success", 4))
 
 
+@pytest.mark.parametrize("ran_since", [False, True])
 async def test_rehydrate_local_crash_outranks_the_runs_that_outlived_it(
-    tmp_path,
+    tmp_path, ran_since
 ):
     # THIS host's own interrupted run is the newest thing that happened here,
     # whatever finished around it.  The synthetic row is keyed on the run's
     # START, so folding it against the overlapping instances that finished
     # after that instant would report `success` for a job that just died, on
     # GET /jobs, the dashboard tile, every cronstable_job_last_run_* gauge
-    # and the /jobs/{name}/logs replay target.
+    # and the /jobs/{name}/logs replay target.  A run of this daemon is
+    # newer: its store can have been unreadable at the start.
     cron = await _rehydrate_state_cron(tmp_path)
+    if ran_since:
+        cron._sla_last_start["j"] = datetime.datetime.now(datetime.UTC)
     await _seed_two_overlapping_successes(cron)
     cron._reconcile_open_record(
         "j",
@@ -1263,7 +1267,9 @@ async def test_rehydrate_local_crash_outranks_the_runs_that_outlived_it(
         },
         "reconciled-crash",
     )
-    assert cron.last_run["j"].outcome == "unknown"
+    assert cron.last_run["j"].outcome == (
+        "success" if ran_since else "unknown"
+    )
     # the watermark is a separate question and stays monotonic: a run that
     # started before the newest completion must not rewind the retry
     # ladder's supersede reference.

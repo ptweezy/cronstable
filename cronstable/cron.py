@@ -2655,6 +2655,8 @@ class Cron:
         # jobs whose retry state this daemon has restored from the ledger or a
         # pool's queue. For an @reboot job, that attempt is the boot run.
         self._restored_retries: set[str] = set()
+        # start of each job's interrupted run that has its row in the ledger
+        self._reconciled_runs: dict[str, str] = {}
         # instant where the live schedule began, so catch-up counts missed
         # slots up to here, even if its evaluation has to wait. Must exist
         # before update_config().
@@ -2895,8 +2897,11 @@ class Cron:
         # kept across a failed restart so a move or section removal during
         # that outage still drops them.
         self._slot_store: tuple[str, str] | None = None
-        # the in-flight cross-node retry claim scan, if any (single-flight;
-        # see _retry_claim_scan).
+        # jobs whose interrupted run or saved retry the scans at the start
+        # couldn't read, as they were defined then
+        self._unread_jobs: dict[str, JobConfig] = {}
+        # the scan that reads them again and claims the retries of other
+        # nodes, if any (single-flight; see _retry_claim_scan).
         self._retry_claim_task: asyncio.Task | None = None
         # the loopback job-state API, built when state.jobApi starts and
         # torn down with the backend; None keeps the classic behavior (no
@@ -3607,6 +3612,7 @@ class Cron:
         self._boot_survivors = _kept(self._boot_survivors, keep)
         self._retry_stand_ins &= keep
         self._restored_retries &= keep
+        self._reconciled_runs = _kept(self._reconciled_runs, keep)
         # the job set itself changed: the shared /jobs product is stale
         self._bust_response_memos()
         # Pause state survives a job-config edit (deliberately no digest
@@ -6058,9 +6064,9 @@ class Cron:
         self,
         tail: dict[str, asyncio.Task],
         name: str,
-        body: Callable[[], Coroutine[Any, Any, None]],
+        body: Callable[[], Coroutine[Any, Any, Any]],
         *,
-        spawn: Callable[[Coroutine[Any, Any, None]], asyncio.Task],
+        spawn: Callable[[Coroutine[Any, Any, Any]], asyncio.Task],
         after: Iterable[asyncio.Task | None] | None = None,
         bug_log: str | None = None,
     ) -> asyncio.Task:
@@ -6088,13 +6094,12 @@ class Cron:
         """
         earlier = list(after) if after is not None else [tail.get(name)]
 
-        async def _ordered() -> None:
+        async def _ordered() -> Any:
             for prev in earlier:
                 if prev is not None and not prev.done():
                     await asyncio.wait({prev})
             if bug_log is None:
-                await body()
-                return
+                return await body()
             try:
                 await body()
             except Exception:  # pragma: no cover - defensive
@@ -9376,14 +9381,15 @@ class Cron:
                 )
             if (
                 now >= self._retry_claim_next
-                and self._retry_resume_active()
+                and (self._unread_jobs or self._retry_resume_active())
                 and (
                     self._retry_claim_task is None
                     or self._retry_claim_task.done()
                 )
             ):
                 # cross-node retry resume: scan for claimable foreign
-                # ladders about once a minute (the housekeeping cadence).
+                # ladders about once a minute (the housekeeping cadence),
+                # after the jobs that the start couldn't read.
                 self._retry_claim_next = now + RETRY_CLAIM_INTERVAL
                 self._retry_claim_task = self._track_state_write(
                     self._retry_claim_scan()
@@ -13734,6 +13740,8 @@ class Cron:
         items: list[tuple[str, JobConfig]],
         step: Callable[[str, JobConfig], Awaitable[str | None]],
         timeout_message: str,
+        unread: dict[str, JobConfig] | None = None,
+        again: bool = False,
     ) -> int:
         """Run ``step`` over ``items`` behind a small bounded worker pool.
 
@@ -13741,20 +13749,32 @@ class Cron:
         reconciliation, retry re-arm). Workers share one iterator
         (next() is synchronous, so items partition race-free). ``step``
         returns "timeout" to abandon the whole pass (timeout_message
-        logged once, with the item name interpolated); "counted" adds to
-        the returned tally; None counts nothing.
+        logged once, with the item name interpolated); "unread" for a job
+        that it couldn't read, as an error of the store does; "counted"
+        adds to the returned tally; None counts nothing. ``unread`` gets the
+        jobs that weren't read. A pass that reads them ``again`` has one
+        worker, because the running jobs need the store too, and only the
+        third failure in a row ends it.
         """
         it = iter(items)
+        left = dict(items)
         aborted = False
-        counted = 0
+        counted = failed = 0
 
         async def _worker() -> None:
-            nonlocal aborted, counted
+            nonlocal aborted, counted, failed
             for name, job in it:
                 if aborted:
                     break
                 try:
                     outcome = await step(name, job)
+                except (OSError, _DocumentUnreadable) as ex:
+                    logger.warning(
+                        "boot scan: cannot read the state of job %s: %s",
+                        name,
+                        str(ex) or type(ex).__name__,
+                    )
+                    outcome = "unread"
                 except Exception:  # noqa: BLE001 - degrade, never crash
                     # gather() without return_exceptions hands the first
                     # exception to the awaiter but does not cancel the
@@ -13767,24 +13787,55 @@ class Cron:
                     logger.exception(
                         "boot scan: job %s failed; skipping it", name
                     )
+                    outcome = None
+                if outcome == "timeout" and not aborted:
+                    logger.warning(timeout_message, name)
+                if outcome in ("timeout", "unread"):
+                    left[name] = left.pop(name)  # the next pass tries it last
+                    failed += 1
+                    aborted |= failed == 3 if again else outcome == "timeout"
                     continue
-                if outcome == "timeout":
-                    if not aborted:
-                        aborted = True
-                        logger.warning(timeout_message, name)
-                    break
-                if outcome == "counted":
-                    counted += 1
+                failed = 0
+                del left[name]
+                counted += outcome == "counted"
 
-        workers = min(_REHYDRATE_CONCURRENCY, max(1, len(items)))
+        workers = (
+            1 if again else min(_REHYDRATE_CONCURRENCY, max(1, len(items)))
+        )
         await asyncio.gather(*(_worker() for _ in range(workers)))
+        if unread is not None:
+            unread.update(left)
         return counted
 
-    async def _reconcile_inflight(self) -> None:
+    async def _scan_read(
+        self,
+        read: Callable[..., Coroutine[Any, Any, Any]],
+        stream: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """``read(stream, ...)`` for a boot scan, bounded.
+
+        A read that hangs keeps one of the store's few workers, so a later
+        scan starts no second one for the stream. A record that can't be read
+        raises, because it can be the newest one.
+        """
+        backend = self.state_backend
+        if backend is not None and backend.is_reading(stream):
+            raise OSError("the last read hasn't ended yet")
+        return await asyncio.wait_for(
+            read(stream, *args, strict=True, **kwargs),
+            timeout=STATE_OP_TIMEOUT,
+        )
+
+    async def _reconcile_inflight(
+        self, jobs: dict[str, JobConfig] | None = None
+    ) -> None:
         """Close runs the PREVIOUS daemon on this host left in flight.
 
         Runs once per rehydration (after the ledger warm, before the
-        retry re-arm): an ``open`` record from this host whose writing
+        retry re-arm), and again for the ``jobs`` that it couldn't read:
+        an ``open`` record from this host whose writing
         process is gone becomes an ``unknown``-outcome ledger row. Three
         guards keep live runs safe: a record by THIS process is skipped,
         live local instances outrank the ledger, and a recorded pid that
@@ -13798,10 +13849,12 @@ class Cron:
         if backend is None:
             return
         await self._bounded_boot_scan(
-            list(self.cron_jobs.items()),
+            list((self.cron_jobs if jobs is None else jobs).items()),
             self._reconcile_one_inflight,
             "state: in-flight reconciliation timed out reading %s; "
-            "skipping the rest (store unhealthy?)",
+            "trying again later (store unhealthy?)",
+            self._unread_jobs,
+            again=jobs is not None,
         )
 
     async def _reconcile_one_inflight(
@@ -13810,7 +13863,8 @@ class Cron:
         """One job's step of the boot reconciliation scan (see the caller).
 
         Returns ``"timeout"`` when the in-flight read timed out, which tells
-        the scan's worker pool to abandon the rest of the pass; ``None`` in
+        the scan's worker pool to abandon the rest of the pass; ``"unread"``
+        when it failed or the run's retry couldn't be saved; ``None`` in
         every other case, reconciled and skipped alike.
         """
         backend = self.state_backend
@@ -13831,11 +13885,11 @@ class Cron:
             # record must not hide a local open one (the host-filter rule
             # _reboot_marker_covers applies). Foreign records are the slot
             # takeover's business.
-            rec = await asyncio.wait_for(
-                backend.newest_record_with(
-                    self._inflight_stream(name), "host", self._state_host
-                ),
-                timeout=STATE_OP_TIMEOUT,
+            rec = await self._scan_read(
+                backend.newest_record_with,
+                self._inflight_stream(name),
+                "host",
+                self._state_host,
             )
         except TimeoutError:
             return "timeout"
@@ -13845,7 +13899,7 @@ class Cron:
                 name,
                 ex,
             )
-            return None
+            return "unread"
         if rec is None or rec.get("kind") != "open":
             return None
         if rec.get("proc") == self._proc_token:
@@ -13863,16 +13917,18 @@ class Cron:
         ):
             started = platform.process_start_time(pid)
             own = platform.process_start_time(os.getpid())
+            ran = _parse_iso_utc(rec.get("startedAt"))
             if pid == os.getpid() or (
                 platform.START_TIMES_KEEP_ORDER
                 and started is not None
                 and own is not None
                 and started > own
+                # else a second daemon on this host can have started it
+                and (ran is None or ran < self._process_start)
             ):
                 # a restarted container gives this daemon's threads and
                 # jobs the same pids again
-                await self._reconcile_crashed_run(name, job, rec)
-                return None
+                return await self._reconcile_crashed_run(name, job, rec)
             if not self._pid_could_be_record(started, rec):
                 # the pid exists but its process began after the record
                 # was written: a recycled pid (an earlier OS boot's
@@ -13917,12 +13973,11 @@ class Cron:
                 pid,
             )
             return None
-        await self._reconcile_crashed_run(name, job, rec)
-        return None
+        return await self._reconcile_crashed_run(name, job, rec)
 
     async def _reconcile_crashed_run(
         self, name: str, job: JobConfig, rec: dict[str, Any]
-    ) -> None:
+    ) -> str | None:
         """Close the record of a run that ended with the previous daemon.
 
         The boot marker keeps a supervised process from starting again, so
@@ -13930,6 +13985,8 @@ class Cron:
         record first, and _rehydrate_retries arms it. A pooled run needs
         one only if its queue entry doesn't start it again. Another run of
         an @reboot job can have succeeded unseen, so it isn't repeated.
+        "unread" leaves the record open for the next look, because the
+        store hasn't taken the retry.
         """
         attempt = rec.get("attempt", 0)  # older versions record none
         guard = None
@@ -13957,10 +14014,21 @@ class Cron:
                 due = max(
                     due, now + datetime.timedelta(seconds=self._slot_ttl)
                 )
+            if name in self._retry_write_tail:
+                return "unread"  # the last write hasn't ended yet
             write = self._persist_retry_pending(job, attempt + 1, due, guard)
             if write is not None:
                 await asyncio.wait({write}, timeout=STATE_OP_TIMEOUT)
-        self._reconcile_open_record(name, job, rec, "reconciled-crash")
+                if not (write.done() and write.result()):
+                    logger.warning(
+                        "state: the retry of %s isn't on record yet; "
+                        "trying again later (store unhealthy?)",
+                        name,
+                    )
+                    return "unread"
+        if not self._has_unrecorded_instance(name):  # else it has a new one
+            self._reconcile_open_record(name, job, rec, "reconciled-crash")
+        return None
 
     def _ended_on_record(self, job: JobConfig, rec: dict[str, Any]) -> bool:
         """Whether the ledger has the run that ``rec`` names, so that only
@@ -14111,6 +14179,9 @@ class Cron:
         self._queue_inflight_write(
             name, lambda: self._persist_inflight_closed(name, reason)
         )
+        if self._reconciled_runs.get(name) == started_iso:
+            return  # an earlier look, whose closed record got lost
+        self._reconciled_runs[name] = started_iso
         # through the same per-job chain as a live completion: reconciliation
         # runs at boot alongside them, and an unordered pair here would
         # invert exactly as two completions would.
@@ -14135,7 +14206,8 @@ class Cron:
         )
         # Whose crash this was decides whether the row outranks a newer
         # completion. THIS host's interrupted run is the latest news about
-        # this host whatever finished around it, and `finished` above is
+        # this host whatever finished around it, unless this daemon has run
+        # the job before the store was readable, and `finished` above is
         # the run's START, so with concurrencyPolicy: Allow (the default)
         # an overlapping instance routinely finishes after it; folding
         # would hide the crash behind that instance on GET /jobs, the
@@ -14144,7 +14216,10 @@ class Cron:
         # nothing about what ran here, and keeps taking the fold.
         prev = self.last_run.get(name)
         self._install_run_info(
-            name, info, promote=rec.get("host") == self._state_host
+            name,
+            info,
+            promote=rec.get("host") == self._state_host
+            and name not in self._sla_last_start,
         )
         # and release the superseded row's ring, the same way _record_run
         # does after its own install: on a runtime takeover the outgoing
@@ -15117,6 +15192,11 @@ class Cron:
         # analogue of _reconcile_inflight); resumed from that state,
         # never from memory.
         await self._dag.reconcile_on_boot()
+        if self._unread_jobs:
+            # after the boot launches, or a job could start twice
+            self._retry_claim_next = (
+                asyncio.get_running_loop().time() + RETRY_CLAIM_INTERVAL
+            )
         self._last_run_scan_owed = deeper
         self._start_last_run_scan()
 
@@ -15157,8 +15237,11 @@ class Cron:
                 seeded,
             )
 
-    async def _rehydrate_retries(self) -> None:
-        """Re-arm pending durable retries after a restart.
+    async def _rehydrate_retries(
+        self, jobs: dict[str, JobConfig] | None = None
+    ) -> None:
+        """Re-arm pending durable retries after a restart, those of every job
+        or of ``jobs``.
 
         ABSOLUTE-deadline re-arming: notBefore is an instant, so the
         re-armed task sleeps only the remaining time. Invalidation is by
@@ -15176,11 +15259,38 @@ class Cron:
         if backend is None:
             return
         await self._bounded_boot_scan(
-            list(self.cron_jobs.items()),
-            self._rearm_pending_retry,
+            list((self.cron_jobs if jobs is None else jobs).items()),
+            partial(self._rearm_pending_retry, again=jobs is not None),
             "state: retry re-arm timed out reading %s; "
-            "skipping the rest (store unhealthy?)",
+            "trying again later (store unhealthy?)",
+            self._unread_jobs,
+            again=jobs is not None,
         )
+
+    async def _read_unread_jobs(self) -> None:
+        """Repeat both scans for the jobs that they couldn't read.
+
+        Each gets the definition from the start, whose digest the job's
+        records carry. With a low ``maxOpsPerSecond``, many jobs take minutes,
+        so the supervised processes come first.
+        """
+        jobs = {}
+        for name, job in list(self._unread_jobs.items()):
+            now_job = self.cron_jobs.get(name)
+            away = now_job is None or not now_job.enabled
+            if away and self._supervised(job):
+                continue  # a scan would keep its process down for good
+            del self._unread_jobs[name]
+            if now_job is not None:
+                jobs[name] = job
+        for first in (True, False):
+            part = {
+                name: job
+                for name, job in jobs.items()
+                if self._supervised(job) == first
+            }
+            await self._reconcile_inflight(part)
+            await self._rehydrate_retries(part)
 
     @staticmethod
     def _ladder_at(job: JobConfig, attempt: int) -> JobRetryState:
@@ -15199,13 +15309,25 @@ class Cron:
             state.next_delay()
         return state
 
+    async def _refresh_last_completed(self, name: str) -> None:
+        """Take the time of the job's last run from the ledger, if newer."""
+        last = _parse_iso_utc(
+            await asyncio.wait_for(
+                self.durable_last_completed_at(name), timeout=STATE_OP_TIMEOUT
+            )
+        )
+        known = self._last_completed_at.get(name)
+        if last is not None and (known is None or last > known):
+            self._last_completed_at[name] = last
+
     async def _rearm_pending_retry(
-        self, name: str, job: JobConfig
+        self, name: str, job: JobConfig, again: bool = False
     ) -> str | None:
         """One job's step of the retry re-arm scan (see the caller).
 
-        "timeout" abandons the rest of the pass; None in every other
-        case, re-armed or settled or skipped alike.
+        "timeout" abandons the rest of the pass; "unread" is a failed
+        read; None in every other case, re-armed or settled or skipped
+        alike. With ``again``, the start couldn't read the job.
         """
         backend = self.state_backend
         if backend is None:
@@ -15219,20 +15341,29 @@ class Cron:
             )
         ):
             # live activity always outranks the ledger
+            ladder = self.retry_state.get(name)
+            if (
+                ladder is not None
+                and ladder.count == 0
+                and ladder.armed_at is None
+                and self._has_unrecorded_instance(name)
+                and self._supervised(job)
+            ):
+                # the boot run, for example, takes the saved retry's place
+                self._persist_retry_settled(name, "superseded-by-run")
             return None
         stream = self._retry_stream(name)
         try:
             if self._peers_supervise(job):
-                rec = await asyncio.wait_for(
-                    backend.newest_record_with(
-                        stream, "host", self._state_host
-                    ),
-                    timeout=STATE_OP_TIMEOUT,
+                rec = await self._scan_read(
+                    backend.newest_record_with,
+                    stream,
+                    "host",
+                    self._state_host,
                 )
             else:
-                recs = await asyncio.wait_for(
-                    backend.list_records(stream, limit=1, newest_first=True),
-                    timeout=STATE_OP_TIMEOUT,
+                recs = await self._scan_read(
+                    backend.list_records, stream, limit=1, newest_first=True
                 )
                 rec = recs[0] if recs else None
         except TimeoutError:
@@ -15241,7 +15372,7 @@ class Cron:
             logger.warning(
                 "state: cannot read pending retries for %s: %s", name, ex
             )
-            return None
+            return "unread"
         if rec is None or rec.get("kind") != "pending":
             return None
         ran = _parse_iso_utc(rec.get("ranAt"))
@@ -15253,31 +15384,20 @@ class Cron:
             # another node's live ladder (shared store): not ours to
             # re-arm OR settle.
             return None
-        if name not in self._last_completed_at:
+        if again and not self._supervised(job):
+            # Another node can have run the job since the start. If the
+            # ledger can't be read, the next look decides.
+            await self._refresh_last_completed(name)
+        elif name not in self._last_completed_at:
             # A long pause can flood the warmed ring with "skipped" rows,
             # leaving this memo unset; the superseded-by-run guard would
             # then re-arm a ladder a real run already settled. Seed the
             # memo from the flood-independent durable fold (derive_max
             # over ranAt) first. One extra read, only when a pending
-            # record exists.
-            try:
-                durable_at = await asyncio.wait_for(
-                    self.durable_last_completed_at(name),
-                    timeout=STATE_OP_TIMEOUT,
-                )
-            except Exception:  # noqa: BLE001 - unknown -> guard stays open
-                durable_at = None
-            parsed = (
-                _parse_iso_utc(durable_at)
-                if isinstance(durable_at, str)
-                else None
-            )
-            if parsed is not None:
-                self._last_completed_at[name] = parsed
-        validated = self._validate_pending_retry(name, job, rec)
-        if validated is None:
-            return None
-        attempt, not_before = validated
+            # record exists. Unknown -> guard stays open.
+            with contextlib.suppress(Exception):
+                await self._refresh_last_completed(name)
+        covered = True
         if isinstance(job.schedule, str) and job.schedule == "@reboot":
             try:
                 # A deferred boot run starts whatever the marker says. The
@@ -15286,12 +15406,25 @@ class Cron:
                     job
                 ) and await self._reboot_marker_covers(job)
             except Exception:  # noqa: BLE001 - see _launch_boot_gated
-                covered = True
-            if not covered:
-                self._persist_retry_settled(
-                    name, "superseded-by-reboot", attempt
-                )
-                return None
+                pass
+        now_job = self.cron_jobs.get(name)
+        if (
+            now_job is None  # removed since the start
+            or name in self.retry_state
+            or self._has_unrecorded_instance(name)  # started since the read
+        ):
+            return None
+        if not (now_job.enabled and self._supervised(now_job)):
+            # Any edit since the start settles the retry, except for a
+            # process, whose boot run isn't due before the next start.
+            job = now_job
+        validated = self._validate_pending_retry(name, job, rec)
+        if validated is None:
+            return None
+        attempt, not_before = validated
+        if not covered:
+            self._persist_retry_settled(name, "superseded-by-reboot", attempt)
+            return None
         state = self._ladder_at(job, attempt)
         self._pools.restore_retry(state, rec)
         now = get_now(datetime.UTC)
@@ -15320,7 +15453,8 @@ class Cron:
         unparseable content, retries disabled or the job's config digest
         changed since arming, a newer run proving the ladder resolved,
         the job disabled, the budget exhausted, or the record staler than
-        the job's own startingDeadlineSeconds window.
+        the job's own startingDeadlineSeconds window, unless the job
+        supervises a process.
         """
         retry = job.onFailure["retry"]
         parsed = _parse_retry_record(rec)
@@ -15364,7 +15498,11 @@ class Cron:
             return None
         now = get_now(datetime.UTC)
         deadline = job.startingDeadlineSeconds
-        if deadline and (now - not_before).total_seconds() > deadline:
+        if (
+            deadline
+            and (now - not_before).total_seconds() > deadline
+            and not self._supervised(job)  # it can't be late
+        ):
             # same bound catch-up honors: a retry stale beyond the job's
             # own catch-up window is not worth replaying.
             self._persist_retry_settled(name, "deadline-passed", attempt)
@@ -16135,8 +16273,8 @@ class Cron:
 
         Carries the ABSOLUTE deadline and the job's config digest:
         everything a restart needs to re-arm the ladder. Returns the
-        write task so the caller can ORDER later ladder writes after it
-        (never to gate on its success).
+        write task so the caller can ORDER later ladder writes after it.
+        Its result says whether the store took the record.
         """
         if self.state_backend is None:
             self._note_retry_write_dropped(job.name, "pending")
@@ -16220,11 +16358,12 @@ class Cron:
 
     async def _append_retry_record(
         self, name: str, record: dict[str, Any]
-    ) -> None:
+    ) -> bool:
+        """Whether the store took the record."""
         backend = self.state_backend
         if backend is None:  # torn down between scheduling and running
             self._note_retry_write_dropped(name, str(record.get("kind")))
-            return
+            return False
         stream = self._retry_stream(name)
         try:
             await backend.append_record(
@@ -16235,6 +16374,8 @@ class Cron:
             logger.warning(
                 "state: failed to persist retry state for %s: %s", name, ex
             )
+            return False
+        return True
 
     def _persist_pause_record(self, name: str, record: dict[str, Any]) -> None:
         """Fire-and-forget append of one pause-stream record.
@@ -16658,8 +16799,11 @@ class Cron:
         lease, with a re-read inside it) and re-armed locally exactly
         like rehydration re-arms this host's own pendings.  Spawned from
         the housekeeping pass about once a minute; every failure degrades
-        to "not this pass".
+        to "not this pass".  Reads the jobs first that the scans at the
+        start couldn't read.
         """
+        if self._unread_jobs:
+            await self._read_unread_jobs()
         if not self._retry_resume_active():
             return
         # Enumerate first, read second (the _refresh_pauses_from_store
@@ -17108,14 +17252,21 @@ class Cron:
         state = self.retry_state.pop(name, None)
         if state is not None:
             state.cancelled = True
+        job = self.cron_jobs.get(name)
         # Settle the durable ladder record so a pending retry is not
         # re-armed on the next boot. Skipped when settle is None and when
-        # nothing durable was written (count == 0, except while the first
-        # failure of a supervised process is reported).
+        # nothing durable was written (count == 0). A job whose saved retry
+        # the start couldn't read has a record even then, and a supervised
+        # process can have one.
         if (
             settle is not None
             and state is not None
-            and (state.count > 0 or state.armed_at is not None)
+            and (
+                state.count > 0
+                or state.armed_at is not None
+                or name in self._unread_jobs
+                or (job is not None and self._supervised(job))
+            )
         ):
             self._persist_retry_settled(name, settle, state.count)
         if state is not None and state.task is not None:
@@ -17123,7 +17274,6 @@ class Cron:
                 self._reap_retry_task(name, state.task)
             else:
                 state.task.cancel()
-        job = self.cron_jobs.get(name)
         if settle is not None and (
             (job is not None and job.pool is not None)
             or (state is not None and state.pool_retry is not None)

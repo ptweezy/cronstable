@@ -10,6 +10,7 @@ import pytest
 
 import cronstable.cron
 from cronstable.job import JobOutputStream
+from cronstable.state import _DocumentUnreadable
 from tests._configs import DISABLED_JOB
 from tests._cron_helpers import (
     _SUBMINUTE_NOFIRE,
@@ -3586,11 +3587,14 @@ async def test_bounded_boot_scan_timeout_warns_once_and_aborts(caplog):
         calls.append(name)
         return "timeout"
 
+    unread = {}
     with caplog.at_level(logging.WARNING, logger="cronstable"):
         counted = await cron._bounded_boot_scan(
-            items, step, "state: boot scan timed out reading %s"
+            items, step, "state: boot scan timed out reading %s", unread
         )
     assert calls == ["j00"]  # the abort left the other 19 items undrawn
+    # the next pass reads the job that failed last
+    assert list(unread) == [name for name, _ in items[1:]] + ["j00"]
     warned = [
         r
         for r in caplog.records
@@ -3613,20 +3617,53 @@ async def test_bounded_boot_scan_skips_a_job_whose_step_raises(caplog):
     cron = cronstable.cron.Cron(None)
     items = [("j%02d" % i, None) for i in range(20)]
     calls = []
+    errors = {"j07": OSError("boom"), "j09": _DocumentUnreadable("torn")}
 
     async def step(name, _job):
         calls.append(name)
         if name == "j03":
             raise ValueError("a corrupt index entry")
-        return "counted"
+        if name in errors:
+            raise errors[name]
+        return "unread" if name == "j05" else "counted"
 
+    unread = {}
     with caplog.at_level(logging.ERROR, logger="cronstable"):
-        counted = await cron._bounded_boot_scan(items, step, "unused %s")
+        counted = await cron._bounded_boot_scan(
+            items, step, "unused %s", unread
+        )
     assert sorted(calls) == [name for name, _ in items]  # nothing skipped
-    assert counted == 19  # every item but the raiser
+    assert counted == 16  # every item but the raiser and the unread ones
+    assert unread.keys() == {"j05", *errors}
     logged = [r for r in caplog.records if "boot scan: job" in r.message]
     assert len(logged) == 1
     assert "j03" in logged[0].getMessage()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unread"])
+async def test_bounded_boot_scan_reads_again_one_by_one(failure):
+    # the running jobs need the store too
+    cron = cronstable.cron.Cron(None)
+    names = ["j%02d" % i for i in range(20)]
+    failing = ["j01", "j02", "j04", "j06", "j07", "j08"]
+    calls = []
+    running = []
+
+    async def step(name, _job):
+        assert not running
+        calls.append(name)
+        running.append(name)
+        await asyncio.sleep(0)
+        running.clear()
+        return failure if name in failing else None
+
+    unread = {}
+    await cron._bounded_boot_scan(
+        [(name, None) for name in names], step, "unused %s", unread, again=True
+    )
+    # the third failure in a row ends the pass
+    assert calls == names[:9]
+    assert list(unread) == names[9:] + failing
 
 
 def test_webloop_schedule_why_local_clock_gap(monkeypatch):

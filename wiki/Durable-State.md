@@ -135,7 +135,7 @@ history; its memory then resets on restart (see
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `onMissed` | `skip` | What to do about runs missed during daemon downtime, system sleep, or a long stall: `skip` (classic cron), `run-once` (coalesce into one launch), `run-all` (replay each missed slot, bounded). See [missed-run catch-up](#missed-run-catch-up). |
-| `startingDeadlineSeconds` | *(none)* | Bound on the catch-up window: missed slots older than this are dropped (must be `> 0` when set). Also bounds how stale a [pending retry](#restart-surviving-retries) may be and still re-arm. |
+| `startingDeadlineSeconds` | *(none)* | Bound on the catch-up window: missed slots older than this are dropped (must be `> 0` when set). Also bounds how stale a [pending retry](#restart-surviving-retries) may be and still re-arm, except for an `@reboot` job with `maximumRetries: -1`. |
 | `catchupJitterSeconds` | `0` | Deterministic per-job spread of boot backfills, so a fleet restart does not fire everything at once (must be `>= 0`). |
 | `onlyIfLastSucceeded` | `false` | Depends-on-past gate: skip scheduled fires while the job's most recent real outcome is a failure. See [depends-on-past](#depends-on-past-onlyiflastsucceeded). |
 | `archiveOutput` | `false` | Persist the job's captured output to the store, one archived record per finished run. See [output archival](#output-archival-and-secret-redaction). |
@@ -506,7 +506,10 @@ instead of a silent gap:
 * **Same-host reconciliation at rehydration.** Once per backend start (after
   the ledger warm, before the retry re-arm), an `open` record from *this
   host* whose writing process is gone is closed (reason `reconciled-crash`)
-  and a synthetic ledger row appended. Three guards keep live runs safe:
+  and a synthetic ledger row appended. If the daemon can't read a job's records
+  then, it does this for the job later, in passes about once a minute. A
+  [supervised](#restart-surviving-retries) process whose job is disabled by
+  then starts once you enable the job. Three guards keep live runs safe:
 
   * a record written by this very process is skipped (a `state`-section
     reload rebuilds the backend under live runs);
@@ -701,7 +704,8 @@ A pending record is **settled instead of re-armed** when:
 * the job was **removed or disabled**;
 * the retry **budget is exhausted** under the current config;
 * the record is **older than the job's `startingDeadlineSeconds`** (when
-  set), the same "not worth replaying" bound catch-up honors;
+  set), the same "not worth replaying" bound catch-up honors. A supervised
+  process, described later in this section, has no such bound;
 * for an `@reboot` job, the machine **actually rebooted**: the fresh boot run
   supersedes the previous retry sequence.
 
@@ -1013,9 +1017,9 @@ their state to the collector.
 On a request-billed shared mount, a busy store (many jobs, tight schedules,
 archived output) has a literal price. `state.maxOpsPerSecond` puts a token
 bucket over **every backend operation except lease operations** (burst = one
-second's tokens). Operations past the rate queue rather than fail. The delay
-is invisible to job scheduling: writes are already background tasks, and
-bounded reads still honor their timeout. [Workflow](Orchestration-and-DAGs)
+second's tokens). Operations past the rate queue rather than fail. Except after
+a restart, the delay is invisible to job scheduling: writes are already
+background tasks, and bounded reads still honor their timeout. [Workflow](Orchestration-and-DAGs)
 scheduling waits for its store operations, as described later in this
 section. The throttling is observable as
 `cronstable_state_throttled_ops_total` /
@@ -1030,6 +1034,16 @@ coordination traffic is a handful of small operations per running slot-gated
 job, so exempting it costs little. At a stop, the limit ends after the current
 scheduling pass, because the last records have to be in the store before the
 exit.
+
+After a restart, a low cap can delay a
+[supervised process](#restart-surviving-retries) by a few minutes. The starting
+daemon reads the saved retry of each job. After a crash, it also saves a retry
+for each process that the crash ended. If one of these operations takes longer
+than 10 seconds, including the wait for the cap, the daemon logs a warning such
+as `retry re-arm timed out reading <job>` and comes back to the jobs that are
+left about once a minute. At `maxOpsPerSecond: 1`, about 10 jobs can be enough
+for that. A store that takes that long to answer has the same effect without a
+cap.
 
 A low cap slows workflow
 [run retention](Orchestration-and-DAGs#retention-and-gc). A retention batch

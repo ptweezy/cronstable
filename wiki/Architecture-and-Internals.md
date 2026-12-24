@@ -1182,6 +1182,14 @@ one, the preceding flow is complete and retries die with the process):
   `notBefore` (zero if it passed while down), so the cluster-gate re-check and
   cleanup for removed jobs behave just as they would without a restart.
 
+  If a read of a job's in-flight record or saved retry fails or takes longer
+  than `STATE_OP_TIMEOUT` at the start, `_read_unread_jobs` reads the job again
+  about once a minute. The same applies if the retry of an interrupted run
+  can't be saved in that time, and the in-flight record of that run stays open
+  until then. The jobs are read one by one, because running jobs need the store
+  too, and supervised processes come first. A stream whose last read still hangs
+  isn't read again until that read ends.
+
   A record is settled instead of re-armed on:
 
   - a malformed record;
@@ -1189,7 +1197,8 @@ one, the preceding flow is complete and retries die with the process):
     fingerprinted settings, so unrelated config edits do not discard the retry);
   - a disabled job;
   - an exhausted budget;
-  - a record older than the job's `startingDeadlineSeconds`;
+  - a record older than the job's `startingDeadlineSeconds`, unless the job
+    supervises a process (`_supervised`);
   - an `@reboot` job whose boot marker does not cover the current OS boot
     (`superseded-by-reboot`: the new boot run supersedes the previous retry
     sequence).

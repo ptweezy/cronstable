@@ -141,7 +141,9 @@
   the daemon waits for the process. On a shared state store, each host
   starts its own copy again once every host has this version. With leader
   election, or with a `pool` on a shared state store, the job needs
-  `clusterPolicy: EveryNode`.
+  `clusterPolicy: EveryNode`. If the state store fails or is slow when the
+  daemon starts, or `maxOpsPerSecond` is low, the process can start a few
+  minutes late.
 - The daemon that you stop for the upgrade is still the earlier version, and
   a normal stop of it can leave such a process down. To supervise the
   process again, change a setting of the job, such as `maximumDelay`, and

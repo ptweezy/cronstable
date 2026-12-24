@@ -825,6 +825,11 @@ class StateBackend(abc.ABC):
         """End ``maxOpsPerSecond``, for the last operations before the exit."""
         return None
 
+    def is_reading(self, stream: str) -> bool:
+        """Whether a read of ``stream`` goes on, maybe one that hangs and
+        whose caller has given up."""
+        return False
+
     # --- durable immutable records ---------------------------------------
 
     @abc.abstractmethod
@@ -1374,6 +1379,8 @@ class FilesystemStateBackend(StateBackend):
         self._inflight_lease = 0
         self._inflight_peak_bulk = 0
         self._inflight_peak_lease = 0
+        # The stream of each read that has a worker thread (see is_reading).
+        self._reading: list[str] = []
         # Per-stream countdown gating the prune an append can carry (see
         # append_record's ``prune_keep``).  Written from worker threads,
         # hence the lock.  Keyed by the stream's on-disk TOKEN, not its
@@ -1542,11 +1549,18 @@ class FilesystemStateBackend(StateBackend):
         # hung-store case the cap exists for.
         await slots.acquire()
         self._enter_inflight(is_lease)
+        if op == "list":
+            self._reading.append(args[0])
         future: asyncio.Future = loop.create_future()
 
-        def _resolve(result: Any, exc: BaseException | None) -> None:
+        def _free() -> None:
             slots.release()
             self._exit_inflight(is_lease)
+            if op == "list":
+                self._reading.remove(args[0])
+
+        def _resolve(result: Any, exc: BaseException | None) -> None:
+            _free()
             if future.cancelled():
                 return  # the awaiter timed out / went away: nobody to tell
             if exc is not None:
@@ -1585,8 +1599,7 @@ class FilesystemStateBackend(StateBackend):
         try:
             _take_state_worker().submit(_runner)
         except BaseException:
-            slots.release()  # the op never ran; nobody else will free it
-            self._exit_inflight(is_lease)
+            _free()  # the op never ran; nobody else will free it
             raise
         return cast(_T, await future)
 
@@ -1737,6 +1750,9 @@ class FilesystemStateBackend(StateBackend):
     def lift_rate_limit(self) -> None:
         if self._rate_limit is not None:
             self._rate_limit.rate = self._rate_limit.burst = 1e9
+
+    def is_reading(self, stream: str) -> bool:
+        return stream in self._reading
 
     # --- record store ----------------------------------------------------
 

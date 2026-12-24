@@ -176,7 +176,7 @@ With `state:` configured, jobs with a nonzero `maximumRetries` persist retry rec
   - The job's configuration digest changed. This check covers only that job's fingerprinted settings, so editing an *unrelated* job does not discard the retry.
   - The job was removed or disabled.
   - The recorded attempt already exhausts `maximumRetries`.
-  - The record is older than the job's `startingDeadlineSeconds` (when set).
+  - The record is older than the job's `startingDeadlineSeconds` (when set), unless the job is an `@reboot` job with `maximumRetries: -1`.
   - For an `@reboot` job, the machine itself rebooted, so the new boot run supersedes the previous retry sequence.
 
   If the boot marker of an `@reboot` job can't be read, the retry is re-armed and takes the place of the boot run. Every other ambiguous case settles: the bias is no-run over double-run.
