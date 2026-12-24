@@ -187,9 +187,9 @@ web:
 
 # ---- Push: end-to-end encrypted alerts to a paired phone ----------------
 # [feature: push] The fifth reporter. The daemon seals each alert to every
-# paired device's X25519 public key, so the relay that forwards it to APNs
-# sees only a device token, a ciphertext and an opaque coalescing hash,
-# never a job name, hostname or log line. This section says WHERE alerts go
+# paired device's public key, so the relay that forwards it to APNs sees a
+# device token, a ciphertext, and routing metadata such as opaque hashes,
+# never a job name, hostname, or log line. This section says WHERE alerts go
 # and where pairings live; turning the channel on stays per-hook (see the
 # `report: push:` blocks on alert-selftest, fraud-model-refresh and
 # ops-heartbeat-report below, and the `notify:` block after this one).

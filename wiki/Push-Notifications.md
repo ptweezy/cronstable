@@ -12,7 +12,9 @@ The relay forwards alerts to the platform push service (APNs). It receives a
 device token, a sealing suite, a ciphertext, opaque hashes for coalescing and
 flap suppression (keyed with a per-installation salt the relay never sees), a
 priority, and an event flag, never job names, hostnames, or log lines. It also
-sees the network address that each request comes from.
+sees the network address, the time, and the size of each request, and can infer
+from them that devices belong to one installation (see
+[Privacy guarantees](https://github.com/ptweezy/cronstable/blob/main/docs/relay-protocol.md#privacy-guarantees)).
 
 ## Enabling push
 
