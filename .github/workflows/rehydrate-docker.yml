@@ -63,7 +63,7 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          python -m pip install --require-hashes -c ../requirements/ci/ci.txt packaging
+          python -m pip install --only-binary :all: --require-hashes -c ../requirements/ci/ci.txt packaging
           python ../.github/scripts/release_inputs.py
           cp release-inputs/resolved.json release-inputs/third-party/resolved.json
           mkdir -p release-inputs/refresh-tools
