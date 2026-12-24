@@ -1117,6 +1117,8 @@ running job's new lines live, and finishes with an `end` event:
   ends with data `{}`. If the job has no running instance and no recorded
   run, the stream ends immediately with `event: end` and data
   `{"reason": "no-output"}`.
+- When a reload replaces or stops the web server while the run goes on, the
+  stream ends without an `end` event. To follow the run further, connect again.
 - During quiet periods the server writes an SSE comment (`: ping`) every 15
   seconds as a keep-alive, which also detects disconnected clients.
 
@@ -1397,8 +1399,9 @@ configured; the `error` says which.
 An SSE stream of a *running* task instance's live captured output, in the
 same event shape as [`GET /jobs/{name}/logs`](#get-jobsnamelogs). A finished
 instance's buffer is not retained, so the stream then ends immediately with
-`event: end` and `{"reason": "no-output"}`. `404` if the DAG is not
-configured.
+`event: end` and `{"reason": "no-output"}`. When a reload replaces or stops the
+web server, the stream also ends with `event: end`, although the task goes on.
+`404` if the DAG is not configured.
 
 ### State inspector endpoints
 

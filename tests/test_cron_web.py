@@ -2522,14 +2522,55 @@ async def test_web_teardown_ends_only_its_own_generations_tails():
 
     cron = cronstable.cron.Cron(None)
     old, new = web.Application(), web.Application()
-    old_tail, new_tail = asyncio.Queue(), asyncio.Queue()
-    cron._web_sse_queues = {old: {old_tail}, new: {new_tail}}
+    output = JobOutputStream()
+    old_tail, new_tail = output.subscribe(), output.subscribe()
+    cron._web_sse_queues = {old: {old_tail: output}, new: {new_tail: output}}
     await cron._web_on_shutdown(old)
     assert old_tail.get_nowait() is None
     assert new_tail.empty()
-    assert cron._web_sse_queues == {old: None, new: {new_tail}}
+    assert cron._web_sse_queues == {old: None, new: {new_tail: output}}
     await cron._web_on_cleanup(old)
-    assert cron._web_sse_queues == {new: {new_tail}}
+    assert cron._web_sse_queues == {new: {new_tail: output}}
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["running", "ended"])
+async def test_web_teardown_ends_a_tail_whose_client_fell_behind(
+    monkeypatch, ended
+):
+    # The tail's queue is full, and a run that goes on prints more. The end
+    # event of a job's log comes only if the client has got the last line.
+    from types import SimpleNamespace
+
+    from aiohttp import web
+
+    monkeypatch.setattr(cronstable.job, "LIVE_LOG_SUBSCRIBER_QUEUE_LIMIT", 3)
+    cron = cronstable.cron.Cron(None)
+    request = SimpleNamespace(app=web.Application())
+    run = SimpleNamespace(started_at=datetime.datetime.now(datetime.UTC))
+    output, sent, caught_up = JobOutputStream(), [], asyncio.Event()
+    output.publish("stdout", "replayed")
+
+    class SlowResponse:
+        async def write(self, data):
+            sent.append(data.decode())
+            await caught_up.wait()
+
+    tail = asyncio.ensure_future(
+        cron._pump_output(request, SlowResponse(), output, run)
+    )
+    await _wait_until(lambda: sent)
+    for line in ("one", "two", "before the teardown"):
+        output.publish("stdout", line)
+    if ended:
+        output.close()
+    await cron._web_on_shutdown(request.app)
+    if not ended:
+        for _ in range(3):
+            output.publish("stdout", "after the teardown")
+    caught_up.set()
+    await asyncio.wait_for(tail, 5)
+    assert "before the teardown" in sent[1] and "after" not in sent[1]
+    assert ["event: end" in text for text in sent[2:]] == [True] * ended
 
 
 # ---------------------------------------------------------------------------
@@ -3367,9 +3408,9 @@ async def test_web_teardown_ends_open_sse_tails_promptly(
         # teardown with the tail still open must complete promptly, not
         # after aiohttp's 60s shutdown timeout.
         await asyncio.wait_for(cron.start_stop_web_app(None), timeout=5)
-        # the handler ended the stream via the end-of-output path
         rest = await resp.content.read()
-        assert b"event: end" in rest
+        # the run goes on
+        assert b"event: end" not in rest
 
 
 async def test_cors_preflight_reaches_mcp_options_through_auth(start_web_app):

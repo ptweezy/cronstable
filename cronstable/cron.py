@@ -2722,7 +2722,9 @@ class Cron:
         # BEFORE aiohttp's shutdown wait: a tail never finishes on its own
         # and would freeze teardown for the full 60s timeout. None marks an
         # app whose teardown has begun, which refuses new tails.
-        self._web_sse_queues: dict[Any, set[asyncio.Queue] | None] = {}
+        self._web_sse_queues: dict[
+            Any, dict[asyncio.Queue, JobOutputStream] | None
+        ] = {}
         # the leadership backend, when a cluster section is configured
         self.cluster_manager: LeadershipBackend | None = None
         # optional election-inert second gossip manager so non-gossip
@@ -7978,10 +7980,15 @@ class Cron:
         sentinel reuses the end-of-output path. Tails of a newer app
         generation keep running.
         """
-        queues = self._web_sse_queues.get(app) or ()
+        tails = self._web_sse_queues.get(app) or {}
         self._web_sse_queues[app] = None
-        for queue in queues:
-            queue.put_nowait(None)
+        for queue, output in list(tails.items()):
+            # The queue of a reader that fell behind can be full, and later
+            # lines would push the sentinel out again.
+            output.unsubscribe(queue)
+            JobOutputStream._offer(queue, None)
+            if not output.closed:
+                del tails[queue]  # tells _pump_output that the run goes on
 
     async def _web_on_cleanup(self, app: web.Application) -> None:
         self._web_sse_queues.pop(app, None)
@@ -8014,7 +8021,8 @@ class Cron:
 
         Shared by the job- and DAG-task log endpoints.  The response must
         already be prepared.  The end frame after the output ends carries
-        ``run``'s start time.
+        ``run``'s start time.  A teardown that cuts a job's log off sends
+        none, so the client connects again.
         """
         # Subscribe first, then snapshot the buffer: there is no await between
         # the two, so no line can slip through the gap. The snapshot holds
@@ -8024,12 +8032,13 @@ class Cron:
         # Registered (no await since the drain check) so a teardown can end
         # this tail; a tail arriving after the broadcast must not enter a
         # loop nothing would ever wake again (see _web_on_shutdown).
-        tails = self._web_sse_queues.setdefault(request.app, set())
+        tails = self._web_sse_queues.setdefault(request.app, {})
         if tails is None:
             output.unsubscribe(queue)
-            await resp.write(b"event: end\ndata: {}\n\n")
+            if run is None:
+                await resp.write(_sse_end_frame(None))
             return
-        tails.add(queue)
+        tails[queue] = output
         try:
             # One write for the whole retained buffer, not one per line: a tab
             # opening on a chatty job replays up to LIVE_LOG_LIMIT lines, and
@@ -8070,6 +8079,8 @@ class Cron:
                         break
                     frames.append(_sse_frame(nxt[0], nxt[1]))
                 await resp.write(b"".join(frames))
+            if run is not None and queue not in tails:
+                return  # a teardown cut the log off, and the run goes on
             await resp.write(
                 _sse_end_frame(run.started_at if run is not None else None)
             )
@@ -8077,7 +8088,7 @@ class Cron:
             # client navigated away / closed the tab: nothing to do
             pass
         finally:
-            tails.discard(queue)
+            tails.pop(queue, None)
             output.unsubscribe(queue)
 
     @staticmethod

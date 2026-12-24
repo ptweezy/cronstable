@@ -234,6 +234,11 @@
   is down. The metrics go out in the background, the start metric first, and
   `duration` covers only the run. When cronstable stops, it waits for the
   metrics that are under way.
+- When the reader of a live log falls far behind, cronstable stops with exit
+  code `0`, and an edit of `web:` takes effect.
+- When an edit of `web:` cuts off the live log of a job, the log ends without
+  an `end` event, because the run goes on. The web and terminal dashboards
+  connect again and show the run up to its last line.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities
