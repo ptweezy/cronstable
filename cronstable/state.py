@@ -875,6 +875,10 @@ class StateBackend(abc.ABC):
         """End ``maxOpsPerSecond``, for the last operations before the exit."""
         return None
 
+    def share_rate_limit(self, backend: "StateBackend") -> None:
+        """Use ``maxOpsPerSecond`` of ``backend``, which replaces this one."""
+        return None
+
     def is_busy(self, op: str, stream: str) -> bool:
         """Whether an ``op`` ("append" or "list") on ``stream`` goes on, maybe
         one that hangs and whose caller has given up."""
@@ -1820,6 +1824,11 @@ class FilesystemStateBackend(StateBackend):
     def lift_rate_limit(self) -> None:
         if self._rate_limit is not None:
             self._rate_limit.rate = self._rate_limit.burst = 1e9
+
+    def share_rate_limit(self, backend: StateBackend) -> None:
+        if isinstance(backend, FilesystemStateBackend):
+            self.lift_rate_limit()  # for the operations that wait already
+            self._rate_limit = backend._rate_limit
 
     def is_busy(self, op: str, stream: str) -> bool:
         return (op, stream) in self._busy

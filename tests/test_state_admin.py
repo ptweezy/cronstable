@@ -106,6 +106,9 @@ def test_rate_limit_wiring(tmp_path):
     limited = _backend(tmp_path, maxOpsPerSecond=25)
     assert limited._rate_limit is not None
     assert limited._rate_limit.rate == 25.0
+    replaced = _backend(tmp_path)
+    replaced.share_rate_limit(limited)
+    assert replaced._rate_limit is limited._rate_limit
 
 
 async def test_leases_bypass_the_rate_limit(tmp_path):

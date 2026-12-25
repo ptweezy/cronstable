@@ -943,8 +943,8 @@ claimed in the store without a running process. On its next pass, the owner
 sees that the claim has no in-memory launch entry, releases the task back to
 `pending` (or returns a sensor to its idle state between pokes), and
 immediately re-claims it without incrementing the attempt count. The same
-release happens when the owner cancels a launch before the subprocess starts
-(such as during a `state` reload while the task waits at the spawn gate), or
+release happens when the daemon stops before it starts a claimed task, when
+you undo an edit of `state:` that moved the store before the task started, or
 when a task with [`resourceLimits`](Resource-Limits) is canceled while
 joining its cgroup or Job Object after cronstable kills the process. In all
 of these cases, a pooled task returns its pool slot. The owner removes a run

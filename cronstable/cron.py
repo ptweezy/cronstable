@@ -2739,7 +2739,7 @@ class Cron:
         # durable state backend when a `state` section is configured; None
         # keeps the classic stateless behavior.
         self.state_backend: StateBackend | None = None
-        # every backend that an operation can still wait in, for the stop
+        # every backend that an operation can still wait in
         self._state_backends: weakref.WeakSet[StateBackend] = weakref.WeakSet()
         # in-flight fire-and-forget durable writes, tracked so they are not
         # GC'd mid-flight and can be flushed at shutdown; durability never
@@ -2910,9 +2910,9 @@ class Cron:
         # locks behave, else the reason they cannot be trusted. Reset when
         # the backend is rebuilt.
         self._slot_fidelity: str | None = None
-        # store_identity of the store holding this process's slot leases and
-        # job locks; kept across a failed restart so a move or section
-        # removal during that outage still drops them.
+        # store_identity of the store holding this process's slot leases, job
+        # locks, and workflow runs; kept across a failed restart so a move or
+        # section removal during that outage still drops them.
         self._slot_store: tuple[str, str] | None = None
         # jobs whose interrupted run or saved retry the scans at the start
         # couldn't read, as they were defined then
@@ -2924,12 +2924,16 @@ class Cron:
         # torn down when the store moves or goes away; None keeps the classic
         # behavior (no endpoint, no injected CRONSTABLE_STATE_* env).
         self._job_api: "JobStateAPI | None" = None
-        # the backend that API serves: after an edit whose backend couldn't
-        # start, still the previous one
+        # the last backend that started, unless the store moved since. After
+        # an edit whose backend couldn't start, it serves that API, renews
+        # the leases of slots and runs, and takes the last records of a stop.
         self._job_api_backend: StateBackend | None = None
         # job-API analogue of _web_tls_signature (same in-place-rotation
         # rationale); None while there is no listener.
         self._job_api_tls_signature: dict[str, Any] | None = None
+        # clear while the API changes its listener; launches wait for it
+        self._job_api_ready = asyncio.Event()
+        self._job_api_ready.set()
         # the durable DAG orchestrator; inert until `dags:` plus a state
         # backend are configured. Constructed here so every path has it.
         self._dag = DagScheduler(self, began)
@@ -3049,7 +3053,10 @@ class Cron:
             await self._sleep_until_wake(sleep_interval)
 
         logger.info("Shutting down (after currently running jobs finish)...")
+        # If an edit's backend couldn't start, the previous one still answers.
+        self.state_backend = self.state_backend or self._job_api_backend
         self._lift_rate_limits()
+        self._replay_pending_pause_writes()
         # already here, because a stop that signals only the daemon kills it
         # during the drain below if a process runs forever
         self._track_state_write(self._repeat_refused_records())
@@ -3117,6 +3124,7 @@ class Cron:
             # housekeeping pass is left to do it
             self._track_state_write(self._pools.tick())
             self._track_state_write(self._dag._retry_completions(float("inf")))
+            self._replay_pending_pause_writes()
             self._track_state_write(self._repeat_refused_records())
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(5):
@@ -3137,9 +3145,6 @@ class Cron:
             logger.info("Stopping state backend")
             await self.state_backend.stop()
             self.state_backend = None
-        else:
-            # the job API outlives a backend that an edit couldn't replace
-            await self._stop_job_api()
 
         await self._node_sampler.stop_history()
         # the mDNS advert must go before the listener it points at.
@@ -9136,12 +9141,14 @@ class Cron:
         # claims in the new store. The remembered identity is the
         # reference rather than the live backend: a failed same-store
         # restart keeps the leases for the retry, and a move or removal
-        # during that outage still drops them.
+        # during that outage still drops them. The same goes for the
+        # workflow runs, their schedules, and the passes under way.
         store = (
             store_identity(state_config) if state_config is not None else None
         )
         if self._slot_store is not None and store != self._slot_store:
             self._drop_store_slots()
+            self._dag.forget()
             self._slot_store = None
         if backend is not None and (
             state_config is None or state_config != backend.config
@@ -9183,16 +9190,6 @@ class Cron:
             if self._retry_claim_task is not None:
                 self._retry_claim_task.cancel()
                 self._retry_claim_task = None
-            # the DAG advance leases and next-fire index also belong
-            # to the old store; drop them (renewers cancelled, leases lapse by
-            # TTL) so the new store's active runs are re-adopted from scratch
-            # by reconcile_on_boot (re-run because _state_rehydrated cleared).
-            # Queued task completions survive a same-store rebuild: they
-            # apply to the documents the replacement backend serves.
-            self._dag.forget(
-                same_store=store is not None
-                and store == store_identity(backend.config)
-            )
         elif backend is not None and state_config is not None:
             # config byte-identical, so the teardown above did not fire: the
             # store backend stays, but the job API's TLS certificate may have
@@ -9208,6 +9205,10 @@ class Cron:
             self.state_backend is None
             or state_config != self.state_backend.config
         ):
+            if self._slot_store is not None or self._dag._startup_failed:
+                # a workflow that this edit adds or changes can fall due
+                # before the new backend serves it
+                self._dag._begin_startup()
             if self._job_api is not None:
                 # its listener and limits don't wait for the store
                 await self._start_job_api(state_config)
@@ -9232,6 +9233,9 @@ class Cron:
                 self.state_backend = None
                 return
             self.state_backend = self._job_api_backend = backend
+            for replaced in self._state_backends:
+                # a workflow pass, for example, goes on with it
+                replaced.share_rate_limit(backend)
             self._state_backends.add(backend)
             self._slot_store = store
             self._state_max_runs = state_config.get("maxRunsPerJob", 0)
@@ -9297,12 +9301,11 @@ class Cron:
         """
         job_api_cfg = dict(state_config.get("jobApi") or {})
         api = self._job_api
-        if api is not None:
-            if api.configure(job_api_cfg) and not rebind:
-                await self._maybe_restart_job_api_for_tls(state_config)
-                return
-            await self._retire_job_api_listener()
+        if api is not None and api.configure(job_api_cfg) and not rebind:
+            await self._maybe_restart_job_api_for_tls(state_config)
+            return
         if not job_api_cfg.get("enabled", True):
+            await self._retire_job_api_listener()
             return
         # lazy import (like state_admin and the lease backends): the module
         # never enters the graph unless a job API is actually configured.
@@ -9329,7 +9332,9 @@ class Cron:
                 base_holder=self._slot_holder(),
                 config=job_api_cfg,
             )
+        self._job_api_ready.clear()
         try:
+            await self._retire_job_api_listener()
             await asyncio.wait_for(api.start(), timeout=STATE_OP_TIMEOUT)
         except (TimeoutError, OSError, ValueError) as ex:
             # ValueError: a `listen` host that idna refuses, such as a..b,
@@ -9340,6 +9345,8 @@ class Cron:
                 str(ex) or type(ex).__name__,
             )
             return
+        finally:
+            self._job_api_ready.set()
         self._job_api = api
         self._job_api_tls_signature = tls_signature
 
@@ -12957,6 +12964,7 @@ class Cron:
         running the token is None and the env holds those variables alone.
         """
         param_env = run_params.environment(params) if params else {}
+        await self._job_api_ready.wait()
         api = self._job_api
         if api is None or api.base_url is None:
             return None, param_env
@@ -12967,6 +12975,10 @@ class Cron:
         )
 
         secrets = await stage_secrets(job.secrets, "job {}".format(job.name))
+        await self._job_api_ready.wait()
+        api = self._job_api  # an edit can end or replace it meanwhile
+        if api is None or api.base_url is None:
+            return None, param_env
         slot = self._last_run_slot.get(job.name)
         ctx = RunContext(
             token=os.urandom(32).hex(),
@@ -16691,11 +16703,14 @@ class Cron:
     def _replay_pending_pause_writes(self) -> None:
         """Queue the pause records buffered by an outage or a failed write.
 
-        Called from start_stop_state BEFORE the rehydrate's refresh pass
-        and from every _pause_periodic pass. Both run it before the
-        refresh, so each replayed write installs its _pause_write_tail
-        entry first and the refresh leaves the job's memory alone.
+        Called from start_stop_state BEFORE the rehydrate's refresh pass,
+        from every _pause_periodic pass, and at the stop. The first two run
+        it before the refresh, so each replayed write installs its
+        _pause_write_tail entry first and the refresh leaves the job's
+        memory alone.
         """
+        if self.state_backend is None:
+            return
         pending = list(self._pause_pending_writes.items())
         self._pause_pending_writes.clear()
         for name, record in pending:
@@ -16704,10 +16719,10 @@ class Cron:
                 record.get("kind"),
                 name,
             )
-            self._queue_pause_write(name, record)
+            self._queue_pause_write(name, record, held=True)
 
     def _queue_pause_write(
-        self, name: str, record: dict[str, Any]
+        self, name: str, record: dict[str, Any], held: bool = False
     ) -> asyncio.Task:
         """Queue a pause-stream write ORDERED after the job's previous one.
 
@@ -16720,12 +16735,12 @@ class Cron:
         return self._install_tail_task(
             self._pause_write_tail,
             name,
-            lambda: self._append_pause_record(name, record),
+            lambda: self._append_pause_record(name, record, held),
             spawn=self._track_state_write,
         )
 
     async def _append_pause_record(
-        self, name: str, record: dict[str, Any]
+        self, name: str, record: dict[str, Any], held: bool = False
     ) -> None:
         backend = self.state_backend
         if backend is None:  # torn down between queueing and running
@@ -16733,6 +16748,13 @@ class Cron:
             return
         stream = self._pause_stream(name)
         try:
+            if held:
+                # a later pause or resume on another node wins
+                newest = await backend.list_records(
+                    stream, limit=1, newest_first=True
+                )
+                if newest and str(newest[0].get("at") or "") > record["at"]:
+                    return
             await backend.append_record(
                 stream, record, prune_keep=PAUSE_STREAM_KEEP
             )

@@ -407,6 +407,12 @@ class DagScheduler:
         # cancelled by shutdown() and forget(), since neither must ever land
         # on a torn-down or swapped store.
         self._catchup_tasks: set[asyncio.Task] = set()
+        # (workflow, watermark) -> the slots of the replay under way, and
+        # those that the last search since its try began has found
+        self._replays: dict[
+            tuple[str, str],
+            tuple[list[datetime.datetime], list[datetime.datetime]],
+        ] = {}
         # dag name -> run keys this node has seen terminal.  Terminality is
         # monotonic, so the adopt scan skips re-reading these (see
         # _adopt_one_dag); pruned against each key listing, rebuilt from
@@ -422,8 +428,8 @@ class DagScheduler:
         # invalidation: that one is additionally rebuilt from store bodies by
         # every full adopt and GC pass, whereas nothing rebuilds this cache on
         # a timer. A terminal entry therefore survives until something evicts
-        # it by key, which is why forget() has to clear it explicitly on a
-        # backend swap: run keys are deterministic, so the new store's runs
+        # it by key, which is why forget() has to clear it explicitly on a move
+        # to another store: run keys are deterministic, so the new store's runs
         # would otherwise read the old store's cached terminal state.
         self._dag_summary_cache: dict[str, dict[str, dict[str, Any]]] = {}
         # dag name -> (monotonic stamp, summaries): the short-TTL memo over
@@ -483,8 +489,12 @@ class DagScheduler:
         # off this and never cron.running_jobs: an instance whose completion
         # is buffered, in flight or queued has no RunningJob and is still
         # ours.  Not pruned on ownership loss: our subprocesses outlive the
-        # lease, and a later re-adopt must still know them.
-        self._launched: dict[RunRef, set[tuple[str, int, int]]] = {}
+        # lease, and a later re-adopt must still know them.  The value tells
+        # whether the instance has started, or None if it won't: its claim
+        # is still in the store, for lack of a backend.
+        self._launched: dict[
+            RunRef, dict[tuple[str, int, int], bool | None]
+        ] = {}
         # (dag, run_key, taskkey) approval gates this node has already fired an
         # `approval_waiting` notification for.  _do_advance observes a waiting
         # gate on every pass while it is parked, so this dedups to one alert
@@ -515,7 +525,11 @@ class DagScheduler:
         self._fleet_logged: set[tuple[str, str, int]] = set()
         self._service_task: asyncio.Task | None = None
         self._startup_sigs: dict[str, str] = {}
+        self._startup_owed: dict[str, datetime.datetime] = {}
+        self._startup_failed = False
         self._begin_startup(began)
+        # the workflow whose due runs a pass is starting
+        self._firing = ""
         self._next_sched_check = 0.0
         self._next_adopt = 0.0
         self._next_gc = 0.0
@@ -605,8 +619,8 @@ class DagScheduler:
         whether to spawn the async pass (scheduling due, an owned run's wake
         due, or an adoption/GC interval elapsed), never blocks the loop.
         """
-        if self._backend() is None or not self.has_dags():
-            self._startup_sigs.clear()
+        if self._backend() is None:
+            self._startup_failed = True
             return
         if self._startup_sigs:
             # drops a workflow that a reload changed, even if the next one
@@ -614,6 +628,8 @@ class DagScheduler:
             self._startup_sigs = dict(
                 self._startup_sigs.items() & self._sched_sigs().items()
             )
+        if not self.has_dags():
+            return
         if self._service_task is not None and not self._service_task.done():
             return
         now = _now()
@@ -633,7 +649,7 @@ class DagScheduler:
                 pc["nextTryAt"] <= now
                 for pc in self._pending_completions.values()
             )
-            or any(w.timestamp() <= now for w in self._next_logical.values())
+            or any(when <= now for when in self._fires(now))
         )
         if not due:
             return
@@ -692,7 +708,7 @@ class DagScheduler:
         # prune per-run advance locks the same way: advance_one setdefaults
         # an entry for every ref ever advanced here (including peer-owned
         # runs reached via an approval or a recorded completion) and
-        # nothing else removes them (only a backend swap clears the map), so
+        # nothing else removes them (only a new store clears the map), so
         # a long-lived daemon would hold one Lock per run it ever touched.
         # Owned refs stay (they are hot), and a lock is never dropped while
         # held or awaited: a waiter resumes holding the old object, so
@@ -719,8 +735,7 @@ class DagScheduler:
             candidates.append(hint)
         for pc in self._pending_completions.values():
             candidates.append(pc["nextTryAt"])
-        for when in self._next_logical.values():
-            candidates.append(when.timestamp())
+        candidates += self._fires(now)
         if self._owned:
             candidates.append(self._next_adopt)
         soonest = min(candidates)
@@ -754,10 +769,47 @@ class DagScheduler:
         """Remember when startup began, and the schedules of that time.
 
         The first schedule check uses them, so that a run that fell due in
-        between isn't lost.
+        between isn't lost, and neither is one that the previous store left
+        due. An edit of ``state:`` begins another startup, and so does each
+        new try after a store couldn't start.
         """
-        self._startup_began = began or time.monotonic()
-        self._startup_sigs = self._sched_sigs()
+        now = datetime.datetime.now(datetime.UTC)
+        # the search for missed slots starts just before the one that is due
+        owed = {
+            name: slot - datetime.timedelta(milliseconds=1)
+            for name, slot in self._next_logical.items()
+            if now - DAG_CATCHUP_LIMIT < slot <= now
+        }
+        sigs = self._sched_sigs()
+        for name, sig in self._startup_sigs.items() & sigs.items():
+            if self._seeded.get(name) != sig:
+                # it still waits for the check of the startup before
+                took = time.monotonic() - self._startup_began
+                startup = now - datetime.timedelta(seconds=took)
+                since = self._startup_owed.get(name, startup)
+                if self._startup_failed:
+                    # without a store, older ones are missed, not late
+                    since = max(since, now - DAG_CATCHUP_LIMIT)
+                owed[name] = since
+        self._startup_began: float = began or time.monotonic()
+        self._startup_sigs, self._startup_owed = sigs, owed
+        self._startup_failed = False
+
+    def _sees_every_run(self, sched: Any) -> bool:
+        """Whether this node knows which slots of a workflow have run.
+
+        With an election, another node can have led and run them. Only a
+        shared store shows that.
+        """
+        backend = self._backend()
+        return not self._cron._runs_on_one_node(sched) or (
+            backend is not None and backend.supports_shared_locking()
+        )
+
+    def _look_again(self, name: str) -> None:
+        """Have the next pass with a store search for missed runs again."""
+        self._next_logical.pop(name, None)
+        self._seeded.pop(name, None)
 
     async def _seed_dags(self, now: float) -> None:
         """Reconcile the next-fire index with the (reloaded) dag set.
@@ -770,9 +822,7 @@ class DagScheduler:
         now_dt = datetime.datetime.now(datetime.UTC)
         took = time.monotonic() - self._startup_began
         startup = now_dt - datetime.timedelta(seconds=took)
-        startup_sigs, self._startup_sigs = self._startup_sigs, {}
-        backend = self._backend()
-        shared = backend is not None and backend.supports_shared_locking()
+        startup_sigs, owed = self._startup_sigs, self._startup_owed
         live = self._dags()
         for name in list(self._seeded):
             dagcfg = live.get(name)
@@ -801,14 +851,8 @@ class DagScheduler:
             if name in self._seeded or name in self._seed_failed:
                 continue
             since = None
-            # With an election, another node can have led and run the slot.
-            # Only a shared store shows that.
-            if name in startup_sigs and (
-                shared
-                or not self._cron._elect_leader_configured
-                or sched.clusterPolicy == "EveryNode"
-            ):
-                since = startup
+            if name in startup_sigs and self._sees_every_run(sched):
+                since = owed.get(name, startup)
             try:
                 await self._seed_dag(dagcfg, now_dt, since)
             except Exception:  # noqa: BLE001 - isolate the poisoned dag
@@ -820,6 +864,8 @@ class DagScheduler:
                     "until a reload changes its schedule",
                     name,
                 )
+        if self._startup_owed is owed:  # no other startup has begun
+            self._startup_sigs = {}
 
     def _next_fire(
         self, sched: Any, after: datetime.datetime
@@ -871,22 +917,43 @@ class DagScheduler:
         except Exception:  # noqa: BLE001
             logger.exception("dag %s: catch-up seed failed", dagcfg.name)
 
+    def _starts(self, name: str) -> bool:
+        """Whether this node starts the scheduled runs of a workflow."""
+        dagcfg = self._dags().get(name)
+        return (
+            dagcfg is not None
+            and dagcfg.schedule_job is not None
+            and dagcfg.enabled
+            and name in self._seeded  # else it waits for the seed cadence
+            and self._cron._cluster_allows(dagcfg.schedule_job)
+        )
+
+    def _fires(self, now: float) -> list[float]:
+        """When to look at the schedules next.
+
+        If another node starts a run that is due, this node looks once a
+        second whether it leads by now.
+        """
+        return [
+            now + 1
+            if (when := slot.timestamp()) <= now and not self._starts(name)
+            else when
+            for name, slot in self._next_logical.items()
+        ]
+
     async def _fire_scheduled(self, now: float) -> None:
         now_dt = datetime.datetime.now(datetime.UTC)
         for name, dagcfg in list(self._dags().items()):
-            sched = dagcfg.schedule_job
-            if sched is None or not dagcfg.enabled:
+            if not self._starts(name):
                 continue
-            if name not in self._seeded:
-                continue  # not seeded yet (waits for the next seed cadence)
-            if not self._cron._cluster_allows(sched):
-                continue
+            self._firing = name
             try:
                 await self._fire_forward(dagcfg, now_dt)
             except Exception:  # noqa: BLE001 - isolate per-dag failures
                 logger.exception(
                     "dag %s: firing its scheduled runs failed", name
                 )
+        self._firing = ""
 
     async def _fire_forward(
         self, dagcfg: Any, now_dt: datetime.datetime
@@ -908,7 +975,8 @@ class DagScheduler:
             nxt = self._next_logical.get(dagcfg.name)
             if nxt is None or nxt > now_dt:
                 break
-            await self._create_run(dagcfg, nxt, "scheduled")
+            if await self._create_run(dagcfg, nxt, "scheduled") is None:
+                break  # there is no store: the run stays due
             following = self._next_fire(sched, nxt)
             if following is None:
                 # the schedule has no further occurrence (a fixed past year):
@@ -961,6 +1029,16 @@ class DagScheduler:
                 # renders now into the job's own frame (its zone, or the host
                 # clock as LOCAL_ZONE) and astimezone maps it back.
                 fired_now = now_slot.astimezone(datetime.UTC)
+        # The current slot's run hides the missed ones. For run-once, it
+        # makes up for them.
+        replay_first = sched.onMissed == "run-all" and self._sees_every_run(
+            sched
+        )
+        if replay_first:
+            try:
+                await self._catch_up(dagcfg, now_dt, current=fired_now)
+            except Exception:  # noqa: BLE001 - the current slot still runs
+                logger.exception("dag %s: catch-up failed", dagcfg.name)
         # Create then resync, like the replay loop above: a create that
         # raises (into _fire_scheduled's per-dag isolation) leaves the stale
         # index in place, so the next pass re-enters this branch and retries;
@@ -969,6 +1047,8 @@ class DagScheduler:
         # raise landed after the document was written.
         if fired_now is not None:
             await self._create_run(dagcfg, fired_now, "scheduled")
+        if self._backend() is None:
+            return  # the gap stays open
         following = self._next_fire(sched, now_dt)
         if following is None:
             # no further occurrence (a fixed past year): drop the index
@@ -976,7 +1056,7 @@ class DagScheduler:
             self._next_logical.pop(dagcfg.name, None)
         else:
             self._next_logical[dagcfg.name] = following
-        if sched.onMissed != "skip":
+        if sched.onMissed != "skip" and not replay_first:
             await self._catch_up(dagcfg, now_dt)
 
     async def _catch_up(
@@ -984,6 +1064,7 @@ class DagScheduler:
         dagcfg: Any,
         now_dt: datetime.datetime,
         since: datetime.datetime | None = None,
+        current: datetime.datetime | None = None,
     ) -> None:
         sched = dagcfg.schedule_job
         after = await self._durable_watermark(dagcfg) or since
@@ -993,6 +1074,9 @@ class DagScheduler:
         # cycle opened have advanced the document-derived watermark past the
         # still-unreplayed slots.  Mirrors Cron._missed_occurrences.
         pending = await self._pending_catchup_watermark(dagcfg.name)
+        if self._backend() is None:
+            self._look_again(dagcfg.name)
+            return
         pending_dt = _parse_iso(pending) if pending else None
         if pending_dt is not None and (after is None or pending_dt < after):
             after = pending_dt
@@ -1014,7 +1098,12 @@ class DagScheduler:
         ):
             missed.append(nxt)
             nxt = self._next_fire(sched, nxt)
+        if current in missed:
+            missed.remove(current)  # it starts as a scheduled run
+        key = (dagcfg.name, watermark)
         if not missed:
+            if key in self._replays:
+                self._replays[key][1].clear()  # nothing for another try
             if pending is not None:
                 # the open cycle was covered meanwhile (another node, or the
                 # deadline expired the slots): close it so restarts stop
@@ -1060,7 +1149,9 @@ class DagScheduler:
             # recompute covers the remainder), but a resumed cycle must
             # close its checkpoint once the targets have all landed.
             for when in targets:
-                await self._create_run(dagcfg, when, "catchup")
+                if await self._create_run(dagcfg, when, "catchup") is None:
+                    self._look_again(dagcfg.name)
+                    return
             if pending is not None:
                 await self._checkpoint_catchup(dagcfg.name, "close", watermark)
             return
@@ -1071,12 +1162,45 @@ class DagScheduler:
         # rule, cron._evaluate_catch_up): a crash/restart mid-jitter then
         # resumes from `watermark` instead of losing the owed slots to the
         # advancing run-document ledger.
-        await self._checkpoint_catchup(dagcfg.name, "open", watermark)
+        if key not in self._replays or pending != watermark:
+            # a new replay, or one whose checkpoint the store refused
+            await self._checkpoint_catchup(dagcfg.name, "open", watermark)
+        # After another gap, or until the store takes the current run, a pass
+        # finds the same runs and more. The replay under way adds them.
+        owed, found = self._replays.setdefault(key, (targets, []))
+        if owed is not targets:
+            owed += [when for when in targets if when not in owed]
+            found[:] = targets
+            return
         task = asyncio.create_task(
-            self._replay_catch_up(dagcfg, targets, offset, watermark)
+            self._replay_owed(dagcfg, owed, found, offset, watermark)
         )
         self._catchup_tasks.add(task)
         task.add_done_callback(self._catchup_tasks.discard)
+
+    async def _replay_owed(
+        self,
+        dagcfg: Any,
+        owed: list[datetime.datetime],
+        found: list[datetime.datetime],
+        offset: float,
+        watermark: str,
+    ) -> None:
+        """Replay ``owed``, which a later gap can add to (:meth:`_catch_up`).
+
+        If that fails after a later gap, what the last search has ``found``
+        gets another try after the same offset. It leaves out what
+        ``startingDeadlineSeconds`` or the cap rules out by then. The next
+        gap or a restart resumes what is still owed after that.
+        """
+        try:
+            while owed:
+                found.clear()
+                await self._replay_catch_up(dagcfg, owed, offset, watermark)
+                if owed:  # the replay failed
+                    owed[:] = found
+        finally:
+            self._replays.pop((dagcfg.name, watermark), None)
 
     async def _replay_catch_up(
         self,
@@ -1103,7 +1227,7 @@ class DagScheduler:
         closed only after the last ``_create_run`` lands; every early return
         leaves it open on purpose, so a restart (or the new owner, or a
         re-enable) resumes the still-owed slots instead of losing them.
-        (A backend swap cancels this task outright, see :meth:`forget`.)
+        (A move of the store cancels this task outright, see :meth:`forget`.)
         """
         try:
             if offset > 0:
@@ -1149,8 +1273,14 @@ class DagScheduler:
                 # slots ride the open checkpoint to the next boot
                 if self._cron._stop_event.is_set():
                     return
-                await self._create_run(current, when, "catchup")
-            await self._checkpoint_catchup(dagcfg.name, "close", watermark)
+                if await self._create_run(current, when, "catchup") is None:
+                    self._look_again(dagcfg.name)  # at the open checkpoint
+                    return
+                if when is targets[-1]:  # the list can grow (_catch_up)
+                    await self._checkpoint_catchup(
+                        dagcfg.name, "close", watermark
+                    )
+            targets.clear()  # none is owed any more
         except Exception:  # noqa: BLE001 - per-dag isolation, like the seed
             logger.exception(
                 "dag %s: deferred catch-up replay failed", dagcfg.name
@@ -1459,6 +1589,10 @@ class DagScheduler:
     async def _renew(self, ref: RunRef) -> None:
         """Renew ``ref``'s advance lease, or let the run go if it's lost."""
         backend = self._backend()
+        if backend is None and ref in self._launched:
+            # An edit's backend couldn't start. The previous one keeps the
+            # runs with a task here. Other nodes can take the others.
+            backend = self._cron._job_api_backend
         lease = self._owned.get(ref)
         if backend is None or lease is None:
             return
@@ -1796,6 +1930,13 @@ class DagScheduler:
             return
         try:
             await self._do_advance(dagcfg, ref)
+        except asyncio.CancelledError:
+            # The store moves, or the daemon stops.  If this daemon returns
+            # to the store, a later pass releases the claims without a key
+            # (_repair_lost_claims).
+            for key in list(self._launched.get(ref, ())):
+                self._settle_launch(ref, *key, unless_started=True)
+            raise
         except Exception:  # noqa: BLE001 - never kill the loop
             logger.exception("dag run %s/%s: advance failed", ref[0], ref[1])
             # a due wake left in place would retry instantly every
@@ -1803,9 +1944,14 @@ class DagScheduler:
             self._retry_advance(ref)
 
     def _retry_advance(self, ref: RunRef) -> None:
-        """Advance a run again after a delay, if it is still ours."""
+        """Advance a run again after a delay, if it is still ours.
+
+        Without a store, it goes on as soon as there is one.
+        """
         if ref in self._owned:
-            self._wake[ref] = _now() + ADVANCE_RETRY_DELAY
+            self._wake[ref] = _now()
+            if self._backend() is not None:
+                self._wake[ref] += ADVANCE_RETRY_DELAY
             self._wake_loop()  # it can sleep for longer
 
     async def _lease_usable(self, ref: RunRef, lease: Lease) -> bool:
@@ -1821,15 +1967,15 @@ class DagScheduler:
         advance (renewing an expired lease nobody took over is still allowed,
         so the renew loop recovers).
         """
+        backend = self._backend()
+        if backend is None:
+            return False
         left = lease.expires_at - _now()
         if left > 0:
             # With less, a renewal has failed or is very slow. The advance
             # can outlast the lease, or a peer whose clock is ahead can have
             # taken it over.
             return left > DAG_LEASE_TTL / 3
-        backend = self._backend()
-        if backend is None:
-            return False
         try:
             observed = await asyncio.wait_for(
                 backend.read_lease(self._lease_name(ref)),
@@ -2070,14 +2216,17 @@ class DagScheduler:
         # the next ones can launch too.
         self._finishing = not self._cron.running_jobs
 
-    def _register_launches(self, ref: RunRef, launches: list[Any]) -> None:
+    def _register_launches(
+        self, ref: RunRef, launches: list[Any], started: bool = False
+    ) -> None:
         if not launches:
             return
         keys = self._launched.get(ref)
         if keys is None:
-            keys = self._launched[ref] = set()
+            keys = self._launched[ref] = {}
         keys.update(
-            (li.taskkey, li.attempt, li.poke_number) for li in launches
+            ((li.taskkey, li.attempt, li.poke_number), started)
+            for li in launches
         )
 
     def _settle_launch(
@@ -2086,12 +2235,23 @@ class DagScheduler:
         taskkey: Any,
         attempt: int | None,
         poke: int | None,
+        unless_started: bool = False,
     ) -> None:
-        """Drop one launch's registry key once its completion is settled."""
+        """Drop one launch's registry key once its completion is settled.
+
+        ``unless_started`` keeps the key of an instance that has started.
+        """
         keys = self._launched.get(ref)
         if keys is None:
             return
-        keys.discard((taskkey, int(attempt or 0), int(poke or 0)))
+        key = (taskkey, int(attempt or 0), int(poke or 0))
+        started = keys.get(key)
+        if started and unless_started:
+            return
+        if not started and self._backend() is None:
+            keys[key] = None  # the next pass with a store releases the claim
+            return
+        keys.pop(key, None)
         if not keys:
             del self._launched[ref]
 
@@ -2115,9 +2275,13 @@ class DagScheduler:
         it left RUNNING under our token is a launch whose result was
         dropped, not a lost claim, and :meth:`_repair_lost_claims` must
         not release it to run again.  The key goes with the run
-        (:meth:`_prune_launched`).
+        (:meth:`_prune_launched`).  A task that never started loses its key.
         """
-        self._pending_completions.pop((ref, taskkey), None)
+        pc = self._pending_completions.pop((ref, taskkey), None)
+        if pc is not None:
+            self._settle_launch(
+                ref, taskkey, pc["attempt"], pc["poke"], unless_started=True
+            )
 
     def _prune_launched(self, name: str, finished: set[str]) -> None:
         """Forget the launch registry of every run of ``name`` the store
@@ -2131,22 +2295,24 @@ class DagScheduler:
     async def _repair_lost_claims(
         self, spec: DagSpec, ref: RunRef, body: dict[str, Any], proc: str
     ) -> bool:
-        """Release own-token RUNNING entries with no launch registry key.
+        """Release own-token RUNNING entries that won't start here.
 
         Only a claim RMW built here writes our token and every intent it
-        returns is registered before launch, so such an entry is a claim
-        whose result was lost (see ``dag.release_lost_claims``).  Returns
-        True while a release is still owed: a failed release RMW must not
-        abort the pass, or this pass's registered claims would never launch.
+        returns is registered before launch, so an entry with no launch
+        registry key is a claim whose result was lost (see
+        ``dag.release_lost_claims``).  ``None`` marks a claim that had no
+        store for its release.  Returns True while a release is still owed: a
+        failed release RMW must not abort the pass, or this pass's registered
+        claims would never launch.
         """
-        launched = self._launched.get(ref) or ()
+        launched = self._launched.get(ref) or {}
         lost: list[tuple[str, str, int, int]] = []
         for taskkey, entry in body.get("tasks", {}).items():
             if entry.get("state") != dag.RUNNING or entry.get("proc") != proc:
                 continue
             attempt = int(entry.get("attempt", 0))
             poke = int(entry.get("pokeCount", 0))
-            if (taskkey, attempt, poke) not in launched:
+            if launched.get((taskkey, attempt, poke)) is None:
                 lost.append((taskkey, proc, attempt, poke))
         if not lost:
             return False
@@ -2171,7 +2337,7 @@ class DagScheduler:
                 ", ".join(released),
             )
             self._advance_again.add(ref)
-        return False
+        return released is None  # there is no store
 
     async def _read_expansions(
         self, dagcfg: Any, ref: RunRef, run_id: str, body: dict[str, Any]
@@ -2687,9 +2853,8 @@ class DagScheduler:
                 await self._cron._pools.finish(
                     pool_ticket, "queued", "launch interrupted"
                 )
-                self._settle_launch(
-                    ref, taskkey, intent.attempt, intent.poke_number
-                )
+            else:
+                self._register_launches(ref, [intent], started=True)
             if token is not None and self._cron._job_api is not None:
                 await self._cron._job_api.finish_run(token)
             raise
@@ -2713,6 +2878,9 @@ class DagScheduler:
             )
             return None
         self._cron._add_running_instance(running)
+        self._register_launches(
+            ref, [intent], started=not running.start_failed
+        )
         pid = running.proc.pid if running.proc is not None else None
         # the pid is not stamped here: the caller collects every launched
         # (taskkey, proc, pid, attempt) and stamps the whole batch in one
@@ -2769,6 +2937,7 @@ class DagScheduler:
             dag.ENV_DAG_XCOM_SCOPE: scope,
         }
         dag_env.update(run_params.environment(params))
+        await self._cron._job_api_ready.wait()
         api = self._cron._job_api
         if api is None or api.base_url is None:
             return None, dag_env
@@ -2787,6 +2956,10 @@ class DagScheduler:
             )
         finally:
             self._reading_secrets.discard(ref)
+        await self._cron._job_api_ready.wait()
+        api = self._cron._job_api  # an edit can end or replace it meanwhile
+        if api is None or api.base_url is None:
+            return None, dag_env
         ctx = RunContext(
             token=os.urandom(32).hex(),
             run_id=os.urandom(16).hex(),
@@ -2957,9 +3130,9 @@ class DagScheduler:
         if not marks:
             return  # every entry was a removed task: nothing to record/advance
         if self._backend() is None:
-            # no store to record into (a state rebuild mid-restart): queue
-            # the batch for retry instead of settling it against nothing,
-            # which would drop it and its launch keys
+            # no store to record into (an edit's backend couldn't start):
+            # queue the batch for retry instead of settling it against
+            # nothing, which would drop it and its launch keys
             self._requeue_entries(ref, live)
             return
         transform = self._wrap(dag.mark_tasks_finished(marks, _now()))
@@ -3144,9 +3317,9 @@ class DagScheduler:
         pokes apart).  A settled entry (applied or fenced out as stale) pops
         the queue entry; another failure re-queues it with a bounded backoff.
         """
-        if self._backend() is None:
-            return  # nothing to record into yet; the queue keeps its entries
         for key in list(self._pending_completions):
+            if self._backend() is None:
+                return  # nothing to record into; the queue keeps its entries
             pc = self._pending_completions.get(key)
             if pc is None or pc["nextTryAt"] > now:
                 continue
@@ -3187,6 +3360,22 @@ class DagScheduler:
         """
         backend = self._backend()
         if backend is None or not self.has_dags():
+            return
+        if self._service_task is not None or self._adopted:
+            # An edit kept the store, and this node still has its runs. The
+            # next pass takes back those that it let go without a backend,
+            # and those whose lease ran out meanwhile, unless another node
+            # has them. A run with a task here can't wait for that. Its old
+            # lease is renewed at once, like one that is about to run out.
+            for ref, lease in sorted(
+                self._owned.items(), key=lambda item: item[1].expires_at
+            ):
+                left = lease.expires_at - _now()
+                if left <= 0 and ref not in self._launched:
+                    self._drop_owned(ref)
+                elif left < DAG_LEASE_TTL / 2:
+                    self._cron._track_state_write(self._renew(ref))
+            self._next_sched_check = self._next_adopt = 0.0
             return
         adopted: list[RunRef] = []
         # A run that waits for a secret file holds up only runs after it.
@@ -4898,27 +5087,22 @@ class DagScheduler:
         for ref in list(self._owned):
             await self._release(ref)
 
-    def forget(self, same_store: bool = False) -> None:
-        """Drop all in-memory run ownership after a backend swap.
+    def forget(self) -> None:
+        """Drop all in-memory run ownership when the daemon leaves a store.
 
         The old store's advance leases lapse by TTL (their renewers are
         cancelled here, since renewing them against a dead store is pointless);
-        the new store's active runs are re-adopted from scratch by
-        :meth:`reconcile_on_boot`, which reruns because the backend swap
-        cleared ``_state_rehydrated``.  No store ops here; the old backend is
-        already stopped.
-
-        ``same_store``: the replacement backend serves the same documents
-        (a ``state`` edit that keeps the store identity), so queued
-        completions still apply and are held for the next flush.  On a
-        move they are dropped, but never settled: their launch keys stay,
-        so a still-RUNNING entry of ours is not read as a lost claim.
+        the new store's active runs are adopted from scratch by
+        :meth:`reconcile_on_boot`.  No store ops here.
         """
         for refresh in self._summaries_inflight.values():
             refresh.cancel()
         self._summaries_inflight.clear()
         if self._service_task is not None and not self._service_task.done():
             self._service_task.cancel()
+            # it can have started this workflow's due run
+            self._next_logical.pop(self._firing, None)
+            self._firing = ""
         self._service_task = None
         # a deferred catch-up replay sleeping out its jitter targeted the
         # old store; the new store's own seed pass owes it nothing.
@@ -4926,6 +5110,7 @@ class DagScheduler:
             if not task.done():
                 task.cancel()
         self._catchup_tasks.clear()
+        self._replays.clear()
         for renewer in list(self._renewers.values()):
             if not renewer.done():
                 renewer.cancel()
@@ -4935,19 +5120,18 @@ class DagScheduler:
         self._empty_expansions.clear()
         self._advance_pending.clear()
         self._locks.clear()
+        self._begin_startup()
         self._next_logical.clear()
         self._seeded.clear()
         self._seed_failed.clear()
-        self._begin_startup()
         # The launch registry is per process and survives the swap: a
         # subprocess that ran here stays ours on the new store, and an
         # entry it left RUNNING must never be released as a lost claim
-        # and run twice.  Queued completions are kept for the same store
-        # (they apply to the same documents) and dropped, keys intact,
-        # for a different one, whose runs are reconciled from scratch.
-        if not same_store:
-            self._pending_completions.clear()
-            self._completion_buffer.clear()
+        # and run twice.  Queued completions belong to the old store's runs
+        # and are dropped.
+        for ref, taskkey in list(self._pending_completions):
+            self._drop_completion(ref, taskkey)
+        self._completion_buffer.clear()
         # Run keys are deterministic (dag name + logical date), so the new
         # store's runs collide with whatever the old store left cached here.
         # _dag_summary_cache is the load-bearing one: _dag_run_rollup skips

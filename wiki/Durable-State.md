@@ -1038,9 +1038,9 @@ archived output) has a literal price. `state.maxOpsPerSecond` puts a token
 bucket over **every backend operation except those on leases and boot
 markers** (burst = one second's tokens). Operations past the rate wait. Most of
 them have a time limit, so a cap that is too low loses some, as described later
-in this section. Except after a restart, for retries, and while jobs enter a
-pool, the delay is invisible to job scheduling: writes are already background
-tasks, and bounded reads still honor their timeout.
+in this section. Except after a restart or an edit of `state:`, for retries, and
+while jobs enter a pool, the delay is invisible to job scheduling: writes are
+already background tasks, and bounded reads still honor their timeout.
 [Workflow](Orchestration-and-DAGs) scheduling waits for its store operations.
 The throttling is observable as `cronstable_state_throttled_ops_total` /
 `cronstable_state_throttle_wait_seconds_total`.
@@ -1116,12 +1116,15 @@ A low cap also delays scheduled workflow runs. A node's workflow service
 pass waits for its store operations, including the retention pass, and the
 node creates no scheduled run while a pass is in flight. At
 `maxOpsPerSecond: 1`, a retention pass takes about 2 seconds for each run it
-deletes, at two rate-limited operations for each run. A fire that a pass
-delays by 10 seconds or more resumes at the current slot: the daemon logs
-`its next fire fell <N>s behind`, creates the run only if the current time
-still matches the schedule, and leaves the slots in between to the
-workflow's [`onMissed`](#missed-run-catch-up) policy, which skips them by
-default.
+deletes, at two rate-limited operations for each run. If you raise the cap
+during a pass, the new cap applies to the rest of that pass. An edit of
+`state:` delays the scheduled runs of workflows and jobs, because the daemon
+first reads the records of each job, with two or three rate-limited operations
+for each job. A workflow's fire that is delayed by 10 seconds or more resumes
+at the current slot: the daemon logs `its next fire fell <N>s behind`, creates
+the run only if the current time still matches the schedule, and leaves the
+slots in between to the workflow's [`onMissed`](#missed-run-catch-up) policy,
+which skips them by default.
 
 ## Job-facing state
 
@@ -1162,13 +1165,18 @@ injecting nothing and running no endpoint.
 
 An edit of `state:` that keeps the store (the same `path` and `deploymentId`)
 doesn't interrupt running jobs: their commands, secrets, and locks keep
-working. To replace the certificate, see
+working. Workflow runs continue, and those that fall due meanwhile start as soon
+as the edit is applied. If that takes 10 seconds or more, see
+[Rate limiting](#rate-limiting-maxopspersecond). To replace the certificate, see
 [Certificate rotation](Listener-TLS#certificate-rotation). If the edit changes
 `jobApi.listen` or sets `jobApi.enabled: false`, the jobs that started earlier
 lose their access, and the daemon holds their locks until their runs end. An
 edit that changes the store or removes `state:` also ends the access of running
 jobs. Their locks stay in the previous store and expire there, so another job
-can take the same lock while the first one still runs.
+can take the same lock while the first one still runs. Workflow runs in
+progress stay in the previous store, too, and don't continue in the new one. If
+the new store is available, a workflow run that is due at the moment of the edit
+starts there, unless this node or another one might already have started it.
 
 A [workflow](Orchestration-and-DAGs) task also sees the `CRONSTABLE_DAG_*`
 variables that identify its run, and one `CRONSTABLE_PARAM_<NAME>` variable

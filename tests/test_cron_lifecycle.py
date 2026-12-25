@@ -6634,6 +6634,10 @@ async def test_lifecycle_start_job_api_swallows_start_failure(
         await cron._start_job_api(_lifecycle_state_config(tmp_path))
     assert cron._job_api is None
     assert any("job API failed to start" in r.message for r in caplog.records)
+    # launches go on without it
+    [job] = cron.cron_jobs.values()
+    launch = cron._prepare_job_api_run(job, None)
+    assert await asyncio.wait_for(launch, 5) == (None, {})
 
 
 async def test_lifecycle_stop_job_api_noop_when_absent():

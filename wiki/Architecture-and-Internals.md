@@ -335,9 +335,11 @@ backend's `reboot_ran` path.
 When `_stop_event` is set the `while` loop exits and `Cron.run` logs
 `"Shutting down (after currently running jobs finish)..."`, then:
 
-1. Lifts the limit of `state.maxOpsPerSecond` (`_lift_rate_limits`), writes the
-   records of runs in progress and of waiting retries again that the state store
-   refused (`_repeat_refused_records`), and cancels pending retries
+1. Goes back to the previous state backend if the one of an edit couldn't start,
+   lifts the limit of `state.maxOpsPerSecond` (`_lift_rate_limits`), writes the
+   records of pauses, of runs in progress, and of waiting retries again that the
+   state store refused (`_replay_pending_pause_writes`,
+   `_repeat_refused_records`), and cancels pending retries
    (`_stop_retries`). Without a state backend, it calls
    `cancel_job_retries(name)` for every entry of `self.retry_state`. With
    one, it cancels only the timer tasks. Either way, a retry whose process is

@@ -4663,6 +4663,23 @@ async def test_pause_whose_durable_append_fails_is_not_reverted(stateful_cron):
     assert cron._pause_pending_writes == {}
 
 
+async def test_a_held_pause_does_not_undo_a_later_resume(stateful_cron):
+    # Another node resumes the job while this one has no store.
+    cron = await stateful_cron(_PAUSE_JOB)
+    backend, cron.state_backend = cron.state_backend, None
+    await cron.pause_job_by_name("p", duration=3600)
+    later = _now_utc() + datetime.timedelta(seconds=1)
+    await backend.append_record(
+        "paused/p", {**_peer_resume_record(), "at": later.isoformat()}
+    )
+    cron.state_backend = backend
+    cron._pause_periodic()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "paused/p"))["kind"] == "resumed"
+    await cron._refresh_pauses_from_store()
+    assert cron._pause_active("p") is None
+
+
 async def test_buffered_pause_does_not_outlive_a_resume_taken_stateless(
     tmp_path, stateful_cron
 ):

@@ -1301,10 +1301,10 @@ async def test_a_store_that_moves_ends_the_access_of_running_jobs(
     assert await first.read_lease("lock/global/m#0") is not None
 
 
-async def test_a_stop_without_a_backend_releases_the_locks(
-    tmp_path, monkeypatch
-):
-    # as after an edit of `state:` whose backend couldn't start
+async def test_a_stop_saves_what_an_edit_left(tmp_path, monkeypatch):
+    # An edit's backend couldn't start. The previous one takes the record of a
+    # job that ends during the stop and, at the second try, that of a pause.
+    # The locks and leases end.
     path = tmp_path / "c.yaml"
     path.write_text(
         _ONE_JOB.format(path=tmp_path / "state").replace(
@@ -1318,16 +1318,45 @@ async def test_a_stop_without_a_backend_releases_the_locks(
         job = cron.cron_jobs["j"]
         _, env = await cron._prepare_job_api_run(job, None)
         await _post(env, "/v1/lock/acquire", **_LOCK)
+        renewer = asyncio.create_task(asyncio.sleep(3600))
+        monkeypatch.setattr(cronstable.cron, "make_state_backend", _refuse)
         backend, cron.state_backend = cron.state_backend, None
+        await cron.pause_job_by_name("j")
+        lease = await backend.acquire_lease("dagadvance/d/r", "h", 60)
+        cron._dag._owned["d", "r"] = lease
+        cron._dag._renewers["d", "r"] = renewer
         lifted = asyncio.Event()
         monkeypatch.setattr(backend, "lift_rate_limit", lifted.set)
+        append, refusals = backend.append_record, [OSError("read-only")]
+
+        async def refuse_a_pause(stream, *args, **kwargs):
+            if stream == "paused/j" and refusals:
+                raise refusals.pop()
+            return await append(stream, *args, **kwargs)
+
+        monkeypatch.setattr(backend, "append_record", refuse_a_pause)
+
+        async def drain(drain=cron._drain_completions):
+            await _wait_until(lambda: "j" in cron._pause_pending_writes)
+            now = datetime.datetime.now(datetime.UTC)
+            cron._record_run(
+                "j",
+                JobRunInfo("success", 0, now, now, None, JobOutputStream()),
+            )
+            await drain()
+
+        monkeypatch.setattr(cron, "_drain_completions", drain)
     finally:
         cron.signal_shutdown()
         await asyncio.wait_for(task, 30)
     # maxOpsPerSecond doesn't hold up the last commands of the jobs
     assert lifted.is_set()
     assert cron._job_api is None
-    assert await backend.read_lease("lock/global/m#0") is None
+    for stream in ("runs/j", "paused/j"):
+        assert len(await backend.list_records(stream)) == 1
+    for name in ("lock/global/m#0", "dagadvance/d/r"):
+        assert await backend.read_lease(name) is None
+    assert renewer.cancelled()
 
 
 @pytest.mark.parametrize("peer", [False, True])

@@ -257,6 +257,16 @@
   end. An edit that changes the store (`path` or `deploymentId`) or removes
   `state:` also ends their access, and other jobs can take their locks. A
   command that waits for a lock then fails with exit code `1`.
+- An edit of `state:` that keeps the store leaves workflows alone: a run that
+  is starting several tasks starts all of them, and a run that falls due
+  meanwhile starts once the edit is applied. If the edit changes the store, a
+  run that is due at that moment starts in the new store, unless a node might
+  already have started it. When you undo that edit, a run in the old store
+  starts the rest of its tasks.
+- After the computer slept, a workflow with `onMissed: run-all` catches up on
+  the missed runs even if the computer wakes in the minute of a scheduled run.
+- When another node takes over the leadership, the main loop of the former
+  leader stays idle, even while scheduled workflow runs are due.
 - A job keeps its lock, and a node keeps its workflow runs, when the state
   store fails to write a renewal, because cronstable tries again. As long as
   the store stays the same, the other jobs of the same daemon can't take the
@@ -264,6 +274,12 @@
 - If a node couldn't renew its lease on a workflow run for a while, it waits
   for a renewal before it starts the next task. Nodes whose clocks differ by a
   few seconds then don't both start that task.
+- If the state store can't be opened after an edit of `state:`, a node keeps
+  the cluster-wide slots of its running jobs and the workflow runs with a task
+  in progress, so no other node starts them a second time. Another node can
+  take over its other workflow runs.
+- When cronstable stops, it tries again to record a pause or resume that the
+  state store couldn't record. The pause or resume then survives the restart.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities
