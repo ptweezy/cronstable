@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,7 +36,12 @@ from aiohttp import web
 from cronstable import _json, jobstate, netutil, tlsutil
 from cronstable.config import ConfigError, _is_wildcard_host, _resolve_secret
 from cronstable.jobstate import GLOBAL_SCOPE, JobStateError
-from cronstable.state import Lease, StateBackend, _DocumentUnreadable
+from cronstable.state import (
+    Lease,
+    RenewalPace,
+    StateBackend,
+    _DocumentUnreadable,
+)
 
 logger = logging.getLogger("cronstable.jobapi")
 
@@ -245,10 +251,10 @@ class JobLockManager:
     warned but its job keeps running -- the fence token in the acquire reply
     is there for a job that needs true fencing).
 
-    Each hold takes a *unique* lease holder string, so two runs on the *same*
-    daemon contending for one mutex exclude each other exactly as two nodes
-    do: the second's acquire sees the slot held by a different holder and is
-    denied, rather than silently renewing the first's lease.
+    Each hold takes a *unique* lease holder string, so an acquire never renews
+    the lease of another hold. Two runs on the *same* daemon exclude each other
+    even after a lease lapsed, because :meth:`acquire` skips the leases of this
+    daemon's holds.
     """
 
     def __init__(
@@ -318,7 +324,6 @@ class JobLockManager:
         if not math.isfinite(block_seconds):
             raise JobStateError("blockSeconds must be a finite number")
         hold_token = os.urandom(16).hex()
-        holder = "{}#{}".format(self._base_holder, hold_token)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, block_seconds) if wait else None
         while True:
@@ -326,8 +331,14 @@ class JobLockManager:
             backend = self._backend_getter()
             if backend is None:
                 raise JobStateError("state backend is unavailable", status=503)
+            # A run of this daemon stays in, even if its lease lapsed while
+            # the computer slept or the store hung.
+            ours = {hold.lease_name for hold in self._holds.values()}
             for slot in range(permits):
                 lease_name = self._slot_lease_name(scope, name, slot)
+                if lease_name in ours:
+                    continue
+                holder = "{}#{}".format(self._base_holder, hold_token)
                 try:
                     lease = await asyncio.wait_for(
                         backend.acquire_lease(lease_name, holder, ttl),
@@ -337,6 +348,15 @@ class JobLockManager:
                     # unknown, not denied: skip this slot for now (a later
                     # pass, or the TTL, sorts out an acquire that did land).
                     lease = None
+                for hold in self._holds.values():
+                    if lease is not None and hold.lease_name == lease_name:
+                        # Another run got in first. One of the two leases had
+                        # lapsed before the store granted the other. That run
+                        # gets the newer one, and this run a new token.
+                        if lease.fence > hold.lease.fence:
+                            hold.lease, hold.lost = lease, False
+                        lease = None
+                        hold_token = os.urandom(16).hex()
                 if lease is not None:
                     if not self._is_run_live(run_token):
                         # the run ended while we were blocked here: do NOT
@@ -405,42 +425,58 @@ class JobLockManager:
         }
 
     async def _renew_loop(self, hold_token: str) -> None:
-        # renew on THIS hold's TTL (a per-acquire --ttl may be shorter than the
-        # manager default); a third of it leaves headroom for renew latency.
         hold = self._holds.get(hold_token)
-        ttl = hold.ttl if hold is not None else self._ttl
-        period = max(1.0, ttl / 3)
-        while True:
-            await asyncio.sleep(period)
+        pace = RenewalPace()
+        while hold is not None:
+            # renew on THIS hold's TTL (a per-acquire --ttl may be shorter than
+            # the manager default)
+            await pace.wait(hold.lease, hold.ttl)
             hold = self._holds.get(hold_token)
             backend = self._backend_getter()
             if hold is None or backend is None:
                 return
+            lease = hold.lease
             try:
                 renewed = await asyncio.wait_for(
-                    backend.renew_lease(hold.lease, hold.ttl),
+                    backend.renew_lease(lease, hold.ttl),
                     timeout=STATE_OP_TIMEOUT,
                 )
             except TimeoutError:
-                continue  # unknown: try again next period
+                continue  # unknown: try again
             except Exception:  # noqa: BLE001 - renewal is best-effort
                 continue
+            if hold.lease is not lease:
+                continue  # acquire() has brought a newer one meanwhile
             if renewed is not None:
-                hold.lease = renewed
+                hold.lease, hold.lost = renewed, False
                 continue
-            # renew positively refused: the lease was taken over (our hold
-            # lapsed and a peer grabbed it).  Stop renewing but leave the hold
-            # recorded and flag it lost -- the job believes it still holds the
-            # lock, which is the documented at-least-once overlap.
+            # The store also refuses when it can't read or write the lease.
+            try:
+                seen = await asyncio.wait_for(
+                    backend.read_lease(hold.lease.name),
+                    timeout=STATE_OP_TIMEOUT,
+                )
+            except Exception:  # noqa: BLE001 - unknown: try again
+                continue
+            if seen is None:
+                # unreadable, or free again after a peer's turn. That begins
+                # after our lease expires, unless the peer's clock is ahead.
+                lost = hold.lease.expires_at <= time.time()
+            else:
+                lost = seen.holder != hold.lease.holder
+            if not lost or hold.lost or hold.lease is not lease:
+                continue
+            # Leave the hold recorded and flag it lost -- the job believes it
+            # still holds the lock, which is the documented at-least-once
+            # overlap. Go on trying: an unreadable lease can still be ours.
             hold.lost = True
             logger.warning(
-                "job lock %s (%s slot %d) was taken over after its lease "
-                "lapsed; the job still believes it holds it (at-least-once)",
+                "job lock %s (%s slot %d) lapsed, so another job may have it; "
+                "the job still believes it holds it (at-least-once)",
                 hold.name,
                 hold.scope,
                 hold.slot,
             )
-            return
 
     async def release(self, run_token: str, hold_token: str) -> bool:
         """Release a hold this run owns; return whether it was held."""

@@ -16,6 +16,7 @@ import shutil
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -30,6 +31,7 @@ from cronstable.state import (
     RECORDS_DIR,
     FilesystemStateBackend,
     Lease,
+    RenewalPace,
     _fs_safe,
     _record_epoch,
     _unescape_mount,
@@ -940,6 +942,35 @@ async def test_lease_release_only_by_current_holder(fs_backend, monkeypatch):
     await backend.release_lease(a)
     still = await backend.read_lease("L")
     assert still is not None and still.holder == "B"
+
+
+async def test_failed_renewals_come_closer_together_around_the_expiry(
+    monkeypatch,
+):
+    now, tries = [0.0], []
+
+    async def sleep(delay):
+        now[0] += delay
+        tries.append(now[0])
+
+    clock = types.SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: now[0]
+    )
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(state, "time", clock)
+    lease = Lease(name="L", holder="A", fence=1, expires_at=30.0)
+    pace = RenewalPace()
+    while now[0] < 60:
+        await pace.wait(lease, 30.0)
+    # before a failure, and long after the expiry, each third of the TTL
+    assert tries[0] == tries[-1] - tries[-2] == 10
+    assert any(29 <= at < 30 for at in tries)
+    assert sum(30 <= at < 33 for at in tries) > 1
+    # a slow store isn't asked more often than it can answer
+    for took, delay in ((4, 4), (40, 10)):
+        lease.expires_at = now[0] = now[0] + took
+        await pace.wait(lease, 30.0)
+        assert now[0] == lease.expires_at + delay
 
 
 async def test_renew_missing_lease_returns_none(fs_backend):

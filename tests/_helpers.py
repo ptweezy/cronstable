@@ -21,12 +21,13 @@ import os
 import socket
 import socketserver
 import time
+import types
 import zlib
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from cronstable import cronexpr
+from cronstable import cronexpr, state
 from cronstable.config import parse_config_string
 from cronstable.state import FilesystemStateBackend
 
@@ -287,12 +288,24 @@ async def _wait_until(
 def _instant_sleep(monkeypatch):
     # canonical: identical copies in tests/test_state_dag_run.py and
     # tests/test_state_job_api.py; collapse every awaited delay to a yield.
-    real_sleep = asyncio.sleep
+    # Returns the list of delays.
+    real_sleep, delays = asyncio.sleep, []
 
-    async def fast(_delay):
+    async def fast(delay):
+        delays.append(delay)
         await real_sleep(0)
 
     monkeypatch.setattr(asyncio, "sleep", fast)
+    return delays
+
+
+def _slow_first_renewal(monkeypatch):
+    # RenewalPace sees the first try to renew a lease take ten seconds.
+    ticks = iter([0, 0, 0])
+    clock = types.SimpleNamespace(
+        time=time.time, monotonic=lambda: next(ticks, 10)
+    )
+    monkeypatch.setattr(state, "time", clock)
 
 
 # --- state-store record plumbing ----------------------------------------

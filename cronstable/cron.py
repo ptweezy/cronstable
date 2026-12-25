@@ -169,6 +169,7 @@ from cronstable.state import (
     REBOOT_STREAM_PREFIX,
     RETRY_STREAM_PREFIX,
     Lease,
+    RenewalPace,
     StateBackend,
     _DocumentUnreadable,
     make_state_backend,
@@ -2680,7 +2681,7 @@ class Cron:
         self._wait_for_running_jobs_task: asyncio.Task | None = None
         # Every wake source for the run loop's sleep feeds this one
         # event: a shutdown (_stop_event mirrors its own set into it), the
-        # start of the DAG scheduler (DagScheduler._wake_loop), and
+        # DAG scheduler (DagScheduler._wake_loop), and
         # a reload request (signal_reload: SIGHUP, or the Windows
         # service's PARAMCHANGE), which wakes the sleep so the reload
         # happens now rather than at the next housekeeping minute; the
@@ -3272,8 +3273,8 @@ class Cron:
         sleep (tests set ``_stop_event`` directly, and it mirrors itself
         into the wake event), and a reload request
         (:meth:`signal_reload`) wakes it too, so the reload happens now
-        rather than up to a housekeeping minute later.  The start of the
-        DAG scheduler wakes it as well.  This runs on every pass of the
+        rather than up to a housekeeping minute later.  The DAG
+        scheduler wakes it as well.  This runs on every pass of the
         loop, idle ones included, so it stays a single Event.wait: racing
         a waiter task per source doubled the cost of an idle pass.
         """
@@ -13443,18 +13444,19 @@ class Cron:
         single blip self-heals).
         """
         me = asyncio.current_task()
-        while True:
+        pace = RenewalPace()
+        while (lease := self._slot_leases.get(name)) is not None:
             # per period: a state-section reload changes _slot_ttl under
             # a kept renewer.
-            await asyncio.sleep(max(1.0, self._slot_ttl / 3))
+            await pace.wait(lease, self._slot_ttl)
             lease = self._slot_leases.get(name)
             if lease is None:
                 return
-            backend = self.state_backend
+            # If an edit's backend couldn't start, the previous one goes on.
+            backend = self.state_backend or self._job_api_backend
             if backend is None:
-                # an edit's backend couldn't start; the lease is still ours,
-                # so wait (the finish path retires a renewer whose store
-                # never returns).
+                # the lease is still ours, so wait (the finish path retires
+                # a renewer whose store never returns).
                 continue
             try:
                 recs = await asyncio.wait_for(
@@ -13591,7 +13593,7 @@ class Cron:
                 self._track_state_write(self._release_phantom_slot(name))
 
     async def _release_slot_lease(self, name: str, lease: Lease) -> None:
-        backend = self.state_backend
+        backend = self.state_backend or self._job_api_backend
         if backend is None:
             return
         # Serialized under the per-job slot mutex: a same-holder

@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import time
 
 import pytest
 
@@ -11,6 +12,7 @@ from tests._cron_helpers import (
     fixed_current_time,  # noqa: F401
 )
 from tests._helpers import (
+    _slow_first_renewal,
     _state_cfg,
     start_state,
 )
@@ -894,9 +896,18 @@ async def test_slotlease_slot_renewer_list_error_then_taken_over(monkeypatch):
 async def test_slotlease_slot_renewer_renew_timeout_then_error_then_taken_over(
     monkeypatch,
 ):
-    monkeypatch.setattr(asyncio, "sleep", _slotlease_fast_sleep)
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+        await _slotlease_fast_sleep()
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    _slow_first_renewal(monkeypatch)
     cron = cronstable.cron.Cron(None, config_yaml=_SLOTLEASE_CLUSTER_FORBID)
-    mine = _slotlease_lease(holder=cron._slot_holder(), fence=5)
+    mine = _slotlease_lease(
+        holder=cron._slot_holder(), fence=5, expires_at=time.time() + 15
+    )
     cron._slot_leases["s"] = mine
     backend = _SlotleaseRenewBackend(
         cron,
@@ -911,6 +922,9 @@ async def test_slotlease_slot_renewer_renew_timeout_then_error_then_taken_over(
     cron._slot_renewers["s"] = task
     await asyncio.wait_for(task, timeout=5)
     assert "s" not in cron._slot_leases
+    # After a failure, the next try comes before the lease expires, but a slow
+    # try slows it down.
+    assert max(delays[0], delays[2]) <= 7.5 < delays[1] == 10
 
 
 async def test_slotlease_slot_renewer_replace_request_cancels_instance(
@@ -1102,6 +1116,26 @@ async def test_slotlease_slot_renewer_waits_out_backend_gap(monkeypatch):
     assert seen == [None, None]  # one idle period, then the takeover cycle
     assert backend.n == 1
     assert "s" not in cron._slot_leases
+
+
+async def test_slotlease_previous_backend_serves_after_a_failed_edit(
+    stateful_cron, slotlease_reaper, monkeypatch
+):
+    # Without the renewals, another node would start the job a second time.
+    cron = await stateful_cron(_SLOTLEASE_CLUSTER_FORBID)
+    job, backend = cron.cron_jobs["s"], cron.state_backend
+    monkeypatch.setattr(asyncio, "sleep", _slotlease_fast_sleep)
+    assert await cron._claim_cluster_slot(job)
+    slotlease_reaper(cron._slot_renewers["s"])
+    cron.state_backend = None
+    for _ in range(2):  # the first renewal can have begun before
+        lease = cron._slot_leases["s"]
+        async with asyncio.timeout(5):
+            while cron._slot_leases["s"] is lease:
+                await _SLOTLEASE_REAL_SLEEP(0.01)
+    await cron._release_cluster_slot(job)
+    await asyncio.gather(*cron._pending_state_writes)
+    assert await backend.read_lease("slots/s") is None
 
 
 async def test_slotlease_store_teardown_drops_idle_lease_quietly(

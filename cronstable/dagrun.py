@@ -50,6 +50,7 @@ from cronstable.state import (
     DOC_DELETE,
     DOC_KEEP,
     Lease,
+    RenewalPace,
     StateBackend,
     _DocumentUnreadable,
 )
@@ -148,9 +149,9 @@ DAG_CATCHUP_STREAM_KEEP = 8
 # the same onMissed catch-up the boot seed uses (see _fire_past_gap).
 DAG_CATCHUP_LIMIT = datetime.timedelta(seconds=10)
 
-# When an advance cannot proceed (a failed pass, or a lapsed lease that cannot
-# be verified against the store), re-check after this long instead of leaving
-# a due wake in place; a fast-failing store must not spin the main loop.
+# When an advance cannot proceed (a failed pass, or a lease that has lapsed or
+# is about to), re-check after this long instead of leaving a due wake in
+# place; a fast-failing store must not spin the main loop.
 ADVANCE_RETRY_DELAY = 5.0
 
 # How often the main loop re-reads a wake hint whose advance is already in
@@ -1450,39 +1451,53 @@ class DagScheduler:
         return True
 
     async def _renew_loop(self, ref: RunRef) -> None:
-        period = max(1.0, DAG_LEASE_TTL / 3)
-        while True:
-            await asyncio.sleep(period)
-            lease = self._owned.get(ref)
-            if lease is None:
-                return
-            backend = self._backend()
-            if backend is None:
-                # an edit's backend couldn't start; the next one renews
-                continue
-            try:
-                renewed = await asyncio.wait_for(
-                    backend.renew_lease(lease, DAG_LEASE_TTL),
-                    timeout=STATE_OP_TIMEOUT,
-                )
-            except TimeoutError:
-                continue  # unknown: retry next period
-            except Exception:  # noqa: BLE001 - renewal is best-effort
-                continue
-            if renewed is not None:
-                self._owned[ref] = renewed
-                continue
-            # positively taken over: a peer adopted the run (our lease lapsed).
-            # Stop advancing it; in-flight tasks keep running and their
-            # completions RMW the doc harmlessly (the new owner's state wins).
-            logger.warning(
-                "dag run %s/%s: advance lease was taken over; stopping "
-                "advancement here (at-least-once)",
-                ref[0],
-                ref[1],
-            )
-            self._drop_owned(ref)
+        pace = RenewalPace()
+        while (lease := self._owned.get(ref)) is not None:
+            await pace.wait(lease, DAG_LEASE_TTL)
+            await self._renew(ref)
+
+    async def _renew(self, ref: RunRef) -> None:
+        """Renew ``ref``'s advance lease, or let the run go if it's lost."""
+        backend = self._backend()
+        lease = self._owned.get(ref)
+        if backend is None or lease is None:
             return
+        seen = None
+        try:
+            renewed = await asyncio.wait_for(
+                backend.renew_lease(lease, DAG_LEASE_TTL),
+                timeout=STATE_OP_TIMEOUT,
+            )
+            if renewed is None:
+                # The store also refuses when it can't write the lease.
+                seen = await asyncio.wait_for(
+                    backend.read_lease(lease.name), timeout=STATE_OP_TIMEOUT
+                )
+        except Exception:  # noqa: BLE001 - unknown: the loop tries again
+            return
+        if self._owned.get(ref) is not lease:
+            return  # renewed or let go meanwhile
+        if renewed is not None:
+            self._owned[ref] = renewed
+            return
+        if seen is None:
+            # unreadable, or free again after a peer's turn. That begins
+            # after our lease expires, unless the peer's clock is ahead.
+            lost = lease.expires_at <= _now()
+        else:
+            lost = (seen.holder, seen.fence) != (lease.holder, lease.fence)
+        if not lost:
+            return
+        # A peer can have adopted the run.
+        # Stop advancing it; in-flight tasks keep running and their
+        # completions RMW the doc harmlessly (the new owner's state wins).
+        logger.warning(
+            "dag run %s/%s: advance lease lapsed, so another node may "
+            "have the run; stopping advancement here (at-least-once)",
+            ref[0],
+            ref[1],
+        )
+        self._drop_owned(ref)
 
     def _drop_owned(self, ref: RunRef) -> None:
         self._owned.pop(ref, None)
@@ -1773,36 +1788,45 @@ class DagScheduler:
             await self._release(ref)  # dag removed on reload
             return
         if not await self._lease_usable(ref, lease):
-            if ref in self._owned:
-                # unverifiable (store unreachable) or expired-but-untaken:
-                # skip this advance and re-check shortly; the renew loop
-                # re-establishes a live TTL or learns of the takeover.
-                self._wake[ref] = _now() + ADVANCE_RETRY_DELAY
+            # about to expire, unverifiable (store unreachable), or
+            # expired-but-untaken: skip this advance and re-check shortly;
+            # the renew loop re-establishes a live TTL or learns of the
+            # takeover.
+            self._retry_advance(ref)
             return
         try:
             await self._do_advance(dagcfg, ref)
         except Exception:  # noqa: BLE001 - never kill the loop
             logger.exception("dag run %s/%s: advance failed", ref[0], ref[1])
-            if ref in self._owned:
-                # a due wake left in place would retry instantly every
-                # loop pass against a fast-failing store; back off a bit.
-                self._wake[ref] = _now() + ADVANCE_RETRY_DELAY
+            # a due wake left in place would retry instantly every
+            # loop pass against a fast-failing store; back off a bit.
+            self._retry_advance(ref)
+
+    def _retry_advance(self, ref: RunRef) -> None:
+        """Advance a run again after a delay, if it is still ours."""
+        if ref in self._owned:
+            self._wake[ref] = _now() + ADVANCE_RETRY_DELAY
+            self._wake_loop()  # it can sleep for longer
 
     async def _lease_usable(self, ref: RunRef, lease: Lease) -> bool:
         """Whether our advance lease still plausibly gates ``ref``.
 
         ``ref in _owned`` alone is not enough: while the store is unreachable
-        the renew loop cannot positively learn of a takeover (renew raises
-        instead of returning ``None``), so a lapsed lease lingers in
-        ``_owned``, and advancing on it would reconcile-fail the new owner's
-        live tasks.  A lease past its ``expires_at`` is verified against the
-        store's fence (the field exists for stale-holder detection):
-        positively superseded -> drop ownership; expired-but-untaken or
-        unverifiable -> fail closed and skip the advance (renewing an expired
-        lease nobody took over is still allowed, so the renew loop recovers).
+        the renew loop cannot positively learn of a takeover, so a lapsed
+        lease lingers in ``_owned``, and advancing on it would reconcile-fail
+        the new owner's live tasks.  A lease past its ``expires_at`` is
+        verified against the store's fence (the field exists for stale-holder
+        detection): positively superseded -> drop ownership;
+        expired-but-untaken or unverifiable -> fail closed and skip the
+        advance (renewing an expired lease nobody took over is still allowed,
+        so the renew loop recovers).
         """
-        if _now() < lease.expires_at:
-            return True
+        left = lease.expires_at - _now()
+        if left > 0:
+            # With less, a renewal has failed or is very slow. The advance
+            # can outlast the lease, or a peer whose clock is ahead can have
+            # taken it over.
+            return left > DAG_LEASE_TTL / 3
         backend = self._backend()
         if backend is None:
             return False
@@ -1813,6 +1837,8 @@ class DagScheduler:
             )
         except Exception:  # noqa: BLE001 - unverifiable: fail closed
             return False
+        if self._owned.get(ref) is not lease:
+            return False  # renewed, let go, or taken back meanwhile
         if observed is not None and (
             observed.holder != lease.holder or observed.fence != lease.fence
         ):
@@ -1833,16 +1859,15 @@ class DagScheduler:
         XCom values a fan-out or a ``when:`` comparison needs. The reads
         can outlast the advance lease, and a peer adopts a run whose lease
         ran out, so the pass claims only on a lease this node still holds.
-        An unexpired lease passes with no store read (see
-        :meth:`_lease_usable`). When an expired lease has no new holder, or
-        the store cannot answer, this node keeps the run and the next
-        advance waits ``ADVANCE_RETRY_DELAY``.
+        A lease that was renewed lately passes with no store read (see
+        :meth:`_lease_usable`). Otherwise, unless a peer has the lease, this
+        node keeps the run and advances it later (see
+        :meth:`_retry_advance`).
         """
         lease = self._owned.get(ref)
         if lease is not None and await self._lease_usable(ref, lease):
             return True
-        if ref in self._owned:
-            self._wake[ref] = _now() + ADVANCE_RETRY_DELAY
+        self._retry_advance(ref)
         return False
 
     async def _do_advance(self, dagcfg: Any, ref: RunRef) -> None:

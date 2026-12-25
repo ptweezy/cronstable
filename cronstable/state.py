@@ -768,6 +768,27 @@ class Lease:
         }
 
 
+class RenewalPace:
+    """The waits of a holder between its tries to renew a lease.
+
+    A third of the TTL leaves headroom for renew latency. The expiry comes
+    near only after failed tries. The next one then comes sooner, because
+    another node can take the lease once it has expired. But a wait is at
+    least as long as the last try took, up to a third of the TTL, so that the
+    tries don't overload a slow store.
+    """
+
+    def __init__(self) -> None:
+        self._began = time.monotonic()
+
+    async def wait(self, lease: Lease, ttl: float) -> None:
+        """Sleep until the next try."""
+        took = time.monotonic() - self._began
+        soon = max(took, abs(lease.expires_at - _now()) / 2)
+        await asyncio.sleep(max(1.0, min(ttl / 3, soon)))
+        self._began = time.monotonic()
+
+
 class _TokenBucket:
     """Async token bucket bounding store operations per second.
 
@@ -1159,7 +1180,10 @@ class StateBackend(abc.ABC):
 
     @abc.abstractmethod
     async def renew_lease(self, lease: Lease, ttl: float) -> Lease | None:
-        """Extend a still-held lease; ``None`` if it was taken over."""
+        """Extend a still-held lease, else ``None``.
+
+        ``None`` also stands for a store that couldn't read or write it.
+        """
 
     @abc.abstractmethod
     async def release_lease(self, lease: Lease) -> None:

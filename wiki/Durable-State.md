@@ -1279,9 +1279,10 @@ Without `--wait`, a taken lock returns immediately (exit `3`).
 For manual control, `cronstable lock acquire NAME` prints a hold token and
 `cronstable lock release TOKEN` frees it. The acquire reply also carries the
 lease's monotonic **fence** token, for a job that needs true fencing on top
-of the lock. The limit: like every distributed lock this is at-least-once. A
-holder that loses its lease to a store outage keeps running, and the fence is
-how a careful job fences its own writes.
+of the lock. The limit: like every distributed lock this is at-least-once. When
+a store outage or a sleep of the holder's computer outlasts the TTL, a job on
+another node can take the lock. The holder keeps running, and the fence is how
+a careful job fences its own writes.
 
 ### Artifact store
 

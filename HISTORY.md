@@ -257,6 +257,13 @@
   end. An edit that changes the store (`path` or `deploymentId`) or removes
   `state:` also ends their access, and other jobs can take their locks. A
   command that waits for a lock then fails with exit code `1`.
+- A job keeps its lock, and a node keeps its workflow runs, when the state
+  store fails to write a renewal, because cronstable tries again. As long as
+  the store stays the same, the other jobs of the same daemon can't take the
+  lock of a running job, even after the computer slept for hours.
+- If a node couldn't renew its lease on a workflow run for a while, it waits
+  for a renewal before it starts the next task. Nodes whose clocks differ by a
+  few seconds then don't both start that task.
 - cronstable reads and writes JSON with Python's standard library on every
   platform. The `speedups` extra, the release binaries, and the container
   images leave out `orjson`, because four of its published vulnerabilities

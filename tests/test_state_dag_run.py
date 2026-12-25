@@ -37,6 +37,7 @@ from tests._helpers import (
     start_state,
     _drain_pending,
     _instant_sleep,
+    _slow_first_renewal,
     _reap_running,
     _settle_dag_cron,
     _state_cfg,
@@ -2999,31 +3000,66 @@ async def test_boot_seed_replays_past_a_manual_run_dated_year_9999(
     assert [r["kind"] for r in runs].count("catchup") == 3
 
 
+@pytest.mark.parametrize(
+    ("expires_at", "seen"),
+    [
+        (0.0, None),
+        (9e18, Lease("", "peer#1", 2, 9e18)),  # its clock is ahead
+        (9e18, Lease("", "h#1", 3, 9e18)),
+    ],
+    ids=["unreadable", "peer", "fence"],
+)
 async def test_renew_loop_retries_then_drops_on_takeover(
-    tmp_path, monkeypatch, dag_cron
+    tmp_path, monkeypatch, dag_cron, expires_at, seen
 ):
     cron = await dag_cron(_LINEAR)
     ref = ("lin", "rk1")
-    first = Lease("dag-run/lin/rk1", "h#1", 1, 9e18)
-    fresh = Lease("dag-run/lin/rk1", "h#1", 2, 9e18)
+    first = Lease("dag-run/lin/rk1", "h#1", 1, dagrun._now() + 15)
+    fresh = Lease("dag-run/lin/rk1", "h#1", 2, expires_at)
     cron._dag._owned[ref] = first
-    outcomes = [TimeoutError(), RuntimeError("blip"), fresh, None]
+    # The store can't write the lease, but it is still ours, even after it
+    # has expired. At the end, another node can have it.
+    outcomes = [TimeoutError(), RuntimeError("blip")] + [None] * 3
+    outcomes += [fresh, None, None]
+    holders = [RuntimeError("blip"), None, first, fresh, seen]
     # at first there is no store: an edit's backend couldn't start
-    backends = [None] + [cron.state_backend] * 4
+    backends = [None] + [cron.state_backend] * 8
     monkeypatch.setattr(cron._dag, "_backend", lambda: backends.pop(0))
 
-    async def scripted(lease, ttl):
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
+    def scripted(outcomes):
+        async def answer(*args):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
 
-    monkeypatch.setattr(cron.state_backend, "renew_lease", scripted)
-    _instant_sleep(monkeypatch)
+        return answer
+
+    monkeypatch.setattr(cron.state_backend, "renew_lease", scripted(outcomes))
+    monkeypatch.setattr(cron.state_backend, "read_lease", scripted(holders))
+    delays = _instant_sleep(monkeypatch)
+    _slow_first_renewal(monkeypatch)
     await asyncio.wait_for(cron._dag._renew_loop(ref), 5)
     # the fresh lease was adopted on the way, then the takeover dropped it
     assert ref not in cron._dag._owned
-    assert outcomes == []
+    assert outcomes == holders == backends == []
+    # It tries again before the lease expires, but a slow try slows it down.
+    assert max(delays[0], delays[2]) <= 7.5 < delays[1] == 10
+
+
+@pytest.mark.parametrize("outcome", [None, Lease("l", "h#1", 1, 9e18)])
+async def test_a_late_renewal_changes_nothing(monkeypatch, dag_cron, outcome):
+    cron = await dag_cron(_LINEAR)
+    ref, fresh = ("lin", "rk1"), Lease("l", "h#1", 2, 9e18)
+
+    async def renew(lease, ttl):
+        cron._dag._owned[ref] = fresh
+        return outcome
+
+    monkeypatch.setattr(cron.state_backend, "renew_lease", renew)
+    cron._dag._owned[ref] = Lease("l", "h#1", 1, 0.0)
+    await cron._dag._renew(ref)
+    assert cron._dag._owned[ref] is fresh
 
 
 async def test_release_swallows_backend_errors(
@@ -4024,8 +4060,13 @@ async def test_lease_usable_live_stale_and_taken_over(
     )
     cron._dag._owned[ref] = lease
 
-    # 1. a live (unexpired) lease gates the run.
-    assert await cron._dag._lease_usable(ref, lease) is True
+    # 1. a live (unexpired) lease gates the run, also during a slow renewal.
+    # A lease that is about to run out can already have done so by the clock
+    # of a peer.
+    for left, usable in ((30.0, True), (12.0, True), (5.0, False)):
+        lease.expires_at = dagrun._now() + left
+        assert await cron._dag._lease_usable(ref, lease) is usable
+    assert ref in cron._dag._owned
 
     # 2. expired + store unreachable: unverifiable -> fail closed, but
     # ownership is retained (the renew loop can still recover it).
@@ -4049,6 +4090,18 @@ async def test_lease_usable_live_stale_and_taken_over(
     monkeypatch.setattr(cron.state_backend, "read_lease", _boom_read)
     assert await cron._dag._lease_usable(ref, lease) is False
     assert ref in cron._dag._owned
+
+    # 3c. this node takes the run back during the read, after an edit.
+    retaken = Lease(lease_name, lease.holder, lease.fence + 1, 9e18)
+
+    async def _late_read(name):
+        cron._dag._owned[ref] = retaken
+        return retaken
+
+    monkeypatch.setattr(cron.state_backend, "read_lease", _late_read)
+    assert await cron._dag._lease_usable(ref, lease) is False
+    assert cron._dag._owned[ref] is retaken
+    cron._dag._owned[ref] = lease
     monkeypatch.undo()
 
     # 4. expired AND a peer took the lease over (fence bumped): positively
@@ -5390,7 +5443,7 @@ async def test_renew_loop_exits_when_ref_no_longer_owned(
 ):
     cron = await dag_cron(_LINEAR)
     _instant_sleep(monkeypatch)
-    # the ref is not in _owned, so the first wake finds no lease and returns.
+    # the ref is not in _owned, so there is nothing to renew.
     await asyncio.wait_for(cron._dag._renew_loop(("lin", "gone")), 5)
 
 
@@ -8966,6 +9019,7 @@ async def test_a_lapsed_lease_the_store_cannot_confirm_starts_no_task(
         d._renewers[ref].cancel()
         d._owned[ref].expires_at = dagrun._now() - 5.0
         monkeypatch.setattr(cron.state_backend, "read_lease", _unreachable)
+        cron._wake_event.clear()
 
     reads = _during_first_read(cron, "_read_xcom_text", lapse)
     await _finish_extract(cron)
@@ -8977,6 +9031,7 @@ async def test_a_lapsed_lease_the_store_cannot_confirm_starts_no_task(
     assert ref in d._owned
     wake = d._wake[ref] - dagrun._now()
     assert 0 < wake <= dagrun.ADVANCE_RETRY_DELAY
+    assert cron._wake_event.is_set()  # even if the main loop sleeps
     # the store answers a renewal, and the next pass starts the task
     monkeypatch.undo()
     d._owned[ref] = await cron.state_backend.renew_lease(
