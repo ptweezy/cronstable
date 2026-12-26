@@ -248,7 +248,7 @@ async def _settle_dag_cron(cron):
 
 
 async def _wait_until(
-    pred, tries=300, interval=0.01, *, raise_on_timeout=True
+    pred, tries=1000, interval=0.01, *, raise_on_timeout=True
 ):
     """Poll a predicate instead of sleeping a fixed time.
 
@@ -260,14 +260,14 @@ async def _wait_until(
 
     Source variants and how to reproduce them:
     - test_cluster.py / test_prometheus.py and the test_cron_* split
-      files: the defaults (tries=300, interval=0.01, raising).
-    - test_state.py's merged lifecycle-hardening tests: tries=1000
-      (raising).
-    - test_state.py (``timeout=3.0`` = 300 x 0.01): defaults with
+      files: tries=300 (raising).
+    - test_state.py's merged lifecycle-hardening tests: the defaults
+      (tries=1000, interval=0.01, raising).
+    - test_state.py (``timeout=3.0`` = 300 x 0.01): tries=300 with
       raise_on_timeout=False (it returned a final predicate() check).
-    - test_state_fleet_ha.py: interval=0.05, raise_on_timeout=False (it
-      returned False flat; the final re-check here is strictly more
-      forgiving, never stricter).
+    - test_state_fleet_ha.py: tries=300, interval=0.05,
+      raise_on_timeout=False (it returned False flat; the final re-check
+      here is strictly more forgiving, never stricter).
     """
     # On Windows before Python 3.13, the loop's clock ticks every 15.6 ms, so a
     # busy loop doesn't sleep, and all tries can fall into one tick.

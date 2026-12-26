@@ -534,23 +534,22 @@ async def test_process_whose_end_the_pool_misses_starts_once(
     (ticket,) = cron._pools.held.values()
     await run.wait()
     run.retcode = 1
-    if first == "restart":
-        cron._stop_event.set()  # the retry is saved, but doesn't start
-    await cron._handle_finished_job(run)
-    await cron._drain_completions()
-    retry = cron.retry_state["one"].task
 
-    def lose_the_end(body, leaseUntil=lease):
-        body["entries"][ticket.key].update(
-            state="running",
-            owner=ticket.owner,
-            leaseUntil=leaseUntil,
-            expiresAt=2e10,
-        )
+    def set_lease(body, leaseUntil=lease):
+        entry = body["entries"][ticket.key]
+        entry.update(leaseUntil=leaseUntil, expiresAt=2e10)
         return body, None
 
     mutate = cron.state_backend.mutate_document
-    await mutate(NAMESPACE, "database", lose_the_end)
+    await mutate(NAMESPACE, "database", set_lease)
+    if first == "restart":
+        cron._stop_event.set()  # the retry is saved, but doesn't start
+    with monkeypatch.context() as patch:
+        patch.setattr(cron._pools, "finish", AsyncMock())
+        await cron._handle_finished_job(run)
+        await cron._drain_completions()
+    cron._pools.held.clear()
+    retry = cron.retry_state["one"].task
     if first == "queue":
         await cron._pools.tick()
     elif first == "queue while the retry asks":
@@ -568,8 +567,8 @@ async def test_process_whose_end_the_pool_misses_starts_once(
         retry = cron.retry_state["one"].task
     await asyncio.wait({retry})
     if first == "restart":
-        lose_the_end = functools.partial(lose_the_end, leaseUntil=0)
-        await mutate(NAMESPACE, "database", lose_the_end)
+        set_lease = functools.partial(set_lease, leaseUntil=0)
+        await mutate(NAMESPACE, "database", set_lease)
     elif first == "retry, and the pool never learns":  # after a crash
 
         def end_leases(body, now):

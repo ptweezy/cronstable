@@ -7593,7 +7593,8 @@ async def test_an_edit_during_a_pass_loses_no_task(
         yaml += "        pool: p\n" * pool
     cron = await dag_cron(yaml)
     ran = tmp_path / "ran"
-    script = "import sys; open(sys.argv[1], 'a').write('1')"
+    # In development mode, Python warns about a file that stays open.
+    script = "import sys\nwith open(sys.argv[1], 'a') as f: f.write('1')"
     for task in "abc":
         _set_cmd(cron, "d", task, [_PY, "-c", script, str(ran) + task])
     d = cron._dag

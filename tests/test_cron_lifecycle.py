@@ -5417,10 +5417,24 @@ async def test_run_drains_pending_retry_on_shutdown(
 _POOLED = "    pool: p\npools:\n  p:\n    slots: 1\n"
 
 
+def _run_until(release, code=0):
+    """A script that exits with ``code`` once the file ``release`` exists."""
+    return (
+        "import os, time\nfor _ in range(200):\n"
+        "    os.path.exists({!r}) and exit({})\n    time.sleep(0.05)"
+    ).format(str(release), code)
+
+
+async def _end_the_late_run(cron, tmp_path):
+    """Let the run of :func:`_owe_a_run` end once the stop has begun."""
+    await _wait_until(lambda: not cron._catchup_running)
+    (tmp_path / "end").touch()
+
+
 async def _owe_a_run(tmp_path, code=0, extra="", missed="run-once"):
     """A daemon that owes the job ``j`` a run, which exits with ``code``
-    after half a second, and the job's store."""
-    script = "import time; time.sleep(0.5); raise SystemExit({})".format(code)
+    once the file ``end`` exists, and the job's store."""
+    script = _run_until(tmp_path / "end", code)
     config = tmp_path / "cronstable.yaml"
     config.write_text(
         "state:\n  path: {}\njobs:\n  - name: j\n".format(tmp_path)
@@ -5457,6 +5471,7 @@ async def test_stop_during_a_catch_up_run(
     task = run_cron(cron)
     await _wait_until(lambda: cron.running_jobs.get("j"))
     cron.signal_shutdown()
+    await _end_the_late_run(cron, tmp_path)
     await asyncio.wait_for(task, timeout=10)
     records = await backend.list_records("catchup/j", newest_first=True)
     await backend.stop()
@@ -5479,16 +5494,17 @@ async def test_stop_goes_by_the_catch_up_run_alone(
     task = run_cron(cron)
     await _wait_until(lambda: cron.running_jobs.get("j"))
     # another run beside it ends later, with the opposite outcome
-    job, script = cron.cron_jobs["j"], "import time; time.sleep(2); exit({})"
-    job.command = [sys.executable, "-c", script.format(1 - code)]
+    job, later = cron.cron_jobs["j"], tmp_path / "later"
+    job.command = [sys.executable, "-c", _run_until(later, 1 - code)]
     job.concurrencyPolicy = policy
     assert await cron.maybe_launch_job(job)
-    # on a machine that stalls, the backfill of a pooled job can be over
-    # before the other run has left the queue
-    await _wait_until(
-        lambda: cron._catchup_closing, raise_on_timeout=not extra
-    )
+    if policy == "Allow":  # a pooled run waits in the queue first
+        await _wait_until(lambda: len(cron.running_jobs["j"]) == 2)
+    (tmp_path / "end").touch()
+    await _wait_until(lambda: len(cron.running_jobs["j"]) == 1)
+    await _wait_until(lambda: cron._catchup_closing)
     cron.signal_shutdown()
+    later.touch()
     await asyncio.wait_for(task, timeout=10)
     records = await backend.list_records("catchup/j", newest_first=True)
     await backend.stop()
@@ -5538,6 +5554,7 @@ async def test_stop_during_the_last_catch_up_run_skips_no_slot(
         cron._resume_catchup["j"] = deque([gap])
     else:
         cron._next_fire["j"] = slot
+    await _end_the_late_run(cron, tmp_path)
     await asyncio.wait_for(task, timeout=10)
     records = await backend.list_records("catchup/j", newest_first=True)
     await backend.stop()
@@ -5558,14 +5575,19 @@ async def test_stop_during_the_launch_of_a_catch_up_run(
         tmp_path,
         extra="    concurrencyPolicy: Forbid\n    concurrencyScope: cluster\n",
     )
+    (tmp_path / "end").touch()
     launching = threading.Event()
     real = FilesystemStateBackend._acquire_sync
 
     def slow_answer(self, name, *args):
         lease = real(self, name, *args)
         if name == "slots/j" and step == "claim":
+            launch = cron._catchup_running["j"]
             launching.set()
-            time.sleep(0.1)
+            for _ in range(500):
+                if launch.cancelling():
+                    break
+                time.sleep(0.01)
         return lease
 
     async def slow_prepare(*args, **kwargs):
@@ -5599,12 +5621,8 @@ async def test_stop_during_the_launch_of_a_catch_up_run(
 
 def _lasting_job(release):
     """The job ``k``, which runs until the file ``release`` exists."""
-    script = (
-        "import os, time\nfor _ in range(200):\n"
-        "    os.path.exists({!r}) and exit()\n    time.sleep(0.05)"
-    ).format(str(release))
     return "  - name: k\n    schedule: '@reboot'\n{}\n".format(
-        yaml_command([sys.executable, "-c", script])
+        yaml_command([sys.executable, "-c", _run_until(release)])
     )
 
 
@@ -5624,6 +5642,7 @@ async def test_stop_lifts_the_rate_limit(tmp_path, run_cron):
     waiting = asyncio.create_task(older.list_records("runs/j"))
     await asyncio.sleep(0)  # until it waits for the limit
     cron.signal_shutdown()
+    await _end_the_late_run(cron, tmp_path)
     # the run that ends gives its slot back while the other one goes on
     await _wait_until(lambda: len(cron._pools.held) == 1)
     assert "k" in cron.running_jobs
@@ -5938,7 +5957,6 @@ async def test_shutdown_sends_the_notification_of_a_failed_run(
     tmp_path, monkeypatch, run_cron, started, refusals, hangs
 ):
     sent = []
-    timeout = asyncio.timeout
     real_start = RunningJob.start
     real_mutate = FilesystemStateBackend._mutate_document_sync
 
@@ -5972,7 +5990,6 @@ async def test_shutdown_sends_the_notification_of_a_failed_run(
             raise
         sent.append(ctx.event)
 
-    monkeypatch.setattr(asyncio, "timeout", lambda delay: timeout(delay / 10))
     monkeypatch.setattr(FilesystemStateBackend, "_mutate_document_sync", refuse)
     monkeypatch.setattr(cron_mod, "report_event", slow_report)
     monkeypatch.setattr(RunningJob, "start", stop_meanwhile)
@@ -5989,7 +6006,7 @@ async def test_shutdown_sends_the_notification_of_a_failed_run(
     task = run_cron(cron)
     await _wait_until(lambda: cron.state_backend is not None)
     await cron._dag.trigger("d")
-    await asyncio.wait_for(task, timeout=10)
+    await asyncio.wait_for(task, timeout=30)
     assert sent == ["canceled" if hangs else "dag_failure"] and not refusals
     assert not cron._pools.held
 

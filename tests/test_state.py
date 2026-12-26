@@ -6278,7 +6278,9 @@ async def test_call_never_reuses_a_worker_still_stuck_in_an_op(fs_backend):
         await wedged
 
 
-async def test_call_releases_slot_when_thread_spawn_fails(fs_backend):
+async def test_call_releases_slot_when_thread_spawn_fails(
+    fs_backend, monkeypatch
+):
     # If the per-call worker thread cannot even be started, the worker slot
     # it reserved is released (never leaked) and the failure propagates.
     backend = fs_backend
@@ -6297,7 +6299,9 @@ async def test_call_releases_slot_when_thread_spawn_fails(fs_backend):
     # spawn at all, which is the whole point of the pool -- the failure this
     # test is about is the one on the path that DOES have to spawn.  The
     # parked workers are put back afterwards (they are still parked, waiting
-    # on their queue, so nothing else can be holding them).
+    # on their queue, so nothing else can be holding them).  One that is still
+    # busy ends instead of parking.
+    monkeypatch.setattr(state, "_MAX_IDLE_WORKERS", 0)
     with state._IDLE_WORKERS_LOCK:
         parked = list(state._IDLE_WORKERS)
         state._IDLE_WORKERS.clear()

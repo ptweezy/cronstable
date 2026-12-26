@@ -371,10 +371,10 @@ async def test_replace_pursuit_cancels_and_relaunches(fleet_cron):
     # the holder yields; the pursuit claims the slot and launches.  The
     # pursuit poll is floored at 1.0s, so this waits real seconds: keep
     # the file's original 0.05s cadence (a 15s budget), not the shared
-    # helper's 0.01s default (3s), which a loaded CI runner can miss.
+    # helper's 0.01s default (10s), which a loaded CI runner can miss.
     await backend.release_lease(foreign)
     assert await _wait_until(
-        lambda: bool(cron.running_jobs.get("j")), interval=0.05
+        lambda: bool(cron.running_jobs.get("j")), tries=300, interval=0.05
     )
     rj = cron.running_jobs["j"][0]
     await rj.wait()
@@ -480,7 +480,7 @@ async def test_holder_observes_cancel_and_yields(fleet_cron):
     # the renew task notices within ~one renew period (>= 1.67s at ttl 5:
     # the period sleep runs BEFORE the first cancel-record read), so this
     # waits real seconds: keep the file's original 0.05s cadence (a 15s
-    # budget), not the shared helper's 0.01s default (3s), which a loaded
+    # budget), not the shared helper's 0.01s default (10s), which a loaded
     # CI runner can miss.
     assert await _wait_until(lambda: rj.replaced, tries=300, interval=0.05)
     await rj.wait()
