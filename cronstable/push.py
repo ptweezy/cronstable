@@ -2261,8 +2261,8 @@ def report_connector(loop: asyncio.AbstractEventLoop) -> Any:
     import aiohttp
 
     class Connector(aiohttp.TCPConnector):
-        async def connect(self, req: Any, traces: Any, timeout: Any) -> Any:
-            connection: Any = await super().connect(req, traces, timeout)
+        async def connect(self, *args: Any, **kwargs: Any) -> Any:
+            connection: Any = await super().connect(*args, **kwargs)
             transport = connection.transport
             # None if the connection was lost at once
             sock = transport and transport.get_extra_info("socket")
