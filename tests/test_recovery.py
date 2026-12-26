@@ -1287,6 +1287,31 @@ async def test_retention_keeps_a_recovery_run_that_is_accepted_again(
     assert await jobstate.artifact_get(backend, scope, "extract/data")
 
 
+async def test_a_recovery_accepted_again_counts_as_a_new_run(
+    dag_cron, tmp_path, monkeypatch
+):
+    # A recovery run takes its key from the plan token, so the new run gets
+    # the key of the one that another node's retention pass deleted.
+    cron, source, _, _ = await failed_flow(dag_cron, tmp_path)
+    sent = []
+    monkeypatch.setattr(
+        cron, "_dispatch_notify", lambda event, **_: sent.append(event)
+    )
+    token = (await cron._dag.recover("flow", source))["planToken"]
+    for reported in (1, 2):
+        result = await cron._dag.recover("flow", source, plan_token=token)
+        assert result["created"]
+        [flow] = await cron._dag.list_dags()
+        assert flow["runCounts"] == {"failed": 1, "running": 1}
+        body = await _drive(cron, "flow", result["runKey"])
+        assert body["state"] == "failed"
+        assert sent == ["dag_failure"] * reported
+        await cron._dag.list_dags()
+        await cron.state_backend.delete_document(
+            "dagrun/flow", result["runKey"]
+        )
+
+
 def test_configuration_revision_hashes_environment_names_only(tmp_path, monkeypatch):
     from cronstable.config import parse_config_string
 

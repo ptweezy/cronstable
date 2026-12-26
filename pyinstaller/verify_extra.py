@@ -1,16 +1,19 @@
 """Verify a just-installed optional extra actually works; exit nonzero if not.
 
-The release binary jobs and the container image builds let the optional
-extras compile from sdist on arches with no prebuilt wheel. A source build,
-especially under QEMU emulation, can succeed yet be subtly miscompiled, and
-cronstable prefers each of these packages whenever it is merely importable:
+The release binary jobs let the optional extras compile from sdist on arches
+with no prebuilt wheel. A source build, especially under QEMU emulation, can
+succeed yet be subtly miscompiled, and cronstable prefers each of these
+packages whenever it is merely importable:
 
 - uvloop: the frozen binary swaps in its event loop at start-up
-  (cronstable.__main__._new_event_loop); a broken build crashes the daemon
-  at boot instead of falling back to stock asyncio.
-- orjson: every durable-state and cluster-gossip read/write routes through
-  it when importable (cronstable._json); a broken build would corrupt the
-  state store instead of falling back to the stdlib json.
+  (cronstable.__main__._new_event_loop), except as root on macOS, and
+  launches every job through it. A broken build crashes the daemon at boot,
+  and a loop that cannot launch a subprocess fails every job, instead of
+  falling back to stock asyncio.
+  A prebuilt wheel can fail the second way too: the uvloop 0.24.0
+  manylinux wheels install on glibc 2.17, are compiled against glibc 2.28,
+  and start a job's session with a posix_spawn flag that glibc older than
+  2.26 rejects.
 - isal: every gzipped web and cluster response, and every compressed
   reply aiohttp reads, goes through it when importable (cronstable._gzip);
   a broken build would send streams no client can decode instead of
@@ -44,43 +47,86 @@ arch had no wheel and the optional source build was skipped or failed;
 that artifact simply ships without the extra.
 
 Usage: python pyinstaller/verify_extra.py
-       {uvloop|orjson|isal|pynacl|cryptography|zeroconf}
+       {uvloop|isal|pynacl|cryptography|zeroconf}
 """
 
 import importlib.util
 import sys
 
+#: Seconds the uvloop probe gives its child to start, report, and exit. An
+#: emulated build starts an interpreter slowly, so the limit is generous. A
+#: child that outlives it is wedged.
+_SPAWN_TIMEOUT = 120
+
+#: What the uvloop probe's child runs. It prints its process group ID,
+#: which must equal its own pid.
+_SPAWN_CHILD = "import os, sys; sys.stdout.write(str(os.getpgrp()))"
+
 
 def _verify_uvloop():
     import asyncio
+    import contextlib
+    import os
 
     import uvloop
 
+    from cronstable import platform
+
+    async def launch():
+        # The job launcher's own spawn (cronstable.job.RunningJob.start):
+        # the daemon's process-group arguments, an explicit environment as
+        # in the frozen binary, and both output pipes.
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                _SPAWN_CHILD,
+                env=dict(os.environ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **platform.new_process_group_kwargs(),
+            )
+        except Exception as exc:  # noqa: BLE001  (whatever the loop raises)
+            raise AssertionError(
+                "cannot launch a subprocess: %s: %s"
+                % (type(exc).__name__, exc)
+            ) from exc
+        try:
+            out, err = await asyncio.wait_for(
+                proc.communicate(), _SPAWN_TIMEOUT
+            )
+        except TimeoutError:
+            # The child is wedged or the loop missed its exit. Kill it, and
+            # let the loop reap it before the loop closes.
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.communicate(), 5)
+            raise AssertionError(
+                "the subprocess did not finish within %s seconds"
+                % _SPAWN_TIMEOUT
+            ) from None
+        if proc.returncode != 0:
+            raise AssertionError(
+                "the subprocess exited with status %s: %s"
+                % (proc.returncode, err.decode(errors="replace").strip())
+            )
+        # The launcher signals a job through the process group whose ID is
+        # the job's pid (cronstable.platform.kill_process_group), so the
+        # child must lead its own group.
+        group = out.decode(errors="replace")
+        if group != str(proc.pid):
+            raise AssertionError(
+                "the subprocess with pid %d runs in process group %r, "
+                "not its own" % (proc.pid, group)
+            )
+
     loop = uvloop.new_event_loop()
     try:
-        loop.run_until_complete(asyncio.sleep(0))
+        loop.run_until_complete(launch())
     finally:
         loop.close()
-    return "imports and runs a loop"
-
-
-def _verify_orjson():
-    import orjson
-
-    # Exercise exactly what cronstable._json.dumps_bytes/loads depend on:
-    # compact bytes output, the OPT_SORT_KEYS path, and a lossless
-    # round-trip including non-ASCII (orjson emits raw UTF-8). A
-    # miscompiled build typically fails here.
-    sample = {
-        "schemaVersion": "v1",
-        "z": 1,
-        "a": "café ☃ 日本",
-        "n": [1, 2.5, True, None],
-    }
-    blob = orjson.dumps(sample, option=orjson.OPT_SORT_KEYS)
-    if not isinstance(blob, bytes) or orjson.loads(blob) != sample:
-        raise AssertionError("round-trip mismatch (miscompiled?)")
-    return "imports and round-trips"
+    return "runs a loop and launches a subprocess in its own process group"
 
 
 def _verify_isal():
@@ -140,7 +186,6 @@ def _verify_zeroconf():
 #: extra name -> (module probed for presence, probe)
 _PROBES = {
     "uvloop": ("uvloop", _verify_uvloop),
-    "orjson": ("orjson", _verify_orjson),
     "isal": ("isal", _verify_isal),
     "pynacl": ("nacl", _verify_pynacl),
     # `cryptography`, not its HPKE submodule: a cryptography too old for the

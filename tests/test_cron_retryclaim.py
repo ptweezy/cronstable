@@ -374,6 +374,40 @@ async def test_retryclaim_queue_retry_write_orders_behind_prev_no_backend():
     await asyncio.wait_for(task, timeout=5)
 
 
+@pytest.mark.parametrize(
+    "most, written",
+    [
+        (9, [1, 3]),  # the newest record counts, so 2 needn't wait longer
+        (2, [1, 2]),  # the daemon drops 3, because too many writes wait
+    ],
+)
+async def test_retryclaim_a_waiting_record_gives_way_to_a_later_one(
+    monkeypatch, most, written
+):
+    import types
+
+    cron = cronstable.cron.Cron(None, config_yaml=TWO_JOBS)
+    monkeypatch.setattr(cronstable.cron, "MAX_PENDING_STATE_WRITES", most)
+    appended, gate = [], asyncio.Event()
+
+    async def _append(stream, record, **k):
+        await gate.wait()
+        appended.append(record["attempt"])
+
+    cron.state_backend = types.SimpleNamespace(append_record=_append)
+    due = datetime.datetime.now(datetime.UTC)
+    writes = []
+    for attempt in 1, 2, 3:
+        writes.append(
+            cron._persist_retry_pending(cron.cron_jobs["alpha"], attempt, due)
+        )
+        await asyncio.sleep(0.01)
+    gate.set()
+    results = await asyncio.gather(*writes)
+    assert appended == written
+    assert results[:2] == [True, True]
+
+
 async def test_retryclaim_append_retry_record_survives_backend_error(
     stateful_cron, caplog
 ):
@@ -423,6 +457,58 @@ async def test_retryclaim_retry_consume_ok_tolerates_slow_prev_tail(monkeypatch)
     assert ok is True  # the settle wrote once the prev-wait timed out
     assert appended and appended[0]["reason"] == "launched"
     slow.cancel()
+
+
+@pytest.mark.parametrize("pending", [1, 2])
+async def test_retryclaim_records_stay_behind_a_slow_pending(
+    monkeypatch, pending
+):
+    import types
+
+    cron = cronstable.cron.Cron(None, config_yaml=TWO_JOBS)
+    began, appended, land = [], [], asyncio.Event()
+
+    async def _append(stream, record, **k):
+        began.append(record["kind"])
+        if record["kind"] == "pending":
+            await land.wait()
+            await asyncio.sleep(0.05)
+        appended.append(record.get("reason", "pending"))
+
+    cron.state_backend = types.SimpleNamespace(append_record=_append)
+    monkeypatch.setattr(cronstable.cron, "STATE_OP_TIMEOUT", 0.02)
+    due = datetime.datetime.now(datetime.UTC)
+    cron._persist_retry_pending(cron.cron_jobs["alpha"], 1, due)
+    launch = asyncio.create_task(
+        cron._retry_consume_ok("alpha", 1, quiet=True)
+    )
+    await asyncio.sleep(0)
+    if pending == 2:  # a run beside the retry fails during the wait
+        cron._persist_retry_pending(cron.cron_jobs["alpha"], 2, due)
+    assert await launch
+    land.set()
+    while began.count("pending") < pending:
+        await asyncio.sleep(0.01)
+    cron._persist_retry_settled("alpha", "succeeded", 1)
+    await asyncio.gather(*cron._pending_state_writes)
+    # a pending record on top would start the finished job again
+    assert appended == ["launched", *["pending"] * pending, "succeeded"]
+
+
+async def test_retryclaim_retry_consume_ok_ends_a_hung_settle(monkeypatch):
+    import types
+
+    cron = cronstable.cron.Cron(None, config_yaml=TWO_JOBS)
+
+    async def _append(stream, record, **k):
+        await asyncio.sleep(10)
+
+    cron.state_backend = types.SimpleNamespace(append_record=_append)
+    monkeypatch.setattr(cronstable.cron, "STATE_OP_TIMEOUT", 0.02)
+    assert await cron._retry_consume_ok("alpha", 1, quiet=True)
+    (settle,) = cron._launched_write.values()
+    await asyncio.wait({settle}, timeout=1)
+    assert settle.done()  # the next write doesn't wait for it
 
 
 async def test_retryclaim_retry_consume_ok_reraises_cancelled():
@@ -1036,6 +1122,14 @@ def test_retryclaim_retry_record_claimable_deadline_exceeded():
         "at": old,
     }
     assert cron._retry_record_claimable("j", job, rec) is None
+
+
+def test_retryclaim_retry_record_claimable_within_deadline():
+    cron = cronstable.cron.Cron(None, config_yaml=_RETRYCLAIM_RETRY_JOB_DEADLINE)
+    job = cron.cron_jobs["j"]
+    record = _retryclaim_foreign(cron, job, secs_stale=30)
+    record["kind"] = "handoff"  # it needs no grace period
+    assert cron._retry_record_claimable("j", job, record)[0] == 1
 
 
 # --- _cluster_owner_moved -------------------------------------------------

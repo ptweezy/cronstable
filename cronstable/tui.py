@@ -3053,6 +3053,9 @@ class LogTail:
                                 )
                             self._trim()
                             self._on_change()
+                # without an end event, the run goes on, and the next
+                # replay would duplicate it
+                clear_next = self.ended is None
             except Unauthorized:
                 self.error = "unauthorized"
                 self._on_change()

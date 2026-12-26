@@ -19,6 +19,7 @@ tests._commands.
 
 import asyncio
 import datetime
+import threading
 import time
 import types
 
@@ -32,6 +33,7 @@ from cronstable.job import JobRetryState
 from tests._commands import cmd_print, cmd_sleep, yaml_command
 from tests._configs import _PLAIN_JOB, _RETRY_JOB
 from tests._helpers import (
+    _drain_pending,
     _newest,
     _wait_until,
     start_state,
@@ -369,10 +371,10 @@ async def test_replace_pursuit_cancels_and_relaunches(fleet_cron):
     # the holder yields; the pursuit claims the slot and launches.  The
     # pursuit poll is floored at 1.0s, so this waits real seconds: keep
     # the file's original 0.05s cadence (a 15s budget), not the shared
-    # helper's 0.01s default (3s), which a loaded CI runner can miss.
+    # helper's 0.01s default (10s), which a loaded CI runner can miss.
     await backend.release_lease(foreign)
     assert await _wait_until(
-        lambda: bool(cron.running_jobs.get("j")), interval=0.05
+        lambda: bool(cron.running_jobs.get("j")), tries=300, interval=0.05
     )
     rj = cron.running_jobs["j"][0]
     await rj.wait()
@@ -478,7 +480,7 @@ async def test_holder_observes_cancel_and_yields(fleet_cron):
     # the renew task notices within ~one renew period (>= 1.67s at ttl 5:
     # the period sleep runs BEFORE the first cancel-record read), so this
     # waits real seconds: keep the file's original 0.05s cadence (a 15s
-    # budget), not the shared helper's 0.01s default (3s), which a loaded
+    # budget), not the shared helper's 0.01s default (10s), which a loaded
     # CI runner can miss.
     assert await _wait_until(lambda: rj.replaced, tries=300, interval=0.05)
     await rj.wait()
@@ -952,6 +954,47 @@ async def test_phantom_release_cleans_a_true_phantom(fleet_cron):
     assert "j" not in cron._slot_leases
     await cron._release_phantom_slot("j")
     assert await backend.read_lease("slots/j") is None
+
+
+@pytest.mark.parametrize(
+    "step, fails",
+    [("_acquire_sync", False), ("_acquire_sync", True), ("_list_sync", False)],
+)
+async def test_a_canceled_launch_hands_its_slot_back(
+    fleet_cron, monkeypatch, step, fails
+):
+    # the store finishes the claim, or the read that follows it, on its own
+    cron = await fleet_cron(_FORBID_JOB)
+    backend = cron.state_backend
+    began, finish, finished = (threading.Event() for _ in range(3))
+    real = getattr(backend, step)
+    unhandled = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: unhandled.append(context)
+    )
+
+    def slow(*args, **kwargs):
+        began.set()
+        finish.wait(10)
+        try:
+            if fails:
+                raise OSError
+            return real(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(backend, step, slow)
+    launch = asyncio.create_task(cron.maybe_launch_job(cron.cron_jobs["j"]))
+    await _wait_until(began.is_set)
+    launch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await launch
+    await asyncio.sleep(0.05)  # a release made now finds no lease
+    finish.set()
+    await _wait_until(finished.is_set)
+    await _drain_pending(cron)
+    assert await backend.read_lease("slots/j") is None
+    assert not unhandled
 
 
 async def test_claim_dropped_when_local_ladder_armed_during_claim(fleet_cron):

@@ -85,8 +85,8 @@ web:
 > entire HTTP control API otherwise behave identically on Windows. See
 > [running on Windows](Running-on-Windows).
 
-The server is created only when `web.listen` is nonempty. There must be exactly one
-`web` block across the whole configuration: a duplicate `web` block in an included file
+The server is created only when the configuration has a `web` block. The whole
+configuration can have only one: a duplicate `web` block in an included file
 or a second file in a config directory raises a `ConfigError`. See
 [includes, defaults, and multi-file config](Includes-and-Defaults).
 
@@ -97,7 +97,7 @@ section. `listen` is required; the rest are optional (strictyaml `Opt(...)`).
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `listen` | sequence of strings | (required) | List of URLs to bind. Each is `http://host:port`, `https://host:port`, or `unix:///path`. An empty list disables the server. |
+| `listen` | sequence of strings | (required) | List of URLs to bind. Each is `http://host:port`, `https://host:port`, or `unix:///path`. The list needs at least one entry. To turn the server off, remove the `web` section. |
 | `headers` | map of string to string | (none) | Extra HTTP headers added to every `200` success response except `POST /mcp` (all routes, including `/cluster` and `/job-set-id`) and to the `409` conflict body, but not the `404` or `401`. |
 | `allowedOrigins` | sequence of strings | `[]` | Extra exact-match browser `Origin`s allowed to call the mutating `POST` endpoints (see [cross-site request defense](#cross-site-request-defense)). |
 | `authToken` | map (`value`/`fromFile`/`fromEnvVar`) | (none) | When set, requires bearer-token authentication on all routes as an all-scopes token (see [authentication](#authentication)). |
@@ -1117,6 +1117,8 @@ running job's new lines live, and finishes with an `end` event:
   ends with data `{}`. If the job has no running instance and no recorded
   run, the stream ends immediately with `event: end` and data
   `{"reason": "no-output"}`.
+- When a reload replaces or stops the web server while the run goes on, the
+  stream ends without an `end` event. To follow the run further, connect again.
 - During quiet periods the server writes an SSE comment (`: ping`) every 15
   seconds as a keep-alive, which also detects disconnected clients.
 
@@ -1360,8 +1362,8 @@ store cannot answer:
   workflow with no schedule, because the request is not validated without a
   store. The request writes nothing.
 - A store operation of the backfill fails with an I/O error, takes longer
-  than 10 seconds, or meets a run document that it cannot read, or the state
-  store stops during the request, as on a reload of the `state` section.
+  than 10 seconds, or meets a run document that it cannot read, or an edit
+  leaves the daemon without a store during the request.
   The runs written before the fault stay, a write that timed out can still
   land, and the same request then answers `200` and counts those runs in
   `existing`. A run
@@ -1397,8 +1399,9 @@ configured; the `error` says which.
 An SSE stream of a *running* task instance's live captured output, in the
 same event shape as [`GET /jobs/{name}/logs`](#get-jobsnamelogs). A finished
 instance's buffer is not retained, so the stream then ends immediately with
-`event: end` and `{"reason": "no-output"}`. `404` if the DAG is not
-configured.
+`event: end` and `{"reason": "no-output"}`. When a reload replaces or stops the
+web server, the stream also ends with `event: end`, although the task goes on.
+`404` if the DAG is not configured.
 
 ### State inspector endpoints
 
@@ -2117,22 +2120,23 @@ reload from the scheduler loop:
 - If a server is running and the new `web` config differs from the running one,
   the server restarts on reload. A change to any `web` field (including
   `headers`, `authToken`, or `socketMode`) triggers a restart. The daemon builds
-  the replacement first and stops the running server (`web_runner.cleanup()`)
-  after that, so a replacement that fails to build leaves the running server in
-  place.
+  the replacement first and stops the running server after that, so a
+  replacement that fails to build leaves the running server in place.
 - An `http://` listener keeps its socket through a restart, and the replacement
   accepts new connections on it, so no other process can bind the port in
   between. An `https://` or `unix://` listener closes with the running server
   and binds again for the replacement.
-- If the new `web` config is absent or its `listen` list is empty, the running
-  server stops and every listener closes.
-- The server starts when `web` is present, `listen` is nonempty, and no server
-  is running.
+- If the new configuration has no `web` section, the running server stops and
+  every listener closes.
+- A server that a reload replaces or stops accepts requests on its open
+  connections for another quarter of a second. Then it closes its idle
+  connections and ends its SSE log streams. Requests that have arrived in full
+  get up to two minutes to finish, while the scheduler and the replacement
+  carry on.
+- The server starts when `web` is present and no server is running.
 - A reload also restarts the server when the `web.tls` files changed on disk
   under unchanged config (an in-place certificate rotation), because the
-  `SSLContext` is built once per start. Open connections, including SSE log
-  streams, are dropped and reconnect. See
-  [listener TLS](Listener-TLS).
+  `SSLContext` is built once per start. See [listener TLS](Listener-TLS).
 - Each `listen` address is bound independently. A bad URL (`ValueError`) or a bind
   failure (`OSError`, for example address already in use) on one address is
   logged as a warning (`web: could not listen on <addr>: ...`) and skipped. The
@@ -2140,10 +2144,12 @@ reload from the scheduler loop:
 - The `web: started listening on <addr>` log line is emitted only after the bind
   succeeds.
 - On shutdown, the running server is stopped after currently running jobs
-  finish. On Windows, you trigger graceful shutdown with Ctrl-C or Ctrl-Break
-  rather than `SIGTERM` as on POSIX. The daemon still finishes
-  currently-running jobs before stopping the server, identical to POSIX
-  behavior. See [running on Windows](Running-on-Windows).
+  finish. Requests in progress then get up to four seconds, but the daemon
+  doesn't wait for a client that is still receiving its answer over `https://`.
+  On Windows, you trigger graceful shutdown with Ctrl-C or Ctrl-Break rather
+  than `SIGTERM` as on POSIX. The daemon still finishes currently-running jobs
+  before stopping the server, identical to POSIX behavior. See
+  [running on Windows](Running-on-Windows).
 
 A `ConfigError` raised while resolving `authToken` (empty token or unreadable
 `fromFile`) propagates out of `start_stop_web_app` and is caught by the reload
@@ -2189,7 +2195,7 @@ section but `jobApi.enabled: false`, never starts it and injects nothing.
 | `maxArtifactBytes` | int | `67108864` (64 MiB) | Reject an artifact payload larger than this many bytes with `413`. `0` means no limit. |
 | `lockTtlSeconds` | float | `30` | Default lease TTL for a job lock (minimum `5`; a smaller value is a `ConfigError`). The daemon renews it at a third of the TTL while the job holds it. |
 | `allowNonLoopbackBind` | bool | `false` | Explicit opt-in for a non-loopback `listen` host; without it such a host is a `ConfigError` (the endpoint serves per-run tokens and staged secrets). Combined with a plaintext `http://` listen it logs a warning at startup naming the exposure. |
-| `tls` | map (`cert`/`key`/`ca`) | (none) | Serves an `https://` `listen` from `cert`/`key` (required together). `ca` is the trust anchor injected into jobs as `CRONSTABLE_STATE_CACERT` so the job CLI can verify an internally-issued certificate. The context is built once at startup: rotating these files needs a daemon restart. See [listener TLS](Listener-TLS). |
+| `tls` | map (`cert`/`key`/`ca`) | (none) | Serves an `https://` `listen` from `cert`/`key` (required together). `ca` is the trust anchor injected into jobs as `CRONSTABLE_STATE_CACERT` so the job CLI can verify an internally-issued certificate. When the `cert` or `key` file changes, the next reload pass restarts the listener. See [listener TLS](Listener-TLS#certificate-rotation). |
 
 The server derives its own transport-level body cap from these limits (the
 larger of the two, plus envelope headroom), so an oversized request body is
@@ -2232,7 +2238,7 @@ so the response tells a caller nothing beyond the status. Other outcomes:
 | `413` | A value or artifact larger than the configured `maxValueBytes` / `maxArtifactBytes`. | `{"error": "..."}` |
 | `404` | A `get` for a key, cursor, artifact, or secret that is not set. The reason names it, and the scoped three name the scope too. | `{"error": "..."}` |
 | `500` | An unexpected failure inside the endpoint. The reason is in the cronstable log, not the body. | `{"error": "..."}` |
-| `503` | The state store is unavailable or a backend call timed out. | `{"error": "..."}` |
+| `503` | The state store moved or is unavailable, a backend call timed out, or the run ended during a lock request. | `{"error": "..."}` |
 
 ### Scopes
 
@@ -2283,9 +2289,12 @@ window (`0` is a permanent claim).
 The lock is a fleet-wide mutex (or a semaphore, with `permits > 1`) held as a
 TTL lease that the daemon renews for as long as the job holds it and releases
 the instant the job releases it or the run ends, so a job that crashes or does
-not unlock never leaks a lock. `permits` outside `1`-`1024` is rejected up
-front with a `400`: the acquire pass probes permits sequentially, so the cap
-keeps a fully-contended pass bounded.
+not unlock never leaks a lock. An edit that changes the store or removes
+`state:` ends the renewal, and the lease then expires in the previous store.
+See [the injected environment](Durable-State#the-injected-environment).
+`permits` outside `1`-`1024` is rejected up front with a `400`: the acquire
+pass probes permits sequentially, so the cap keeps a fully-contended pass
+bounded.
 
 `wait: true` retries for up to `blockSeconds` before giving up. Without it the
 call makes a single pass over the permits and returns `{acquired: false}` when

@@ -18,6 +18,23 @@
   self-test, the access token prompt, the wallboard, the zen screensaver,
   and the Pair a device panel all open in that theme. The page's
   `color-scheme` metadata names the variant in use, light or dark.
+- The dashboard loads in a browser that blocks site storage. It starts with
+  the default settings, and a token that you enter or a setting that you
+  change lasts until you close or reload the page.
+- The dashboard's **Next at** column shows the minute that a job runs in,
+  even when the browser's clock and the daemon's differ by a few seconds.
+- When you enter or change the access token, the dashboard's header shows
+  the daemon's version and job-set ID without a page reload.
+- When you enter or change the access token, the dashboard's open panels
+  load right away: **node resources**, **schedule load**, the **activity
+  heatmap**, and a job's **Resources** tab. A request that still carries the
+  old token doesn't reopen the token prompt.
+- If you left the **activity heatmap** open, it fills as soon as the
+  dashboard loads.
+- The **node resources** card and a job's **Resources** tab recover on
+  their own after a failed read, for example when the daemon restarts.
+  A read that fails late doesn't replace newer data in the **Resources** or
+  **History** tab.
 - A job's `schedule` reads the `@reboot` nickname in any letter case and
   with whitespace around it, as `GET /schedule/preview` and the schedule
   preview in the web and terminal dashboards do. For example,
@@ -49,6 +66,268 @@
 - `cronstable explain` exits `1` for an expression that cronstable rejects
   and for an unknown time zone, with the reason on stderr. Lint findings
   leave the exit status at `0`.
+- Each paired device gets a `collapseId` and a `flapId` of its own for an
+  alert, so a relay can't tell from them that two devices belong to one
+  installation. Both IDs cover the device's push token. Every node that
+  shares the device registry derives the same `collapseId` for an alert to
+  a device. The daemon ignores cookies from the relay and opens a separate
+  connection for each request, because a cookie or a shared connection could
+  link the devices too. Thanks to @hufng07 for reporting that equal IDs let a
+  relay link devices.
+- Upgrade every node of a cluster together. While 1.2.78 runs beside an
+  earlier version, an alert that nodes of both versions report can reach a
+  device twice. An alert that a daemon raises again after the upgrade, such
+  as one for a late run or for an approval gate that still waits, appears
+  beside the earlier notification instead of replacing it. A job that the
+  relay is suppressing for flapping starts a new flap budget after the
+  upgrade.
+- A redirect from the push relay counts as a failed delivery: the alert
+  doesn't reach the device, and the log and the test alert say so. Following
+  one could post an alert to a service that only the daemon can reach. If
+  `push.relay.url` names an address that redirects, set it to the relay's
+  final address before you upgrade.
+- The daemon keeps only the start of an error reply from the push relay, so
+  a relay can't use up the daemon's memory or fill its log with a large one.
+  The log quotes the reply, so a relay can't write log lines of its own.
+- A push alert that cronstable raises while it starts, such as one for a
+  workflow run that a crash interrupted or for a job whose overdue retry
+  fails right away, reaches the paired devices. An approval gate that still
+  waits is announced again after a restart, or when another node takes over
+  its run, on the devices as through every other reporter.
+- If the push device registry can't be read after you edit `push:` or
+  `state:`, alerts go to the devices that the daemon already knew.
+- The first alert after an edit of `push:` reads the device registry again, so
+  it counts a device that you paired or removed during the edit.
+- A damaged record in the push device registry affects only its own device.
+  A field that holds a value of the wrong type reads as empty, or as text for
+  a number in `id`, and the other devices stay listed and get their alerts.
+  The log names the record and the empty field once, without the value.
+- A workflow task that cronstable launches at startup, to continue a run that
+  a crash or a restart interrupted, can use the job state commands, such as
+  `cronstable artifact`, `cronstable state`, and `cronstable secret`. So can
+  a job whose retry is overdue at startup.
+- After a crash or a restart, jobs and the web page start without waiting for
+  the interrupted workflow runs, which continue in the background. If the
+  configuration has pools, the next tasks of these runs go first, so scheduled
+  workflow runs, retries, and sensors can start late.
+- With the default `onMissed: skip`, a workflow run that falls due while a
+  starting cronstable reads its configuration and state isn't lost. It starts
+  late, unless its `startingDeadlineSeconds` has passed. If several runs of a
+  workflow fall due in that time, only the last one starts. With leader
+  election, this needs `clusterPolicy: EveryNode`, or a state store that the
+  nodes share and a node that leads as soon as it has started.
+- The alert for a failed workflow run goes out even if the run ends while
+  cronstable scans the stored runs.
+- If you accept the same recovery preview again after another node deleted its
+  run, the daemon treats the run as a new one. It doesn't start a running task
+  a second time, and the alert for a failure goes out.
+- Several jobs or workflow tasks can enter a pool at the same moment after a
+  start or an edit of `state:`. Jobs with `concurrencyScope: cluster` that
+  are due together get their cluster-wide slots too. The first ones check the
+  state store's file locks, and simultaneous checks don't disturb each other.
+- A job that enters a pool costs the same number of store operations, however
+  many start at the same time. At a low `maxOpsPerSecond` or on a very slow
+  network share, many pooled jobs can still make the others start several
+  seconds late.
+- When cronstable stops during a workflow run, it starts no further task after
+  its last running job ends, so it can't exit before a task that it started.
+  The run continues when the daemon starts again, or on another node that
+  shares the state store. If the last job fails the run, cronstable waits up
+  to five seconds for the run's notification. The daemon that you stop for the
+  upgrade is still the earlier version, so upgrade while no workflow runs.
+- If a container restarts while a workflow task runs, the task counts as
+  interrupted: it gets its next attempt, or its run fails. That also holds if
+  the new daemon, one of its threads, or one of its jobs has the process ID
+  that the task had.
+- When cronstable stops, a job that waits in a pool doesn't start. It keeps
+  its place in the pool for the next start.
+- With a `state:` section, a process that an `@reboot` job with
+  `maximumRetries: -1` supervises starts again when the daemon restarts,
+  after a normal stop and after a `SIGKILL`, unless it ended with exit code
+  `0`. The packaged systemd unit sends a `SIGKILL` after 90 seconds, because
+  the daemon waits for the process. On a shared state store, each host
+  starts its own copy again once every host has this version. With leader
+  election, or with a `pool` on a shared state store, the job needs
+  `clusterPolicy: EveryNode`. A container needs a fixed host name if the job
+  uses a `pool`. If the state store fails or is slow when the daemon starts,
+  or `maxOpsPerSecond` is low, the process can start a few minutes late. At a
+  very low limit, a process that started or failed shortly before a crash can
+  stay down, and one that had just finished can run again. If the queue of
+  the job's pool is full, the process starts once the pool has room. In a
+  pool too, only one copy starts after the computer crashed or was suspended.
+- The daemon that you stop for the upgrade is still the earlier version, and
+  a normal stop of it can leave such a process down. After a crash of the
+  computer, the earlier version can also leave two copies of a process in a
+  pool or, with `concurrencyPolicy: Forbid`, a pool that starts no other job
+  until the `queueTimeout` of the process ends. In each case, change a
+  setting of the process's job, such as `maximumDelay`, and restart
+  cronstable. If you start the job by hand instead, cronstable doesn't
+  restart the process when it ends. If several hosts share a state store,
+  the earlier version can also leave an old retry of an `@reboot` job in it.
+  The job then runs once more after the upgrade, even if it has succeeded
+  since.
+- With a `state:` section, a job that fails while cronstable stops keeps its
+  next retry, so it runs again after the next start, however long the daemon
+  was down. To limit how late that can be, set `startingDeadlineSeconds`. An
+  `@reboot` job with `maximumRetries: -1` ignores that limit. A stop while the
+  job's `onFailure` report goes out or while a retry starts keeps the retry
+  too, and no `onPermanentFailure` report goes out.
+- With a `state:` section, set `maximumRetries: 0`, leave `onMissed` at
+  `skip`, and set no `pool` for a job that restarts cronstable or the
+  computer. For a workflow task that does so, leave `retries` at `0`. The stop
+  can make such a job fail, for example because it signals the job or because
+  the job runs into its `executionTimeout`. Its retry or late run then
+  restarts cronstable or the computer again. So does the queue of a pool,
+  which starts a run again that was cut off.
+- With `onMissed: run-all`, catch-up counts every run that a job missed
+  between its last run and the start of the daemon, even if this node runs the
+  job again or an earlier leader runs it on schedule before the count. With
+  `run-once`, any run after the start, such as a retry, counts as the late
+  run. A scheduled run that waits in a pool when cronstable stops runs once
+  after the next start, and its `queueTimeout` starts again then. If a job's
+  last catch-up run succeeds while cronstable stops, the next start doesn't
+  repeat it. If cronstable stops or crashes once the late run of a pooled
+  `run-once` job is on record, the next start still makes up for runs that the
+  job misses after that.
+- When a stop cancels the launch of a job, cronstable gives back the job's
+  cluster-wide slot and its pool slots at once. The next daemon can then
+  start a run that it owes, such as a missed run or a retry, without waiting
+  up to 30 seconds.
+- If the state store refuses to record the end of a pooled job or a workflow
+  task, a daemon that stops tries once more before it exits. The next daemon
+  then doesn't run the job again or fail the task. The last records of a stop
+  don't count against `maxOpsPerSecond`, so a low limit can't keep them out of
+  the store. The boot markers of `@reboot` jobs don't count against it either,
+  so even at a low limit, a start can tell which of these jobs have run. The
+  records of retries and of runs in progress let other operations go first, so
+  that after a restart, the supervised processes leave room for the run
+  records of other jobs. At a limit of 1, the store can still miss some of
+  them.
+- A webhook report doesn't follow a redirect, and the log shows an error. If
+  `webhook.url` names an address that only redirects, for example from `http`
+  to `https` or to the same path with a slash at the end, set it to the final
+  address before you upgrade. A server that accepts a report and then
+  redirects, such as a Google Apps Script web app, still gets it. The daemon
+  keeps only the start of an error page from the webhook's server, and the
+  log quotes it without the longer parts of the URL, such as a token.
+- The daemon closes the connection to a webhook's server after each report, so
+  the server can't fill the daemon's memory with data that it sends later.
+  Each report opens a new connection, so it needs a working name server even
+  if another report went to the same webhook a minute earlier.
+- A webhook's server has 30 seconds after its response or the timeout to read
+  the rest of a report, over `http` as over `https`. Then the daemon cuts the
+  connection, so a server that never reads can't gradually use up the daemon's
+  file descriptors, which would keep jobs from starting.
+- With uvloop, which the release binaries for most platforms and the `amd64`,
+  `amd64v3`, and `arm64` images include, a webhook's server or a push relay
+  can't fill the daemon's memory or hold up its jobs with data that it sends
+  while a report or an alert is on its way, for example with a stream of
+  `100 Continue` responses. A server that resets each new `https` connection
+  at once, such as a load balancer without a backend, can't crash the daemon
+  or cost it run records.
+- Push alerts that go out at the same moment share one name lookup, as webhook
+  reports do, so a slow name server doesn't use up the timeout of each alert.
+- Mail reports that wait for a name server, for example while it's down, don't
+  use up the timeouts of webhook reports, push alerts, and requests to cluster
+  peers, and they don't delay other jobs. With uvloop, all jobs wait if the
+  daemon opens a listener in that time, for example after an edit of
+  `web.listen`. A retry waits for the reports of the failed run.
+- A run doesn't wait for its statsd metrics, for example while a name server
+  is down. The metrics go out in the background, the start metric first, and
+  `duration` covers only the run. When cronstable stops, it waits for the
+  metrics that are under way.
+- When an edit of `web:`, a renewed token, or a renewed certificate replaces
+  the web server, jobs start on schedule, and requests that have just arrived
+  get their answers. The old server finishes its requests in the background
+  and has up to two minutes for them.
+- When cronstable stops, requests in progress get up to four seconds, on the
+  web server, on the cluster listener, and on the job API. A long download
+  over a slow connection can be cut off.
+- When the reader of a live log falls far behind, cronstable stops with exit
+  code `0`, and an edit of `web:` takes effect.
+- When an edit of `web:` cuts off the live log of a job, the log ends without
+  an `end` event, because the run goes on. The web and terminal dashboards
+  connect again and show the run up to its last line.
+- When you edit `state:` while jobs run, the jobs keep their locks, and their
+  `cronstable` commands keep working. A job that waits for a lock keeps
+  waiting, other jobs start on schedule, and cronstable records the runs that
+  end during the edit. When the certificate of the job API is renewed, running
+  jobs also keep their locks, and their commands keep working if
+  `jobApi.listen` names a port.
+- An edit that changes `jobApi.listen` or sets `jobApi.enabled: false` ends
+  the access of running jobs, and cronstable holds their locks until they
+  end. An edit that changes the store (`path` or `deploymentId`) or removes
+  `state:` also ends their access, and other jobs can take their locks. A
+  command that waits for a lock then fails with exit code `1`.
+- An edit of `state:` that keeps the store leaves workflows alone: a run that
+  is starting several tasks starts all of them, and a run that falls due
+  meanwhile starts once the edit is applied. If the edit changes the store, a
+  run that is due at that moment starts in the new store, unless a node might
+  already have started it. When you undo that edit, a run in the old store
+  starts the rest of its tasks.
+- After the computer slept, a workflow with `onMissed: run-all` catches up on
+  the missed runs even if the computer wakes in the minute of a scheduled run.
+- When another node takes over the leadership, the main loop of the former
+  leader stays idle, even while scheduled workflow runs are due.
+- A job keeps its lock, and a node keeps its workflow runs, when the state
+  store fails to write a renewal, because cronstable tries again. As long as
+  the store stays the same, the other jobs of the same daemon can't take the
+  lock of a running job, even after the computer slept for hours.
+- If a node couldn't renew its lease on a workflow run for a while, it waits
+  for a renewal before it starts the next task. Nodes whose clocks differ by a
+  few seconds then don't both start that task.
+- If the state store can't be opened after an edit of `state:`, a node keeps
+  the cluster-wide slots of its running jobs and the workflow runs with a task
+  in progress, so no other node starts them a second time. Another node can
+  take over its other workflow runs.
+- When cronstable stops, it tries again to record a pause or resume that the
+  state store couldn't record. The pause or resume then survives the restart.
+- cronstable reads and writes JSON with Python's standard library on every
+  platform. The `speedups` extra, the release binaries, and the container
+  images leave out `orjson`, because four of its published vulnerabilities
+  have no fixed release: GHSA-x24x-6cph-g679, GHSA-8w9h-qcf8-jg86,
+  GHSA-gxwc-9pfr-x84p, and GHSA-xx49-6mph-j9xm.
+- A `pip` upgrade leaves an installed `orjson` in place, and cronstable
+  doesn't import it. To remove it, run `pip uninstall orjson`.
+- Large JSON documents take two to four times as long to read and write as
+  they do with `orjson`. Encoding a 1,000-task run document measures 1.1 ms
+  locally against 0.3 ms, parsing it 0.8 ms against 0.3 ms, and a
+  `GET /jobs` response for 500 jobs 2.2 ms against 1.0 ms. The performance
+  report of this release runs both versions without `orjson`, so it leaves
+  this cost out.
+- An API or MCP response that holds a non-finite number gives it as `null`
+  on every platform.
+- A classic crontab whose file name isn't valid UTF-8 can't end the daemon or
+  keep a cluster from electing a leader. The job names show each invalid byte
+  as an escape, for example `caf\udce9.cron:1`. After the upgrade, these jobs
+  start a new run history, an `@reboot` job among them runs once more, and
+  the job-set ID changes.
+- A deeply nested XCom list can't crash the daemon, whatever the system's
+  default thread stack size. The mapped task that reads the list gets an
+  empty fan-out.
+- On macOS, a daemon that runs as root can start a job whose group ID is
+  greater than 2147483647, such as one that sets `user: nobody`.
+- At log level `DEBUG`, a job that sets `user` or `group` runs as it does at
+  other levels: its stderr holds only the job's own output, and a log line
+  can't hang its launch.
+- The Windows and macOS binaries, every `amd64v3` binary and image, and the
+  glibc Linux binaries for `amd64`, `arm64`, `ppc64le`, `s390x`, and `armv7`
+  run CPython 3.15.3. On Windows, a listener stays open when a client resets
+  its connection (gh-93821). The Windows and Linux builds in this list bundle
+  zstd 1.6.0, which fixes CVE-2026-124851.
+- The `speedups` extra requires `uvloop` 0.19.0 or later, but earlier than
+  0.24. Under a daemon that runs as root, uvloop 0.24.0 can't start a job
+  that sets `user`, and its manylinux wheels fail every job launch on a host
+  with glibc earlier than 2.26. The container images and the release
+  binaries that include uvloop take it under the same limit. An existing
+  installation keeps uvloop 0.24.0 until you install the extra again, for
+  example with `pip install --upgrade "cronstable[speedups]"`.
+- On macOS, a daemon that runs as root uses Python's standard event loop
+  instead of uvloop, which can't start a job that sets `user` there.
+- Before a release binary bundles uvloop, its build launches a subprocess
+  on a uvloop event loop the way the job launcher does, in a new session
+  and with pipes for stdout and stderr. A build where that launch fails
+  leaves uvloop out, and its binary runs on stock asyncio.
 
 ## 1.2.77
 

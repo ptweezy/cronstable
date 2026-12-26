@@ -6531,15 +6531,13 @@ var qrcode = function() {
   };
   function loadPrefs() {
     for (const k of Object.keys(prefs)) {
-      const raw = localStorage.getItem(PREF_PREFIX + k);
-      if (raw == null) continue;
       // Retain the default if a stored value has a different type.
       // A nonnumeric pollMs could disable polling, and an invalid truthy
       // value could enable a boolean preference.
       try {
-        const v = JSON.parse(raw);
+        const v = JSON.parse(localStorage.getItem(PREF_PREFIX + k));
         if (v !== null && typeof v === typeof prefs[k]) prefs[k] = v;
-      } catch (_) { /* ignore */ }
+      } catch (_) { /* unreadable value, or the browser blocks site storage */ }
     }
   }
   function savePref(k) { try { localStorage.setItem(PREF_PREFIX + k, JSON.stringify(prefs[k])); } catch (_) {} }
@@ -6584,7 +6582,7 @@ var qrcode = function() {
     radar: { items: [], sig: null },   // next-fire radar: [{name, t, c}] sorted by instant (+ render signature)
     week: { items: [], bounds: null, inputSig: null, dirty: false },  // week calendar: fires over the next 7 local days
     wallboard: false,          // TV kiosk mode active
-    heat: { cache: {}, loading: false },   // activity heatmap: name -> {at, runs:[{t,o}]}
+    heat: { cache: { __proto__: null }, loading: false },   // activity heatmap: name -> {at, runs:[{t,o}]}
     // schedule pressure: the daemon's /schedule/pressure + /duplicates
     // payloads, cached with a TTL (the fleet forecast only moves by the
     // minute, so per-poll refetching would be waste)
@@ -6618,7 +6616,18 @@ var qrcode = function() {
   // ===================================================================
   //  auth-aware fetch
   // ===================================================================
-  function token() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
+  // A token that the browser refuses to store. It lasts as long as the page.
+  let unstoredToken = "";
+  function token() {
+    if (unstoredToken) return unstoredToken;
+    try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) { return ""; }
+  }
+  function saveToken(v) {
+    unstoredToken = "";
+    // the removal comes first, so a full storage never keeps the old token
+    try { sessionStorage.removeItem(TOKEN_KEY); if (v) sessionStorage.setItem(TOKEN_KEY, v); }
+    catch (_) { unstoredToken = v; }
+  }
   // Scope-aware chrome. state.auth is the /whoami payload: null means the
   // probe has not resolved yet, and `allScopes` covers both the open daemon
   // (no auth middleware) and an all-scopes token. The full UI shows in all
@@ -6667,7 +6676,7 @@ var qrcode = function() {
   const API_TIMEOUT_MS = 20000;
   async function apiFetch(path, opts) {
     opts = opts || {};
-    opts.headers = authHeaders(opts.headers);
+    const extra = opts.headers;
     if (!opts.signal) {
       // The SSE tails pass their own signal and are exempt (a tail is
       // legitimately open-ended). The timer spans the body reads too (a
@@ -6677,7 +6686,13 @@ var qrcode = function() {
       opts.signal = ctl.signal;
       setTimeout(() => ctl.abort(), API_TIMEOUT_MS);
     }
-    const res = await fetch(path, opts);
+    let sent, res;
+    do {
+      sent = token();
+      opts.headers = authHeaders(extra);
+      res = await fetch(path, opts);
+      // a 401 for a token replaced meanwhile: ask again with the new one
+    } while (res.status === 401 && sent !== token());
     if (res.status === 401) { openModal({ required: true }); throw new Error("unauthorized"); }
     return res;
   }
@@ -6746,7 +6761,13 @@ var qrcode = function() {
   function nextRunAt(job) {
     // Anchor the absolute target once per response. Recombining Date.now()
     // and performance.now() on every render can drift across a minute edge.
-    return job.scheduled_in == null ? null : state.fetchedWallAt + job.scheduled_in * 1000;
+    // The two clocks, the network, and the age of the response move the sum,
+    // so take the nearest instant whose second the schedule names.
+    if (job.scheduled_in == null) return null;
+    const at = state.fetchedWallAt / 1000 + job.scheduled_in;
+    const secs = (parseCron(schedOf(job)).second || {}).values || [];
+    const near = secs.length ? secs.map((s) => Math.round((at - s) / 60) * 60 + s) : [Math.round(at)];
+    return near.reduce((a, b) => (Math.abs(b - at) < Math.abs(a - at) ? b : a)) * 1000;
   }
   function queuedEntries(job) { return (job.pool || {}).queued || []; }
   function capturesLogs(job) { return !!(job.captureStdout || job.captureStderr || (job.verification || {}).configured); }
@@ -8681,7 +8702,7 @@ var qrcode = function() {
       if (r.status === 404) return false;
       if (r.ok) {
         const d = await r.json();
-        const cache = {};
+        const cache = { __proto__: null };
         for (const name of Object.keys(d.jobs || {})) cache[name] = { at: performance.now(), runs: (d.jobs[name] || []).map((x) => ({ t: x.started_at, o: x.outcome })) };
         state.heat.cache = cache;
       }
@@ -9301,6 +9322,8 @@ var qrcode = function() {
       if (state.mitigate.open) renderMitList();
       if (prefs.radar) { computeRadar(); renderRadar(); }
       if (prefs.week) { computeWeek(); renderWeek(); }
+      // until the first jobs arrive, the heatmap draws no rows
+      if (first) renderHeatmap();
       if (state.wallboard) renderWallboard();
       zenGovernor();
       loadCluster();
@@ -9607,14 +9630,17 @@ var qrcode = function() {
   }
 
   // GET path -> parsed JSON, or null after painting "could not load <what>"
-  // into the pane (a 401 stays silent: apiFetch's modal drives re-auth)
-  async function fetchJsonInto(path, pane, what) {
+  // into the pane, unless current() says that a newer read replaced this one.
+  // A 401 is silent and gives undefined: apiFetch's modal drives re-auth, and
+  // tokenChanged loads the panel again.
+  async function fetchJsonInto(path, pane, what, current) {
     try {
       const res = await apiFetch(path);
       if (!res.ok) throw new Error("HTTP " + res.status);
       return await res.json();
     } catch (e) {
-      if (e.message !== "unauthorized") pane.innerHTML = '<div class="term-empty">could not load ' + what + "</div>";
+      if (e.message === "unauthorized") return undefined;
+      if (!current || current()) pane.innerHTML = '<div class="term-empty">could not load ' + what + "</div>";
       return null;
     }
   }
@@ -9782,7 +9808,7 @@ var qrcode = function() {
     const seq = ++historySeq;
     state.historyKey = historyKey(state.byName[name]);
     if (!quiet) { box.innerHTML = '<div class="term-empty">loading run history…</div>'; historyBody = null; }
-    const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/runs", quiet ? el("div") : box, "history");
+    const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/runs", quiet ? el("div") : box, "history", () => seq === historySeq);
     if (seq !== historySeq) return;
     if (data == null) { state.historyKey = null; return; }  // the next poll retries
     if (state.drawerJob !== name) return; // drawer changed while loading
@@ -10020,10 +10046,11 @@ var qrcode = function() {
     const box = $("resourcesPane");
     if (!resPane.data || resPane.data.name !== name) box.innerHTML = '<div class="term-empty">loading resource data…</div>';
     const seq = ++resPane.seq;
-    const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/resources", box, "resource data");
-    if (data == null) return;
+    const data = await fetchJsonInto("/jobs/" + encodeURIComponent(name) + "/resources", box, "resource data", () => seq === resPane.seq);
     // stale guard: the drawer moved on (or the tab changed) while loading
     if (seq !== resPane.seq || state.drawerJob !== name || state.tab !== "resources") return;
+    if (data === null) resPane.timer = setTimeout(() => renderResources(name), Math.max(500, prefs.resMs || 2000));
+    if (!data) return;
     resPane.data = data;
     const live = data.live || [], runs = data.runs || [];
     // nothing sampled: a capped job lists its runs' limits records instead
@@ -10147,8 +10174,9 @@ var qrcode = function() {
     nodeHistStop();
     if (!prefs.nodeCard) return;
     const data = await fetchJsonInto("/node/history", $("nodeCardBody"), "node history");
-    if (data == null) return;
     if (!prefs.nodeCard) return; // toggled off while loading
+    if (data === null) nodeHist.timer = setTimeout(loadNodeHistory, 5000);
+    if (!data) return;
     const pts = data.points || [];
     if (!data.enabled) {
       $("nodeCardBody").innerHTML = '<div class="term-empty">Node history is unavailable (web.nodeHistory is off, or psutil could not read this host).</div>';
@@ -11332,7 +11360,10 @@ var qrcode = function() {
     $("pairPayload").textContent = "";
     $("pairQr").textContent = "";
     hashPending = true;
-    updateAuthBtn(); closeModal(); loadWhoami(); loadJobs();
+    updateAuthBtn(); closeModal(); loadWhoami(); loadJobs(); loadVersion(); loadJobSetId();
+    // each loads only if its panel is open
+    loadHeatmap(true); loadPressure(true); loadNodeHistory();
+    if (state.drawerJob && state.tab === "resources") renderResources(state.drawerJob);
   }
 
   // A "warn" toast reports an action that went through with a caveat. It
@@ -13308,12 +13339,8 @@ var qrcode = function() {
     $("helpWrap").addEventListener("click", (e) => { if (e.target === $("helpWrap")) closeHelp(); });
 
     // token modal
-    $("tokenSave").addEventListener("click", () => {
-      const v = $("tokenInput").value.trim();
-      if (v) sessionStorage.setItem(TOKEN_KEY, v); else sessionStorage.removeItem(TOKEN_KEY);
-      tokenChanged();
-    });
-    $("tokenClear").addEventListener("click", () => { sessionStorage.removeItem(TOKEN_KEY); tokenChanged(); });
+    $("tokenSave").addEventListener("click", () => { saveToken($("tokenInput").value.trim()); tokenChanged(); });
+    $("tokenClear").addEventListener("click", () => { saveToken(""); tokenChanged(); });
     $("tokenCancel").addEventListener("click", closeModal);
     $("modalWrap").addEventListener("click", (e) => { if (e.target === $("modalWrap")) closeModal(); });
     // Saving closes the modal, and closing it returns focus to the control

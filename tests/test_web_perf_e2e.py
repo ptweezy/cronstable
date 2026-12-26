@@ -274,8 +274,9 @@ def _daily_job():
 # Reads the "Next at" label and the rows kept since the last read.
 _NEXT_AT = """() => {
   const state = window.__perf.state();
-  const at = new Date(
-    state.fetchedWallAt + state.jobs[0].scheduled_in * 1000);
+  // the job fires on the full minute
+  const at = new Date(Math.round(
+    (state.fetchedWallAt / 1000 + state.jobs[0].scheduled_in) / 60) * 60000);
   const rows = [...document.querySelectorAll('#rows tr[data-job]')];
   const kept = rows.filter((tr) => tr.__kept).length;
   rows.forEach((tr) => { tr.__kept = true; });

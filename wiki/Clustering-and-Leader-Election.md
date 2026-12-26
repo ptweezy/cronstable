@@ -584,7 +584,11 @@ jobs:
 Notes:
 
 * `clusterPolicy` is **inert unless `cluster.electLeader` is on**. Without
-  election, every job runs on every instance regardless of its policy.
+  election, every job runs on every instance regardless of its policy. The
+  exception is a [resource pool](Resource-Pools): any daemon that shares the
+  store can take a queued run. A run that you start by hand stays with the
+  daemon that queued it, and so does every run of a job with
+  `clusterPolicy: EveryNode`.
 
 * When election is configured but no manager is running (for example, the
   listener failed to start), `Leader` jobs **fail closed** (skip), while

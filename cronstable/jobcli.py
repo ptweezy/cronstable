@@ -102,10 +102,10 @@ def _endpoint() -> tuple[str, str]:
 # The verifying openers, keyed by the CA path that produced them.  Built once
 # each for the same reason _OPENER is a module global: `lock run` makes two
 # requests (the acquire, then the release in its finally), and re-reading and
-# re-parsing the CA PEM for the second one buys nothing, since the injected
-# environment cannot change under a running CLI process.  Keyed by path rather
-# than held in a single slot so the cache can never hand back an opener built
-# for a DIFFERENT CA than the one the environment currently names.
+# re-parsing the CA PEM for the second one buys nothing unless a renewal
+# replaced the file meanwhile, in which case `lock run` empties this.  Keyed
+# by path rather than held in a single slot so the cache can never hand back
+# an opener built for a DIFFERENT CA than the one the environment names.
 _TLS_OPENERS: dict[str, urllib.request.OpenerDirector] = {}
 
 
@@ -680,7 +680,14 @@ def _cmd_lock(args: argparse.Namespace) -> int:
             # prompt release lets a peer proceed at once.
             if token is not None:
                 try:
-                    _lock_release(token)
+                    try:
+                        _lock_release(token)
+                    except _CliError as ex:
+                        if not isinstance(ex.__cause__, webclient.TLSError):
+                            raise
+                        # a renewal can have replaced the CA file meanwhile
+                        _TLS_OPENERS.clear()
+                        _lock_release(token)
                 except _CliError:
                     pass
     raise _CliError("unknown lock action {!r}".format(args.lock_command))

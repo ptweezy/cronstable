@@ -14,6 +14,11 @@ from urllib.parse import urlsplit
 
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 
+# How long a stopping listener waits for its requests, in seconds. aiohttp
+# waits this long for their answers, and once more after it ends their bodies.
+# Short, because the daemon waits, too.
+SHUTDOWN_TIMEOUT = 2.0
+
 # The characters of an IPv4 address in any form the socket layer reads.
 _IPV4_FORM = re.compile(r"[0-9A-Fa-fXx.]+")
 

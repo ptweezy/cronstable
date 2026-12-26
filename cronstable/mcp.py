@@ -32,7 +32,6 @@ revision.
 
 import base64
 import binascii
-import json as _stdlib_json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterator
@@ -237,20 +236,8 @@ class _ToolInputError(Exception):
 
 
 def _dumps(obj: Any) -> bytes:
-    """Serialize a response body to JSON bytes.
-
-    An MCP payload is a transient response (never a durable, cross-fleet
-    record), so the orjson-accelerated :func:`cronstable._json.dumps_bytes`
-    runs ``trusted`` and skips the portability walk, as the REST encoder
-    (:func:`cronstable.cron._json_response`) does. The stdlib fallback
-    encodes any value the fast path refuses, such as a non-finite float on
-    the stdlib flavour, so no such value can 500 the endpoint. orjson
-    writes a non-finite float as ``null``.
-    """
-    try:
-        return _json.dumps_bytes(obj, trusted=True)
-    except (_json.UnsupportedValue, ValueError, TypeError):
-        return _stdlib_json.dumps(obj, default=str).encode("utf-8")
+    """Serialize a response body to JSON bytes, as the REST encoder does."""
+    return _json.response_bytes(obj)
 
 
 # Prometheus exposition line: metric name, optional {labels}, then a value.

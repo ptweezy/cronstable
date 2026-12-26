@@ -20,12 +20,14 @@ import json
 import os
 import socket
 import socketserver
+import time
+import types
 import zlib
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from cronstable import cronexpr
+from cronstable import cronexpr, state
 from cronstable.config import parse_config_string
 from cronstable.state import FilesystemStateBackend
 
@@ -103,9 +105,6 @@ async def start_state(cron, cfg):
 async def stop_cron_state(cron):
     """Stop the state backend and its loopback job API listener."""
     await cron.start_stop_state(None)
-    # If a test stopped or replaced cron.state_backend, start_stop_state
-    # might leave the listener open. Close it explicitly.
-    await cron._stop_job_api()
 
 
 # --- the host clock ---------------------------------------------------------
@@ -249,7 +248,7 @@ async def _settle_dag_cron(cron):
 
 
 async def _wait_until(
-    pred, tries=300, interval=0.01, *, raise_on_timeout=True
+    pred, tries=1000, interval=0.01, *, raise_on_timeout=True
 ):
     """Poll a predicate instead of sleeping a fixed time.
 
@@ -261,22 +260,27 @@ async def _wait_until(
 
     Source variants and how to reproduce them:
     - test_cluster.py / test_prometheus.py and the test_cron_* split
-      files: the defaults (tries=300, interval=0.01, raising).
-    - test_state.py's merged lifecycle-hardening tests: tries=1000
-      (raising).
-    - test_state.py (``timeout=3.0`` = 300 x 0.01): defaults with
+      files: tries=300 (raising).
+    - test_state.py's merged lifecycle-hardening tests: the defaults
+      (tries=1000, interval=0.01, raising).
+    - test_state.py (``timeout=3.0`` = 300 x 0.01): tries=300 with
       raise_on_timeout=False (it returned a final predicate() check).
-    - test_state_fleet_ha.py: interval=0.05, raise_on_timeout=False (it
-      returned False flat; the final re-check here is strictly more
-      forgiving, never stricter).
+    - test_state_fleet_ha.py: tries=300, interval=0.05,
+      raise_on_timeout=False (it returned False flat; the final re-check
+      here is strictly more forgiving, never stricter).
     """
-    for _ in range(tries):
+    # On Windows before Python 3.13, the loop's clock ticks every 15.6 ms, so a
+    # busy loop doesn't sleep, and all tries can fall into one tick.
+    end = time.perf_counter() + tries * interval
+    tried = 0
+    while tried < tries or time.perf_counter() < end:
         if pred():
             return True
         await asyncio.sleep(interval)
+        tried += 1
     if raise_on_timeout:
         raise AssertionError(
-            "condition not met within {} tries".format(tries)
+            "condition not met within {} tries".format(tried)
         )
     return pred()
 
@@ -284,12 +288,24 @@ async def _wait_until(
 def _instant_sleep(monkeypatch):
     # canonical: identical copies in tests/test_state_dag_run.py and
     # tests/test_state_job_api.py; collapse every awaited delay to a yield.
-    real_sleep = asyncio.sleep
+    # Returns the list of delays.
+    real_sleep, delays = asyncio.sleep, []
 
-    async def fast(_delay):
+    async def fast(delay):
+        delays.append(delay)
         await real_sleep(0)
 
     monkeypatch.setattr(asyncio, "sleep", fast)
+    return delays
+
+
+def _slow_first_renewal(monkeypatch):
+    # RenewalPace sees the first try to renew a lease take ten seconds.
+    ticks = iter([0, 0, 0])
+    clock = types.SimpleNamespace(
+        time=time.time, monotonic=lambda: next(ticks, 10)
+    )
+    monkeypatch.setattr(state, "time", clock)
 
 
 # --- state-store record plumbing ----------------------------------------
@@ -315,7 +331,12 @@ async def _newest(cron, stream):
 
 
 async def _seed_orphan_open(
-    cron, name, *, pid=None, started_at="2026-07-01T10:00:00+00:00"
+    cron,
+    name,
+    *,
+    pid=None,
+    started_at="2026-07-01T10:00:00+00:00",
+    **fields,
 ):
     # an open in-flight record left by a PREVIOUS daemon on this host (same
     # host, a different proc token): exactly what the boot reconciliation
@@ -329,6 +350,7 @@ async def _seed_orphan_open(
             "proc": "a-dead-daemon",
             "pid": pid,
             "startedAt": started_at,
+            **fields,
         },
     )
 
@@ -421,6 +443,22 @@ def _free_port():
         if port not in _handed_out_ports:
             _handed_out_ports.add(port)
             return port
+
+
+async def begin_request(port, path, headers="", ssl=None):
+    """Send a POST without its two-byte body, and return its reader.
+
+    The server answers ``100 Continue`` as the request's handler starts, so
+    the handler is waiting for the body when this returns.
+    """
+    reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ssl)
+    close_at_test_end(writer.close)
+    writer.write(
+        "POST {} HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
+        "Expect: 100-continue\r\n{}\r\n".format(path, headers).encode()
+    )
+    await reader.readuntil(b"\r\n\r\n")
+    return reader
 
 
 class LoopbackHTTPServer(http.server.HTTPServer):

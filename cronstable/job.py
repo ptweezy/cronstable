@@ -7,6 +7,7 @@ import itertools
 import logging
 import ntpath
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -28,9 +29,9 @@ from typing import (
     TYPE_CHECKING,
     Any,
 )
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
-from cronstable import limits, platform, push
+from cronstable import limits, platform, push, statsd
 from cronstable.config import (
     DEFAULT_SUCCESS_EXIT_CODES,
     ConfigError,
@@ -278,11 +279,6 @@ EXIT_POLL_INTERVAL = 0.25
 # completion sequence, so an unbounded stall would hold up retry arming. On
 # expiry the report is logged as failed and the socket released.
 MAIL_REPORT_TIMEOUT = 60.0
-
-# How long _on_stop waits for the spawned job_started emission (spawned, not
-# awaited, in start(): a stalled statsd send must not hold the daemon-wide
-# spawn gate). A host that misses this window loses the start/stop pair.
-STATSD_START_FLUSH_TIMEOUT = 2.0
 
 
 class _MirrorWriter:
@@ -1092,6 +1088,10 @@ class MailReporter(Reporter):
         # (including the CancelledError a wait_for timeout injects), so a
         # failing SMTP server can't leak a connection per report.
         try:
+            loop = asyncio.get_running_loop()
+            if smtp.local_hostname is None and hasattr(loop, "getfqdn"):
+                # aiosmtplib would look it up in the default pool.
+                smtp.local_hostname = await loop.getfqdn()
             await smtp.connect()
             if username and password:
                 # aiosmtplib >=2 takes username/password as positional args.
@@ -1102,7 +1102,7 @@ class MailReporter(Reporter):
 
 
 def _smtp_local_hostname() -> str | None:
-    """The name a mail report gives in EHLO; None leaves it to aiosmtplib.
+    """The name a mail report gives in EHLO, or None if that takes a lookup.
 
     A system hostname with a dot goes out as is. aiosmtplib's default,
     socket.getfqdn(), looks the host's own name up on every connection,
@@ -1337,118 +1337,33 @@ def _scrub_url_in(text: str, url: str) -> str:
             escaped = html.escape(needle, quote=False)
             if escaped != needle:
                 out = out.replace(escaped, "<redacted>")
+    # A receiver can also quote one part, or spell what separates the parts
+    # in another way.  Longest first, because one part can hold another.
+    words = re.findall(r"[\w.~-]{8,}", unquote(target), re.ASCII)
+    for word in sorted(words, key=len, reverse=True):
+        out = out.replace(word, "<redacted>")
     return out
 
 
-#: How long an idle webhook connection is kept pooled.  aiohttp's default
-#: (15s) is shorter than a minutely job's gap, so every report would pay a
-#: fresh connect and TLS handshake; 90 covers minutely reporting with
-#: margin while idle sockets still go away promptly.
-WEBHOOK_KEEPALIVE_SECONDS = 90
+async def _start_of_page(resp: Any, url: str) -> str:
+    """Up to 1,024 characters of an error page, without the webhook URL.
 
-#: One connection pool per event loop for :class:`WebhookReporter`, the same
-#: shape as the pooled statsd endpoints in cronstable.statsd.
-#:
-#: Weak keys reclaim nothing: aiohttp's connector stores the loop it was
-#: built on, so the value holds its own key alive and an entry never expires
-#: by itself.  The daemon releases its pool through
-#: :func:`close_webhook_pool` on shutdown; any other loop's is swept by
-#: :func:`_drop_dead_webhook_pools` on the next report.
-_WEBHOOK_CONNECTORS: "weakref.WeakKeyDictionary[Any, Any]" = (
-    weakref.WeakKeyDictionary()
-)
-
-
-def _drop_dead_webhook_pools() -> None:
-    """Release the pools of loops that have gone away.
-
-    Entries cannot expire on their own (the value holds its own key alive,
-    see above), so this sweep covers processes that build a loop per unit
-    of work, like the test suite.  The last loop's pool has no later
-    report to sweep it: :func:`close_webhook_pool` handles the daemon's,
-    and :func:`_close_webhook_pools_atexit` sweeps whatever is left, so
-    pooling never prints aiohttp's "Unclosed connector" warning.
+    The receiver picks the size and the charset of the page.  Only its start
+    is read, and it counts as UTF-8 if the charset is missing or unusable.
     """
-    for dead in [lp for lp in list(_WEBHOOK_CONNECTORS) if lp.is_closed()]:
-        _sync_close_webhook_pool(_WEBHOOK_CONNECTORS.pop(dead, None))
-
-
-def _sync_close_webhook_pool(stale: Any) -> None:
-    """Tear a connector's transports down without a running loop.
-
-    ``close()`` is a coroutine and needs a loop; the private synchronous
-    half does the part that matters (closing transports, returning
-    handshake waiters).  An aiohttp version without it degrades to merely
-    forgetting the connector.
-    """
-    closer = getattr(stale, "_close", None)
-    if closer is None:
-        return
+    page = bytearray()
+    while chunk := await resp.content.read(8192 - len(page)):
+        page += chunk
     try:
-        closer()
-    except Exception as ex:  # noqa: BLE001 - degrade, never crash
-        logger.debug("cannot close a stale webhook pool: %s", ex)
-
-
-@atexit.register
-def _close_webhook_pools_atexit() -> None:
-    """Release every webhook pool still held at interpreter exit.
-
-    The backstop for the last loop's pool in a process that never shuts
-    the daemon down gracefully; releasing before GC-time teardown is what
-    keeps aiohttp's "Unclosed connector" warning from firing.
-    """
-    while _WEBHOOK_CONNECTORS:
-        try:
-            _, stale = _WEBHOOK_CONNECTORS.popitem()
-        except KeyError:  # pragma: no cover - emptied under us
-            return
-        _sync_close_webhook_pool(stale)
-
-
-def _webhook_connector() -> Any:
-    """The pooled connector for this loop's webhook reports."""
-    # Re-imported per call: past the first report this is a sys.modules
-    # hit, and it keeps this helper usable without a module-scope aiohttp
-    # (WebhookReporter.report says why that import is deferred).
-    import aiohttp
-
-    loop = asyncio.get_running_loop()
-    _drop_dead_webhook_pools()
-    connector = _WEBHOOK_CONNECTORS.get(loop)
-    # `closed` covers the shutdown-then-report order: close_webhook_pool
-    # drops the entry, but a connector someone else closed must be replaced
-    # too rather than handed out dead, which would fail every later report.
-    if connector is None or connector.closed:
-        # limit=0 (unlimited): aiohttp's default of 100 would cap the
-        # whole daemon's in-flight webhook reports, and the wait for a
-        # slot counts against each report's own ClientTimeout, so a
-        # fleet-wide burst at :00 could time reports out on connection
-        # acquisition alone.
-        connector = aiohttp.TCPConnector(
-            keepalive_timeout=WEBHOOK_KEEPALIVE_SECONDS, limit=0
-        )
-        _WEBHOOK_CONNECTORS[loop] = connector
-    return connector
-
-
-async def close_webhook_pool() -> None:
-    """Close this loop's pooled webhook connections (daemon shutdown).
-
-    Safe to call more than once and outside a loop; the next report opens
-    a fresh pool.  Without it the idle sockets live until loop GC, which
-    logs aiohttp's "Unclosed connector" on teardown.
-    """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    connector = _WEBHOOK_CONNECTORS.pop(loop, None)
-    if connector is not None:
-        # awaited: close() returns a waiter for the TLS shutdown
-        # handshakes, and dropping it unawaited earns a DeprecationWarning
-        # from aiohttp.
-        await connector.close()
+        text = page.decode(resp.get_encoding(), "replace")
+    except (RuntimeError, LookupError, UnicodeError):  # Runtime: no charset
+        text = page.decode("utf-8", "replace")
+    # Scrubbed BEFORE the slice, which could cut the URL in half and leave a
+    # prefix of the token behind.  The read can do the same at the end.
+    text = _scrub_url_in(text, url)
+    if len(page) == 8192:
+        text = text[: -len(html.escape(url))]
+    return text[:1024]
 
 
 class WebhookReporter(Reporter):
@@ -1485,14 +1400,9 @@ class WebhookReporter(Reporter):
         # UnicodeEncodeError here, a template bug worth _report_common's
         # traceback rather than a "check the network" line.
         data = body.encode("utf-8")
-        # A fresh session per report over a SHARED connector: sharing the
-        # session would share its cookie jar across jobs, while the
-        # connector owns the sockets, the pool and the SSL context.
-        # connector_owner=False so leaving this `async with` closes the
-        # session but leaves the pool open for the next report.
         async with aiohttp.ClientSession(
             timeout=timeout,
-            connector=_webhook_connector(),
+            connector=push.report_connector(asyncio.get_running_loop()),
             connector_owner=False,
         ) as session:
             try:
@@ -1501,24 +1411,28 @@ class WebhookReporter(Reporter):
                     url,
                     data=data,
                     headers=headers,
+                    # The receiver could steer a redirected request into a
+                    # service that only the daemon can reach.
+                    allow_redirects=False,
                 ) as resp:
-                    if resp.status >= 400:
-                        # never log the URL: webhook URLs embed a secret
-                        # token.  The body is scrubbed for it too, and
-                        # BEFORE the slice, which could cut a needle in
-                        # half and leave a prefix of the token behind.
-                        # errors="replace": a body that does not match
-                        # its declared charset must not raise out of a
-                        # request that COMPLETED and cost this line its
-                        # status code.
+                    if 300 <= resp.status < 400:
                         logger.error(
                             "webhook reporter of job %s: server returned"
-                            " HTTP %s: %s",
+                            " HTTP %s: a redirect isn't followed, so the"
+                            " report may be lost; if webhook.url only"
+                            " redirects, set it to the final address",
                             job.config.name,
                             resp.status,
-                            _scrub_url_in(
-                                await resp.text(errors="replace"), url
-                            )[:1024],
+                        )
+                    elif resp.status >= 400:
+                        # never log the URL: webhook URLs embed a secret
+                        # token.  %r keeps the page on one log line.
+                        logger.error(
+                            "webhook reporter of job %s: server returned"
+                            " HTTP %s: %r",
+                            job.config.name,
+                            resp.status,
+                            await _start_of_page(resp, url),
                         )
                     else:
                         logger.debug(
@@ -1969,16 +1883,13 @@ class _EventLogWriter:
 
 #: One writer per distinct ``source`` name.
 #:
-#: NOT the shape ``_WEBHOOK_CONNECTORS`` uses.  That is a WeakKeyDictionary
-#: keyed on the event loop, swept when a loop dies and backstopped by an
-#: atexit, so its entries retire themselves.  This is keyed on a config
-#: STRING, and a config reload can change that string any number of times in
-#: one process, so nothing here retires an entry by itself.  A leaked entry
-#: is a leaked OS thread and a leaked source handle, so there are two
-#: guards: :func:`retire_event_log_writers` drops writers the live config no
-#: longer names, and :data:`EVENTLOG_MAX_WRITERS` refuses to mint past a
-#: hard cap, so even a pathological reload loop degrades to "no new events"
-#: rather than exhausting threads.
+#: This is keyed on a config STRING, and a config reload can change that
+#: string any number of times in one process, so nothing here retires an
+#: entry by itself.  A leaked entry is a leaked OS thread and a leaked source
+#: handle, so there are two guards: :func:`retire_event_log_writers` drops
+#: writers the live config no longer names, and :data:`EVENTLOG_MAX_WRITERS`
+#: refuses to mint past a hard cap, so even a pathological reload loop
+#: degrades to "no new events" rather than exhausting threads.
 _EVENTLOG_WRITERS: dict[str, _EventLogWriter] = {}
 
 #: Whether the writer cap has already been logged, so hitting it repeatedly
@@ -2025,7 +1936,7 @@ def retire_event_log_writers(live_sources: set[str]) -> None:
 
 
 async def close_event_log_writers() -> None:
-    """Drain and stop every writer.  The sibling of close_webhook_pool.
+    """Drain and stop every writer.
 
     Bounded by :data:`EVENTLOG_FLUSH_TIMEOUT`, so a wedged EventLog service
     delays shutdown by that much and no more.  The joins run on the default
@@ -2300,6 +2211,10 @@ class JobRetryState:
         # Durable pool generation: a settled ladder cannot be revived by
         # an already queued attempt, including after a daemon restart.
         self.pool_retry: dict[str, str] | None = None
+        # The same for each try to get a supervised process into its pool.
+        self.first_entry: str | None = None
+        # the claim under which this attempt ran in its pool
+        self.pool_claim = ""
         # True from when the scheduled fire that installed this ladder is
         # dropped until a launch takes the ladder up (see
         # Cron._unclaimed_ladder).
@@ -2413,6 +2328,12 @@ class RunningJob:
         # set by _discard_child: a start cancelled after the spawn killed
         # its child, so the caller treats the launch as never made
         self.start_discarded = False
+        # set if the command ends while a process that it started keeps the
+        # captured output open, and so the run going: False if it failed,
+        # True if it succeeded and the process isn't in its process group.
+        # Noticed only with a callback.
+        self.left_process: bool | None = None
+        self.on_left_process: Callable[[RunningJob], None] | None = None
         # guards against _on_stop running twice (cancel() racing wait())
         self._stopped = False
         # set once a cancel has terminated the verification check: the run
@@ -2447,18 +2368,18 @@ class RunningJob:
             )
         else:
             self.statsd_writer = None
-        # the spawned job_started emission (see start()); _on_stop joins it,
-        # bounded, so job_started still precedes job_stopped on the wire.
+        # the spawned job_started emission (see start()), which the
+        # job_stopped one follows on the wire
         self._start_telemetry: asyncio.Task | None = None
 
     async def _on_start(self) -> None:
         if self.statsd_writer:
-            # statsd is best-effort telemetry; a send failure (e.g. an
-            # unresolvable host) must never propagate out of job launch and
-            # crash the scheduler loop.
+            # best-effort: a failed send, for example to an unresolvable
+            # host, only costs the metric. The statsd machinery can raise
+            # beyond OSError.
             try:
                 await self.statsd_writer.job_started()
-            except OSError:
+            except Exception:  # noqa: BLE001 - telemetry is best-effort
                 logger.warning(
                     "Job %s: failed to send statsd job_started metric",
                     self.config.name,
@@ -2485,49 +2406,20 @@ class RunningJob:
             await self._settle()
         elif self._resource_monitor is not None:
             await self._stop_monitor()
-        task = self._start_telemetry
-        self._start_telemetry = None
-        if task is not None and task.done():
-            # retrieve the outcome anyway, or an exception that escaped
-            # _on_start's OSError net surfaces at GC time as "Task
-            # exception was never retrieved". Cancelled tasks carry no
-            # outcome to retrieve.
-            if not task.cancelled() and task.exception() is not None:
-                logger.warning(
-                    "Job %s: failed to send statsd job_started metric",
-                    self.config.name,
-                    exc_info=task.exception(),
-                )
-        elif task is not None:
-            # bounded join so the start datagram still precedes the stop
-            # one; see STATSD_START_FLUSH_TIMEOUT.
-            try:
-                await asyncio.wait_for(task, STATSD_START_FLUSH_TIMEOUT)
-            except TimeoutError:
-                # the documented "host that misses this window" case: the
-                # open is still in flight and stays pooled, nothing to say
-                pass
-            except Exception as ex:  # noqa: BLE001 - best-effort telemetry
-                # same failure as the done branch above, so log it the same
-                # way: which arm runs is pure timing, and swallowing here
-                # made an identical fault diagnosable or invisible by race.
-                logger.warning(
-                    "Job %s: failed to send statsd job_started metric",
-                    self.config.name,
-                    exc_info=ex,
-                )
         if self.statsd_writer:
-            # best-effort: the statsd machinery can raise beyond OSError,
-            # and a telemetry failure must never break the completion
-            # accounting every run funnels through here.
-            try:
-                await self.statsd_writer.job_stopped()
-            except Exception:  # noqa: BLE001 - telemetry is best-effort
-                logger.warning(
-                    "Job %s: failed to send statsd job_stopped metric",
-                    self.config.name,
-                    exc_info=True,
-                )
+            # Not awaited: the run would count as running, and its reports
+            # and retries would wait, for as long as a name lookup takes.
+            statsd.in_background(self._send_stop_metrics(self.statsd_writer))
+
+    async def _send_stop_metrics(self, writer: StatsdJobMetricWriter) -> None:
+        try:
+            await writer.job_stopped(self._start_telemetry)
+        except Exception:  # noqa: BLE001 - telemetry is best-effort
+            logger.warning(
+                "Job %s: failed to send statsd job_stopped metric",
+                self.config.name,
+                exc_info=True,
+            )
 
     async def start(self) -> None:
         if self.proc is not None:
@@ -2560,6 +2452,14 @@ class RunningJob:
             # POSIX only: uid/gid are always None on Windows (the config layer
             # rejects user/group there), so preexec_fn is never wired up on a
             # platform that doesn't support it.
+            # Logged here, not in _demote: asyncio's loop runs _demote after
+            # the child's stderr is the job's, so a line there fails the job.
+            logger.debug(
+                "%s: will run as uid %r, gid %r",
+                config.name,
+                config.uid,
+                config.gid,
+            )
             kwargs["preexec_fn"] = self._demote
         logger.debug("%s: will execute argv %r", config.name, cmd)
         capture_stderr = config.captureStderr
@@ -2648,10 +2548,9 @@ class RunningJob:
 
         # Spawned, not awaited: every launch path holds the daemon-wide
         # spawn gate around start(), and a stalled statsd send would hold
-        # a gate permit for the whole stall.  _on_stop joins the task
-        # (bounded) so the start/stop pair still orders on the wire.
+        # a gate permit for the whole stall.
         if self.statsd_writer:
-            self._start_telemetry = asyncio.create_task(self._on_start())
+            self._start_telemetry = statsd.in_background(self._on_start())
 
         if config.monitorResources and self.proc.pid is not None:
             # Best-effort: if psutil cannot attach the monitor stays inert
@@ -2666,6 +2565,8 @@ class RunningJob:
             self._resource_monitor.start()
 
         self._start_readers()
+        if self.on_left_process is not None:
+            self._watch_exit(self.on_left_process)
 
     def _spawn_call(self, kwargs: dict[str, Any]) -> tuple[Any, list[str]]:
         """The spawn function and argv for this run's command.
@@ -2733,6 +2634,50 @@ class RunningJob:
                 on_line=self.output.publish,
                 max_line_length=config.maxLineLength,
             )
+
+    def _watch_exit(self, report: "Callable[[RunningJob], None]") -> None:
+        """Call ``report`` if the end of the command decides what follows.
+
+        See ``left_process``. A process that the command left in its group
+        is no news: the next daemon can ask for it. The protocol tells the
+        exit, because ``Process.wait()`` can resolve only once every pipe
+        has closed.
+        """
+        loop = asyncio.get_running_loop()
+        proc = self.proc
+        protocol: Any = getattr(proc, "_protocol", None)
+        if proc is None or protocol is None:
+            return
+        process_exited = protocol.process_exited
+
+        def check(looks: int = 6) -> None:
+            if self._terminated or all(
+                reader is None or reader._reader.done()
+                for reader in (self._stderr_reader, self._stdout_reader)
+            ):
+                return
+            fails_when = self.config.failsWhen
+            succeeded = not fails_when["always"] and (
+                proc.returncode in self.config.successExitCodes
+                or not fails_when["nonzeroReturn"]
+            )
+            if succeeded and platform.process_group_exists(proc.pid):
+                # it can still leave the group. After a minute, it is the
+                # server, and a retry has to follow its crash.
+                if looks:
+                    loop.call_later(10.0, check, looks - 1)
+                return
+            self.left_process = succeeded
+            report(self)
+
+        def exited() -> None:
+            process_exited()
+            # the output of most runs ends with the command
+            loop.call_later(1.0, check)
+
+        protocol.process_exited = exited
+        if proc.returncode is not None:
+            loop.call_later(1.0, check)
 
     async def _prepare_limits(self, kwargs: dict[str, Any]) -> bool:
         """Create the run's container, if it has one, and fit the spawn to it.
@@ -2882,21 +2827,24 @@ class RunningJob:
         username = self.config.username
         try:
             if username is not None and gid is not None:
+                initgroups_gid = gid
+                if sys.platform == "darwin" and gid > 2**31 - 1:
+                    # os.initgroups takes a C int on macOS, so the gid of
+                    # `nobody` there, 4294967294, has to go in as -2
+                    initgroups_gid = gid - 2**32
                 # gives the target user exactly their own supplementary groups
-                os.initgroups(username, gid)
+                os.initgroups(username, initgroups_gid)
             else:
                 # unknown user/gid: drop all supplementary groups
                 os.setgroups([])
         except OSError as ex:
             raise RuntimeError("setgroups/initgroups: {}".format(ex)) from ex
         if gid is not None:
-            logger.debug("Changing to gid %r ...", gid)
             try:
                 os.setgid(gid)
             except OSError as ex:
                 raise RuntimeError("setgid: {}".format(ex)) from ex
         if uid is not None:
-            logger.debug("Changing to uid %r ...", uid)
             try:
                 os.setuid(uid)
             except OSError as ex:

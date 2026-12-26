@@ -16,6 +16,7 @@ import shutil
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -30,6 +31,7 @@ from cronstable.state import (
     RECORDS_DIR,
     FilesystemStateBackend,
     Lease,
+    RenewalPace,
     _fs_safe,
     _record_epoch,
     _unescape_mount,
@@ -42,6 +44,7 @@ from tests._helpers import (
     _UTC,
     _backend,
     _drain_state_writes,
+    _reap_running,
     _state_cfg,
     _wait_until,
     _write_raw_record,
@@ -941,6 +944,35 @@ async def test_lease_release_only_by_current_holder(fs_backend, monkeypatch):
     assert still is not None and still.holder == "B"
 
 
+async def test_failed_renewals_come_closer_together_around_the_expiry(
+    monkeypatch,
+):
+    now, tries = [0.0], []
+
+    async def sleep(delay):
+        now[0] += delay
+        tries.append(now[0])
+
+    clock = types.SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: now[0]
+    )
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(state, "time", clock)
+    lease = Lease(name="L", holder="A", fence=1, expires_at=30.0)
+    pace = RenewalPace()
+    while now[0] < 60:
+        await pace.wait(lease, 30.0)
+    # before a failure, and long after the expiry, each third of the TTL
+    assert tries[0] == tries[-1] - tries[-2] == 10
+    assert any(29 <= at < 30 for at in tries)
+    assert sum(30 <= at < 33 for at in tries) > 1
+    # a slow store isn't asked more often than it can answer
+    for took, delay in ((4, 4), (40, 10)):
+        lease.expires_at = now[0] = now[0] + took
+        await pace.wait(lease, 30.0)
+        assert now[0] == lease.expires_at + delay
+
+
 async def test_renew_missing_lease_returns_none(fs_backend):
     backend = fs_backend
     ghost = Lease(name="L", holder="A", fence=1, expires_at=0.0)
@@ -1644,6 +1676,185 @@ async def test_missed_zero_when_current(tmp_path):
     )
     assert count == 0
     assert watermark == "2026-07-01T10:10:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "onmissed, older, began, first, expected",
+    [
+        ("run-all", "10:00", "10:09", "10:09", (10, "10:00")),
+        ("run-all", None, "10:09", "10:09", (0, None)),
+        ("run-once", "10:00", "10:09", "10:09", (0, "10:12")),
+        # runs of a peer, also after the start of this daemon
+        ("run-all", "10:00", "10:09", None, (0, "10:12")),
+        ("run-all", "10:00", "10:09", "10:10", (0, "10:12")),
+    ],
+)
+async def test_missed_beside_a_run_that_ends_after_the_start(
+    tmp_path, onmissed, older, began, first, expected
+):
+    def at(minute):
+        return minute and "2026-07-01T{}:00+00:00".format(minute)
+
+    cron = await _cron_with_watermark(tmp_path, at(older), onmissed=onmissed)
+    cron._process_start = _NOW - datetime.timedelta(minutes=2)
+    if first:
+        began_here = datetime.datetime.fromisoformat(at(first))
+        cron._sla_last_start["j"] = cron._first_start["j"] = began_here
+    for row in (
+        # an interrupted run stays owed
+        {"started_at": at("10:05"), "interruptedAt": at("10:06")},
+        {"started_at": at(began), "finished_at": at("10:12")},
+        # recorded while the clock was behind
+        {"finished_at": older and at("09:00")},
+    ):
+        await cron.state_backend.append_record(cron._run_stream("j"), row)
+    count, watermark, _ = await cron._missed_occurrences(
+        cron.cron_jobs["j"], _NOW
+    )
+    assert (count, watermark) == (expected[0], at(expected[1]))
+
+
+@pytest.mark.parametrize(
+    "policy, first, checkpoints, expected",
+    [
+        ("Leader", None, {}, (10, "10:00")),
+        ("Leader", "10:12", {}, (10, "10:00")),
+        # a backfill before this daemon started
+        ("Leader", "10:12", {"close": "10:05"}, (10, "10:00")),
+        # the peer made the missed runs, too
+        ("Leader", "10:12", {"close": "10:12"}, (0, "10:11")),
+        # and then a pause of the job began here
+        ("Leader", "10:12", {"close": "10:12", "open": "10:13"}, (0, "10:11")),
+        # it hasn't, because the job is paused
+        ("Leader", "10:12", {"open": "10:12"}, (10, "10:00")),
+        # it made only its own
+        ("EveryNode", "10:12", {"close": "10:12"}, (10, "10:00")),
+    ],
+)
+async def test_missed_beside_a_peers_run_of_a_later_slot(
+    tmp_path, policy, first, checkpoints, expected
+):
+    def at(minute):
+        return "2026-07-01T{}:00+00:00".format(minute)
+
+    cron = await _cron_with_watermark(
+        tmp_path, at("10:00"), onmissed="run-all"
+    )
+    cron._elect_leader_configured, cron._process_start = True, _NOW
+    job = cron.cron_jobs["j"]
+    job.clusterPolicy = policy
+    if first:
+        cron._first_start["j"] = datetime.datetime.fromisoformat(at(first))
+    run = {"started_at": at("10:11"), "finished_at": at("10:11")}
+    await cron.state_backend.append_record(cron._run_stream("j"), run)
+    for kind, minute in checkpoints.items():
+        record = {"kind": kind, "watermark": at("10:11"), "at": at(minute)}
+        await cron.state_backend.append_record(
+            cron._catchup_stream("j"), record
+        )
+    count, watermark, _ = await cron._missed_occurrences(job, _NOW)
+    assert (count, watermark) == (expected[0], at(expected[1]))
+
+
+async def test_missed_reads_few_records_of_a_long_history(
+    tmp_path, monkeypatch
+):
+    # on a slow store, all of them take longer than one try has
+    last = "2026-07-01T10:00:00+00:00"
+    cron = await _cron_with_watermark(tmp_path, None)
+    stream, read = cron._run_stream("j"), []
+    for day in range(1, 32):
+        row = {"finished_at": "2026-05-{:02}T10:00:00+00:00".format(day)}
+        await cron.state_backend.append_record(stream, row)
+    await cron.state_backend.append_record(stream, {"finished_at": last})
+    await cron.durable_last_run_at("j")
+    real = FilesystemStateBackend._read_record
+
+    def read_record(self, *args, **kwargs):
+        read.append(args)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(FilesystemStateBackend, "_read_record", read_record)
+    cron._first_start["j"] = _NOW
+    count, watermark, _ = await cron._missed_occurrences(
+        cron.cron_jobs["j"], _NOW
+    )
+    assert (count, watermark) == (10, last)
+    assert len(read) < 20
+
+
+async def test_missed_beside_two_runs_of_this_daemon(tmp_path):
+    now = datetime.datetime.now(_UTC)  # both runs begin before the next slot
+    began = (now - datetime.timedelta(minutes=10)).isoformat()
+    cron = await _cron_with_watermark(tmp_path, began)
+    job = cron.cron_jobs["j"]
+    for _ in range(2):
+        await cron.maybe_launch_job(job)
+        await _reap_running(cron)
+    await _drain_state_writes(cron)
+    count, watermark, _ = await cron._missed_occurrences(job, now)
+    assert (count, watermark) == (10, began)
+
+
+@pytest.mark.parametrize(
+    "onmissed, ran_since, host, owed",
+    [
+        ("run-all", False, "this", 5),
+        ("run-all", True, "this", 5),
+        ("run-once", False, "this", 1),
+        ("run-all", False, "another", 5),
+    ],
+)
+async def test_missed_beside_a_retry_whose_run_is_not_on_record(
+    tmp_path, onmissed, ran_since, host, owed
+):
+    # a stop on a slow store can save the retry and lose that run
+    older, ran = "2026-07-01T10:00:00+00:00", "2026-07-01T10:05:10+00:00"
+    cron = await _cron_with_watermark(tmp_path, older, onmissed=onmissed)
+    job, here = cron.cron_jobs["j"], cron._state_host
+    # the next daemon, which knows only the older run, can save it again
+    for last in ran, older:
+        ended = datetime.datetime.fromisoformat(last)
+        cron._last_real_outcome["j"] = (ended, "failure")
+        cron._state_host = here if host == "this" else host
+        await cron._persist_retry_pending(job, 1, _NOW)
+        cron._state_host = here
+        cron._retried_run_end.clear()
+        await cron._rearm_pending_retry("j", job)
+    if ran_since:
+        cron._first_start["j"] = _NOW
+    count, watermark, _ = await cron._missed_occurrences(job, _NOW)
+    assert (count, watermark) == (owed, ran)
+    # what the backfill of a paused job goes by
+    held = await cron.durable_last_completed_at("j", include_supplied=True)
+    assert held == ran
+
+
+async def test_missed_beside_a_peers_retry_since_the_start(tmp_path):
+    # that run had failed before the store appeared here
+    older = "2026-07-01T10:00:00+00:00"
+    cron = await _cron_with_watermark(tmp_path, older, onmissed="run-all")
+    job, here = cron.cron_jobs["j"], cron._state_host
+    began = _NOW - datetime.timedelta(minutes=2)
+    cron._process_start = cron._first_start["j"] = began
+    failed = _NOW - datetime.timedelta(minutes=1)
+    cron._last_real_outcome["j"] = (failed, "failure")
+    cron._state_host = "another"
+    await cron._persist_retry_pending(job, 1, _NOW)
+    cron._state_host = here
+    await cron._rearm_pending_retry("j", job)
+    count, watermark, _ = await cron._missed_occurrences(job, _NOW)
+    assert (count, watermark) == (10, older)
+
+
+async def test_missed_run_once_beside_a_running_retry(tmp_path):
+    # any run of this daemon is the one late run
+    cron = await _cron_with_watermark(
+        tmp_path, "2026-07-01T10:00:00+00:00", onmissed="run-once"
+    )
+    cron._sla_last_start["j"] = datetime.datetime.now(datetime.UTC)
+    count, _, _ = await cron._missed_occurrences(cron.cron_jobs["j"], _NOW)
+    assert count == 0
 
 
 async def test_missed_run_once_coalesces_to_one(tmp_path):
@@ -4941,6 +5152,26 @@ async def test_verify_locking_passes_on_a_real_lock(fs_backend):
     assert await backend.verify_locking() is None
 
 
+async def test_each_lock_probe_has_a_file_of_its_own(fs_backend, monkeypatch):
+    # simultaneous probes must not delete each other's file
+    probes = set()
+    both_run = threading.Barrier(2)
+    real_open = os.open
+
+    def open_together(path, flags, *args):
+        if "lock-probe-" in str(path) and flags & os.O_CREAT:
+            probes.add(path)
+            both_run.wait(10)
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "open", open_together)
+    verdicts = await asyncio.gather(
+        fs_backend.verify_locking(), fs_backend.verify_locking()
+    )
+    assert verdicts == [None, None]
+    assert len(probes) == 2
+
+
 async def test_verify_locking_inconclusive_on_io_error(
     fs_backend, monkeypatch
 ):
@@ -6047,7 +6278,9 @@ async def test_call_never_reuses_a_worker_still_stuck_in_an_op(fs_backend):
         await wedged
 
 
-async def test_call_releases_slot_when_thread_spawn_fails(fs_backend):
+async def test_call_releases_slot_when_thread_spawn_fails(
+    fs_backend, monkeypatch
+):
     # If the per-call worker thread cannot even be started, the worker slot
     # it reserved is released (never leaked) and the failure propagates.
     backend = fs_backend
@@ -6066,20 +6299,41 @@ async def test_call_releases_slot_when_thread_spawn_fails(fs_backend):
     # spawn at all, which is the whole point of the pool -- the failure this
     # test is about is the one on the path that DOES have to spawn.  The
     # parked workers are put back afterwards (they are still parked, waiting
-    # on their queue, so nothing else can be holding them).
+    # on their queue, so nothing else can be holding them).  One that is still
+    # busy ends instead of parking.
+    monkeypatch.setattr(state, "_MAX_IDLE_WORKERS", 0)
     with state._IDLE_WORKERS_LOCK:
         parked = list(state._IDLE_WORKERS)
         state._IDLE_WORKERS.clear()
     try:
-        with pytest.raises(RuntimeError, match="cannot spawn"):
-            await backend.derive_max("runs/j", "ts")
+        for _ in range(state.BULK_CALL_SLOTS):
+            with pytest.raises(RuntimeError, match="cannot spawn"):
+                await backend.list_records("runs/j")
     finally:
         state.threading.Thread = original
         with state._IDLE_WORKERS_LOCK:
             state._IDLE_WORKERS.extend(parked)
 
-    # the slot was returned: a normal op still completes afterwards.
-    assert await backend.derive_max("runs/j", "ts") is None
+    assert not backend._busy
+    # the slots were returned: a normal op still completes afterwards.
+    async with asyncio.timeout(5):
+        assert await backend.derive_max("runs/j", "ts") is None
+
+
+async def test_a_read_that_waits_for_a_worker_is_not_reading(fs_backend):
+    answers = threading.Event()
+    others = [
+        asyncio.create_task(fs_backend._call("other", answers.wait, 30))
+        for _ in range(state.BULK_CALL_SLOTS)
+    ]
+    try:
+        await asyncio.sleep(0)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(fs_backend.list_records("runs/j"), 0.05)
+        assert not fs_backend.is_busy("list", "runs/j")
+    finally:
+        answers.set()
+        await asyncio.gather(*others)
 
 
 def test_replace_windows_retry_loop_forced(tmp_path, monkeypatch):
@@ -7901,17 +8155,14 @@ async def test_shutdown_completes_despite_hung_state_write(
 
     monkeypatch.setattr(cron.state_backend, "append_record", hung_append)
 
-    # Shrink run()'s hardcoded flush bound (asyncio.wait(..., timeout=5))
-    # so the test proves "bounded" without idling out the real 5s; every
-    # other asyncio.wait call in flight passes through untouched.
-    real_wait = asyncio.wait
-
-    async def fast_wait(fs, timeout=None, **kwargs):
-        if timeout == 5:
-            timeout = 0.2
-        return await real_wait(fs, timeout=timeout, **kwargs)
-
-    monkeypatch.setattr(asyncio, "wait", fast_wait)
+    # Shrink run()'s hardcoded flush bound (asyncio.timeout(5)) so the test
+    # proves "bounded" without idling out the real 5s.
+    real_timeout = asyncio.timeout
+    monkeypatch.setattr(
+        asyncio,
+        "timeout",
+        lambda delay: real_timeout(0.2 if delay == 5 else delay),
+    )
 
     cron._record_run("j", _info())
     assert len(cron._pending_state_writes) == 1

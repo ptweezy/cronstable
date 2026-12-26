@@ -8,10 +8,13 @@ The encryption model: the daemon seals each alert to every paired device's
 public key under the device's sealing suite (a libsodium sealed box for
 `x25519`, X-Wing HPKE for `xwing`), so only that device's private key can
 open the payload. That key is generated on the phone and never leaves it.
-The relay forwards alerts to the platform push service (APNs), and sees only
-a device token, a ciphertext, an opaque coalescing hash (keyed with a
-per-installation salt the relay never sees), a priority, and an event flag,
-never job names, hostnames, or log lines.
+The relay forwards alerts to the platform push service (APNs). It receives a
+device token, a sealing suite, a ciphertext, opaque hashes for coalescing and
+flap suppression (keyed with a per-installation salt the relay never sees), a
+priority, and an event flag, never job names, hostnames, or log lines. It also
+sees the network address, the time, and the size of each request, and can infer
+from them that devices belong to one installation (see
+[Privacy guarantees](https://github.com/ptweezy/cronstable/blob/main/docs/relay-protocol.md#privacy-guarantees)).
 
 ## Enabling push
 
@@ -154,8 +157,8 @@ and under `notify.report`:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `relay.url` | str (required) | none | The relay endpoint the daemon POSTs alerts to. Must be an http(s) URL. The daemon never posts ciphertext anywhere the config did not spell out. |
-| `relay.timeout` | float (Opt) | `10` | Total timeout in seconds for each relay request. Must be greater than 0. Device POSTs go out together, so this is also the worst case a whole fan-out adds to a report, whatever the fleet size. |
+| `relay.url` | str (required) | none | The relay endpoint the daemon POSTs alerts to. Must be an http(s) URL. The daemon never posts ciphertext anywhere the config did not spell out, so a redirect counts as a failed delivery. Give the relay's final address. |
+| `relay.timeout` | float (Opt) | `10` | Total timeout in seconds for each relay request. Must be greater than 0. Device POSTs go out together, so this is also the most that a whole fan-out adds to a report, whatever the fleet size. A relay that asks for a shorter alert can double it. An alert that reads the device registry first waits up to 10 more seconds for the read. |
 | `devicesFile` | str (Opt) | unset | Path of a local JSON file holding the paired-device registry. Required when no `state:` section is configured. When set, the daemon uses it even with a `state:` section. |
 | `allowUnauthenticated` | bool (Opt) | `false` | Serve the `/push/devices` pairing endpoints on a routable (non-loopback, non-socket) listener even with no `web.authToken`. The default fails closed: with no token the web app has no auth middleware at all, so a `push:` section alongside a routable listener raises a `ConfigError` at load. An `https://` listener with `web.tls.clientCa` set is exempt without this flag (mutual TLS authenticates the caller). Plain `https://` is not exempt. Set true only when the endpoints are protected by other means (an mTLS-terminating proxy, a network policy). |
 
@@ -383,14 +386,16 @@ The registry has two homes, and exactly one is in effect:
 
 Both homes also hold the installation's collapse salt: the `collapseSalt`
 key in `devicesFile`, or a `pushmeta` document in the state store. It is the
-secret that keys the coalescing hash sent to the relay, created on first
-use. Every node sharing a registry derives the same hash for the same alert,
-and the relay never sees the salt itself.
+secret that keys the coalescing and flap-suppression hashes sent to the
+relay, created on first use. Every node sharing a registry derives the same
+coalescing hash for the same alert to the same device, and the relay never
+sees the salt itself.
 
-The reporting path reads an in-memory mirror of the registry, refreshed at
-most every 60 seconds, so a slow or briefly unavailable store can never
-stall a report fan-out. A pairing made on another node becomes effective
-within that window. The daemon remembers a failed read for about 5 seconds,
+The reporting path uses an in-memory mirror of the registry. An alert reads
+the registry again if the mirror is older than 60 seconds, and after a start
+or an edit of `push:`. It waits up to 10 seconds for the read and then goes to
+the devices in the mirror. A pairing made on another node becomes effective
+within 60 seconds. The daemon remembers a failed read for about 5 seconds,
 so a burst of alerts against an unreachable store costs one attempt between
 them rather than one each. The pairing endpoints always read and write the
 store directly.
@@ -457,9 +462,13 @@ does not hold up retry arming or a graceful shutdown by the sum. An alert
 fired with no device paired is dropped with a warning naming the pairing
 endpoint.
 
-When the registry store is unavailable, whether unreachable or holding a
-document this build cannot read, report fan-outs fall back to the last-known
-device set and say so, and the pairing endpoints answer `503` per request.
+When the registry store is unavailable, such as an unreachable mount or a
+`devicesFile` that fails to parse, report fan-outs fall back to the last-known
+device set and say so, and the pairing endpoints answer `503` per request. A
+volume that isn't mounted looks like an empty registry instead: the daemon
+sends no alerts and logs that no device is paired. In the durable state store,
+the daemon skips a device document that it can't read: that device gets no
+alerts and isn't listed, and the others are unaffected.
 
 ## Relay protocol
 
@@ -469,21 +478,23 @@ The relay implementation lives in the separate
 [ptweezy/cronstable-relay](https://github.com/ptweezy/cronstable-relay)
 repository; that file is the contract any implementation must satisfy.
 
-The trust model: the relay is not a trusted party. It receives ciphertext
-and routing metadata only (device token, coalescing and flap-suppression
-hashes, priority, event flag), and owns deduplication, rate limiting, and
-flap suppression. It keys deduplication and flap suppression on those
-hashes without learning what they hash. The coalescing hash names one
-alert of one run. The flap-suppression hash names the source that keeps
+The trust model: the relay is not a trusted party. A request holds only
+ciphertext and routing metadata (device token, sealing suite, coalescing and
+flap-suppression hashes, priority, event flag). The relay owns deduplication,
+rate limiting, and flap suppression. It keys deduplication and flap suppression
+on those hashes without learning what they hash. The coalescing hash names
+one alert of one run. The flap-suppression hash names the source that keeps
 alerting across runs: one job's failures or its successes on one node, one
 SLA check of a job on one node, or one DAG or node event. A cluster node
 goes by its `nodeName` there, and a standalone daemon by its hostname, so
 nodes that share a hostname keep separate hashes as long as their
 `nodeName`s differ. An approval gate carries no flap-suppression hash,
-because the daemon announces each gate only once. The per-installation
+because the daemon announces each gate once per start. The per-installation
 salt keys both hashes, so they stay opaque even for guessable job names.
-The relay forwards to APNs with `mutable-content` set so the app decrypts
-and renders the notification on the device.
+Both also cover the device's push token, so the devices of one installation
+get unrelated hashes for the same alert. The relay forwards to APNs with
+`mutable-content` set so the app decrypts and renders the notification on
+the device.
 
 ## Related pages
 

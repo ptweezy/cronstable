@@ -469,7 +469,7 @@ def test_the_fips_switch_fails_an_interpreter_outside_fips_mode(monkeypatch):
 
 
 def _expand(pattern):
-    """Expand a tox generative name such as ``py3{14,15}t{,-posix}``."""
+    """Expand a tox generative name such as ``py3{11,12}-{windows,posix}``."""
     parts = re.split(r"\{([^}]*)\}", pattern)
     choices = [
         part.split(",") if index % 2 else [part]
@@ -483,51 +483,9 @@ def test_the_test_envs_install_the_dev_extra():
     # base that every env without its own `extras` inherits.
     tox = _tox()
     assert tox["testenv"]["extras"].split() == ["dev"]
-    # orjson has no free-threaded build, so the free-threaded envs swap the
-    # extra for the generated list without it. Their section sets both
-    # keys: dropping `extras` installs orjson there, and dropping `deps`
-    # leaves the envs with no test deps.
-    (section,) = [
-        name for name in tox.sections() if re.match(r"testenv:py3.*t\{", name)
-    ]
-    assert tox[section]["extras"].strip() == ""
-    assert tox[section]["deps"].split() == [
-        "-rrequirements/dev-freethreaded.txt"
-    ]
-    assert os.path.exists(
-        os.path.join(ROOT, "requirements", "dev-freethreaded.txt")
-    )
     # mypy installs the package to resolve the runtime deps and nothing
     # else; inheriting the extra would type-check against the dev tools.
     assert tox["testenv:mypy"]["extras"].strip() == ""
-
-
-def test_every_free_threaded_ci_cell_has_a_tox_env_without_orjson():
-    # The shared tox steps derive the env from the matrix version (3.15t
-    # runs py315t-posix). A version with no env in the free-threaded
-    # section would fall back to [testenv], whose dev extra includes orjson.
-    (section,) = [
-        name
-        for name in _tox().sections()
-        if re.match(r"testenv:py3.*t\{", name)
-    ]
-    envs = _expand(section.partition(":")[2])
-    jobs = _load_workflow("release.yml")["jobs"]
-    cells = [
-        version
-        for job in ("tox", "tox-experimental")
-        for version in jobs[job]["strategy"]["matrix"]["python"]
-        if version.endswith("t")
-    ]
-    assert cells, "no free-threaded cell is left in the test matrix"
-    for version in cells:
-        assert "py{}-posix".format(version.replace(".", "")) in envs, version
-    run = next(
-        step["run"]
-        for step in jobs["tox"]["steps"]
-        if step.get("name", "").startswith("Test free-threaded Python")
-    )
-    assert run == 'tox -e "py${PYTHON_VERSION//./}-posix"'
 
 
 def test_the_unit_matrix_covers_every_python_the_metadata_declares():
@@ -559,17 +517,22 @@ def test_the_unit_matrix_covers_every_python_the_metadata_declares():
     )
 
 
-def test_the_chromium_steps_install_the_playwright_the_dev_extra_names():
-    # The workflows install Chromium through a host `pip install
-    # playwright`, which matches the tox env's playwright only while the
-    # dev extra leaves it unpinned. A pin there belongs in these steps too.
-    dev = _pyproject()["project"]["optional-dependencies"]["dev"]
-    (line,) = [dep for dep in dev if dep.startswith("playwright")]
-    assert line.partition(";")[0].strip() == "playwright"
-    for name in ("release.yml", "nightly.yml"):
-        path = os.path.join(ROOT, ".github", "workflows", name)
-        with open(path, encoding="utf-8") as fobj:
-            assert "pip install playwright\n" in fobj.read(), name
+def test_the_chromium_steps_use_the_playwright_of_the_env_under_test():
+    # A Playwright release accepts only its own Chromium build, so the env
+    # that runs the browser tests has to install the browser.
+    for name, job, env in (
+        ("release.yml", "tox", "py-posix"),
+        ("nightly.yml", "deep", "deep"),
+    ):
+        steps = _load_workflow(name)["jobs"][job]["steps"]
+        (run,) = [
+            step["run"]
+            for step in steps
+            if step.get("name", "").startswith("Install Chromium")
+        ]
+        create = run.index("tox -e {} --notest\n".format(env))
+        install = ".tox/{}/bin/python -m playwright install ".format(env)
+        assert create < run.index(install), name
 
 
 def test_the_mindeps_lane_installs_the_generated_floor_pins():

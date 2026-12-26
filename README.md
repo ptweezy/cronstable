@@ -258,7 +258,7 @@ Optional extras install the dependencies of specific features: `push` for
 [push notifications](#push-notifications), `discovery` for
 [LAN discovery](https://github.com/ptweezy/cronstable/wiki/LAN-Discovery),
 `kubernetes` for the official Kubernetes client library, and `speedups` for
-uvloop, orjson, and isal. For example, run `pip install "cronstable[push]"`. On a
+uvloop and isal. For example, run `pip install "cronstable[push]"`. On a
 system with an older Python, use a
 [standalone binary](#install-a-standalone-binary).
 
@@ -1493,8 +1493,9 @@ The `push` reporter sends end-to-end encrypted alerts to devices paired with the
 the device's public key. Where the platform supports it, the seal uses X-Wing,
 a post-quantum hybrid of ML-KEM-768 and X25519; elsewhere it uses an X25519
 sealed box. The hosted relay forwards each alert to the Apple Push Notification
-service (APNs) and sees only ciphertext and routing metadata. It never sees job
-names, hostnames, or log lines.
+service (APNs). It sees ciphertext, routing metadata, and the network address,
+the time, and the size of each request. It never sees job names, hostnames, or
+log lines.
 
 The reporter needs three things: the `push` extra
 (`pip install "cronstable[push]"`), a daemon-wide `push:` section, and `push`

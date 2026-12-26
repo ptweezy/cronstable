@@ -3,13 +3,16 @@ import datetime
 import inspect
 import os
 import socket
+import sys
 import threading
 from pathlib import Path
 
 import pytest
 
 import cronstable.cron
+from cronstable import netutil
 from cronstable.job import JobOutputStream
+from cronstable.state import _DocumentUnreadable
 from tests._configs import DISABLED_JOB
 from tests._cron_helpers import (
     _SUBMINUTE_NOFIRE,
@@ -28,6 +31,8 @@ from tests._helpers import (
     _state_cfg,
     _wait_until,
     bare_http_raises,
+    begin_request,
+    close_at_test_end,
 )
 from tests.conftest import Req, _cron
 
@@ -2504,6 +2509,7 @@ async def test_web_restart_keeps_the_http_port_bound(
     monkeypatch.setattr(web.AppRunner, "cleanup", checked_cleanup)
     await cron.start_stop_web_app(dict(config, authToken={"value": "new"}))
     assert cron.web_runner is not retiring
+    await _wait_until(lambda: len(seen) == 2)
     assert seen == [True, True]
     assert cron.web_runner.addresses[0][1] == port
     base = "http://127.0.0.1:{}/jobs".format(port)
@@ -2521,14 +2527,180 @@ async def test_web_teardown_ends_only_its_own_generations_tails():
 
     cron = cronstable.cron.Cron(None)
     old, new = web.Application(), web.Application()
-    old_tail, new_tail = asyncio.Queue(), asyncio.Queue()
-    cron._web_sse_queues = {old: {old_tail}, new: {new_tail}}
+    output = JobOutputStream()
+    old_tail, new_tail = output.subscribe(), output.subscribe()
+    cron._web_sse_queues = {old: {old_tail: output}, new: {new_tail: output}}
     await cron._web_on_shutdown(old)
     assert old_tail.get_nowait() is None
     assert new_tail.empty()
-    assert cron._web_sse_queues == {old: None, new: {new_tail}}
+    assert cron._web_sse_queues == {old: None, new: {new_tail: output}}
     await cron._web_on_cleanup(old)
-    assert cron._web_sse_queues == {new: {new_tail}}
+    assert cron._web_sse_queues == {new: {new_tail: output}}
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["running", "ended"])
+async def test_web_teardown_ends_a_tail_whose_client_fell_behind(
+    monkeypatch, ended
+):
+    # The tail's queue is full, and a run that goes on prints more. The end
+    # event of a job's log comes only if the client has got the last line.
+    from types import SimpleNamespace
+
+    from aiohttp import web
+
+    monkeypatch.setattr(cronstable.job, "LIVE_LOG_SUBSCRIBER_QUEUE_LIMIT", 3)
+    cron = cronstable.cron.Cron(None)
+    request = SimpleNamespace(app=web.Application())
+    run = SimpleNamespace(started_at=datetime.datetime.now(datetime.UTC))
+    output, sent, caught_up = JobOutputStream(), [], asyncio.Event()
+    output.publish("stdout", "replayed")
+
+    class SlowResponse:
+        async def write(self, data):
+            sent.append(data.decode())
+            await caught_up.wait()
+
+    tail = asyncio.ensure_future(
+        cron._pump_output(request, SlowResponse(), output, run)
+    )
+    await _wait_until(lambda: sent)
+    for line in ("one", "two", "before the teardown"):
+        output.publish("stdout", line)
+    if ended:
+        output.close()
+    await cron._web_on_shutdown(request.app)
+    if not ended:
+        for _ in range(3):
+            output.publish("stdout", "after the teardown")
+    caught_up.set()
+    await asyncio.wait_for(tail, 5)
+    assert "before the teardown" in sent[1] and "after" not in sent[1]
+    assert ["event: end" in text for text in sent[2:]] == [True] * ended
+
+
+@pytest.mark.parametrize(
+    "edit", [{"headers": {"X-New": "1"}}, None], ids=["changed", "removed"]
+)
+async def test_an_edit_of_web_waits_for_no_request(
+    start_web_app, monkeypatch, edit
+):
+    # The scheduler waits for start_stop_web_app. A request that cancels a
+    # job takes up to killTimeout, and cutting it off would spare the job.
+    # A connection whose request is on its way gets its answer, and an idle
+    # one closes, so that its client connects again.
+    import aiohttp
+
+    monkeypatch.setattr(netutil, "SHUTDOWN_TIMEOUT", 0.05)
+    cron = cronstable.cron.Cron(None, config_yaml=_WEB_ONE_JOB)
+    waiting, killed = asyncio.Event(), asyncio.Event()
+
+    async def cancel(name):
+        waiting.set()
+        await killed.wait()
+        return 1
+
+    monkeypatch.setattr(cron, "cancel_job_by_name", cancel)
+    config = {"listen": ["http://127.0.0.1:0"]}
+    await start_web_app(cron, config)
+    port = cron.web_runner.addresses[0][1]
+    url = "http://127.0.0.1:{}/jobs/alpha/cancel".format(port)
+    idle, idle_writer = await asyncio.open_connection("127.0.0.1", port)
+    late, late_writer = await asyncio.open_connection("127.0.0.1", port)
+    async with aiohttp.ClientSession() as session:
+        request = asyncio.ensure_future(session.post(url))
+        await waiting.wait()
+        await asyncio.wait_for(
+            cron.start_stop_web_app(edit and dict(config, **edit)), 5
+        )
+        late_writer.write(b"GET /version HTTP/1.1\r\nHost: x\r\n\r\n")
+        answer = await asyncio.wait_for(late.read(), 5)
+        assert answer.startswith(b"HTTP/1.1 200")
+        assert await asyncio.wait_for(idle.read(), 5) == b""
+        idle_writer.close()
+        late_writer.close()
+        await asyncio.sleep(0.3)
+        killed.set()
+        assert (await request).status == 200
+
+
+@pytest.mark.parametrize("turns", range(5))
+@pytest.mark.parametrize("edit", [{"listen": []}, {"headers": {"X": "1"}}])
+async def test_a_request_that_arrives_with_an_edit_gets_its_answer(
+    start_web_app, edit, turns
+):
+    # the edit comes ``turns`` loop turns after the client connected
+    cron = cronstable.cron.Cron(None, config_yaml=_WEB_ONE_JOB)
+    config = {"listen": ["http://127.0.0.1:0"]}
+    await start_web_app(cron, config)
+    client = socket.create_connection(cron.web_runner.addresses[0])
+    client.sendall(b"GET /version HTTP/1.1\r\nHost: x\r\n\r\n")
+    for _ in range(turns):
+        await asyncio.sleep(0)
+    await cron.start_stop_web_app(dict(config, **edit))
+    reader, writer = await asyncio.open_connection(sock=client)
+    answer = await asyncio.wait_for(reader.read(12), 5)
+    writer.close()
+    assert answer == b"HTTP/1.1 200"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the loop loses a connection that it accepts as a listener closes",
+)
+@pytest.mark.parametrize("turns", range(5))
+async def test_a_client_that_connects_during_an_edit_gets_an_answer(
+    start_web_app, turns
+):
+    # it connects ``turns`` loop turns after the edit begins
+    cron = cronstable.cron.Cron(None, config_yaml=_WEB_ONE_JOB)
+    await start_web_app(cron, {"listen": ["http://127.0.0.1:0"]})
+    address = cron.web_runner.addresses[0]
+
+    async def request():
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        reader, writer = await asyncio.open_connection(*address)
+        close_at_test_end(writer.close)
+        writer.write(b"GET /version HTTP/1.1\r\nHost: x\r\n\r\n")
+        return await asyncio.wait_for(reader.read(12), 5)
+
+    edited, answer = await asyncio.gather(
+        cron.start_stop_web_app(None), request(), return_exceptions=True
+    )
+    assert edited is None
+    # on a slow machine, the client can connect or send its request too late
+    closed = answer == b"" or isinstance(answer, ConnectionError)
+    assert closed or answer == b"HTTP/1.1 200"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_a_stop_cuts_a_request_in_progress_short(
+    tmp_path, monkeypatch, run_cron, replaced
+):
+    # systemd and Docker kill a daemon that takes too long to stop
+    monkeypatch.setattr(netutil, "SHUTDOWN_TIMEOUT", 0.05)
+    monkeypatch.setattr("cronstable.cron.next_sleep_interval", lambda *a: 30)
+    config = tmp_path / "c.yaml"
+    config.write_text(
+        _WEB_ONE_JOB
+        + "web:\n  listen:\n    - http://127.0.0.1:0\n"
+        + "state:\n  path: {}\n".format(tmp_path / "state")
+    )
+    cron = cronstable.cron.Cron(str(config))
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.web_config is not None)
+    port = cron.web_runner.addresses[0][1]
+    reader = await begin_request(port, "/jobs/alpha/pause")
+    answer = asyncio.create_task(reader.read())
+    if replaced:
+        edited = dict(cron.web_config, headers={"X-New": "1"})
+        await asyncio.wait_for(cron.start_stop_web_app(edited), 5)
+        # its time runs beside the 5 s of the last writes, not after them
+        cron._track_state_write(asyncio.wait({answer}))
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, 4)
+    assert not cron._web_drains
+    assert await asyncio.wait_for(answer, 5) == b""
 
 
 # ---------------------------------------------------------------------------
@@ -2742,6 +2914,12 @@ async def test_webloop_run_shutdown_teardown(tmp_path, monkeypatch, run_cron):
     cron._slot_renewers["s"] = renewer
     catchup = asyncio.create_task(asyncio.sleep(100))
     cron._catchup_tasks.add(catchup)
+    cron._catchup_running["c"] = catchup
+    # what is owed can still be noted while a report goes out, but the
+    # replay is canceled before that
+    noting = asyncio.create_task(asyncio.sleep(0.05))
+    cron._catchup_tasks.add(noting)
+    cron._spawn_completion(asyncio.wait([catchup, noting]))
     pursuit = asyncio.create_task(asyncio.sleep(100))
     cron._slot_pursuits["p"] = pursuit
     cron._slot_pursuit_launch["p"] = {"with_retries": True, "params": None}
@@ -2761,6 +2939,7 @@ async def test_webloop_run_shutdown_teardown(tmp_path, monkeypatch, run_cron):
     assert cron.web_runner.cleaned is True
     assert renewer.cancelled()
     assert catchup.cancelled()
+    assert not noting.cancelled()
     assert pursuit.cancelled()
     assert cron._slot_pursuit_launch == {}
     assert cron._slot_renewers == {}
@@ -3328,9 +3507,9 @@ async def test_web_teardown_ends_open_sse_tails_promptly(
 ):
     # An SSE log tail never finishes on its own: site.stop() only closes the
     # listening socket and the 15s keep-alive pings keep succeeding on the
-    # established connection. Without the on_shutdown drain, a teardown
-    # blocked on aiohttp's 60s in-flight-handler wait, freezing the
-    # housekeeping loop (and with it every job launch) for the duration.
+    # established connection. Without the on_shutdown drain, the tail stays
+    # open for the two minutes that requests in progress get, and its client
+    # misses the new server.
     from types import SimpleNamespace
 
     import aiohttp
@@ -3356,12 +3535,10 @@ async def test_web_teardown_ends_open_sse_tails_promptly(
         data_line = await resp.content.readline()
         assert event_line.startswith(b"event:")
         assert b"hello" in data_line
-        # teardown with the tail still open must complete promptly, not
-        # after aiohttp's 60s shutdown timeout.
-        await asyncio.wait_for(cron.start_stop_web_app(None), timeout=5)
-        # the handler ended the stream via the end-of-output path
-        rest = await resp.content.read()
-        assert b"event: end" in rest
+        await cron.start_stop_web_app(None)
+        rest = await asyncio.wait_for(resp.content.read(), timeout=5)
+        # the run goes on
+        assert b"event: end" not in rest
 
 
 async def test_cors_preflight_reaches_mcp_options_through_auth(start_web_app):
@@ -3579,11 +3756,14 @@ async def test_bounded_boot_scan_timeout_warns_once_and_aborts(caplog):
         calls.append(name)
         return "timeout"
 
+    unread = {}
     with caplog.at_level(logging.WARNING, logger="cronstable"):
         counted = await cron._bounded_boot_scan(
-            items, step, "state: boot scan timed out reading %s"
+            items, step, "state: boot scan timed out reading %s", unread
         )
     assert calls == ["j00"]  # the abort left the other 19 items undrawn
+    # the next pass reads the job that failed last
+    assert list(unread) == [name for name, _ in items[1:]] + ["j00"]
     warned = [
         r
         for r in caplog.records
@@ -3606,20 +3786,53 @@ async def test_bounded_boot_scan_skips_a_job_whose_step_raises(caplog):
     cron = cronstable.cron.Cron(None)
     items = [("j%02d" % i, None) for i in range(20)]
     calls = []
+    errors = {"j07": OSError("boom"), "j09": _DocumentUnreadable("torn")}
 
     async def step(name, _job):
         calls.append(name)
         if name == "j03":
             raise ValueError("a corrupt index entry")
-        return "counted"
+        if name in errors:
+            raise errors[name]
+        return "unread" if name == "j05" else "counted"
 
+    unread = {}
     with caplog.at_level(logging.ERROR, logger="cronstable"):
-        counted = await cron._bounded_boot_scan(items, step, "unused %s")
+        counted = await cron._bounded_boot_scan(
+            items, step, "unused %s", unread
+        )
     assert sorted(calls) == [name for name, _ in items]  # nothing skipped
-    assert counted == 19  # every item but the raiser
+    assert counted == 16  # every item but the raiser and the unread ones
+    assert unread.keys() == {"j05", *errors}
     logged = [r for r in caplog.records if "boot scan: job" in r.message]
     assert len(logged) == 1
     assert "j03" in logged[0].getMessage()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unread"])
+async def test_bounded_boot_scan_reads_again_one_by_one(failure):
+    # the running jobs need the store too
+    cron = cronstable.cron.Cron(None)
+    names = ["j%02d" % i for i in range(20)]
+    failing = ["j01", "j02", "j04", "j06", "j07", "j08"]
+    calls = []
+    running = []
+
+    async def step(name, _job):
+        assert not running
+        calls.append(name)
+        running.append(name)
+        await asyncio.sleep(0)
+        running.clear()
+        return failure if name in failing else None
+
+    unread = {}
+    await cron._bounded_boot_scan(
+        [(name, None) for name in names], step, "unused %s", unread, again=True
+    )
+    # the third failure in a row ends the pass
+    assert calls == names[:9]
+    assert list(unread) == names[9:] + failing
 
 
 def test_webloop_schedule_why_local_clock_gap(monkeypatch):

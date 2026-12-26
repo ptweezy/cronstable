@@ -4,25 +4,37 @@ import errno
 import gc
 import io
 import os
+import re
 import signal
 import sys
 import threading
 import time
 import warnings
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 
 import cronstable.cron
 from cronstable import cron as cron_mod
 from cronstable import platform
 from cronstable.config import ConfigError, JobConfig, parse_config_string
-from cronstable.cron import Cron, JobRunInfo, _job_run_info_from_dict
+from cronstable.cron import (
+    Cron,
+    JobRunInfo,
+    ResumeCatchup,
+    _job_run_info_from_dict,
+)
 from cronstable.job import JobOutputStream, JobRetryState, RunningJob
 from cronstable.redact import REDACTED
-from cronstable.state import _PRUNE_EVERY_APPENDS, make_state_backend
+from cronstable.state import (
+    _PRUNE_EVERY_APPENDS,
+    FilesystemStateBackend,
+    _TokenBucket,
+    make_state_backend,
+)
 from tests._commands import (
     cmd_hang,
     cmd_print,
@@ -31,7 +43,6 @@ from tests._commands import (
 )
 from tests._configs import _DEP_JOB, _ONE_JOB, _TLS_CLUSTER_YAML
 from tests._cron_helpers import (
-    _WEB_ONE_JOB,
     CONCURRENT_JOB,
     DT,
     JOB_THAT_SUCCEEDS,
@@ -46,6 +57,7 @@ from tests._cron_helpers import (
 )
 from tests._helpers import (
     _UTC,
+    _backend,
     _drain_state_writes,
     _newest,
     _seed_orphan_open,
@@ -319,6 +331,8 @@ async def test_execution_timeout(tracing_running_job, monkeypatch, spawn_delay):
     ]
     assert completed_jobs[1].retcode == -100
     assert completed_jobs[1].stdout == "starting...\n"
+    # A killed process closes its output before its exit is complete.
+    await completed_jobs[1].proc.wait()
 
 
 @pytest.mark.parametrize("policy", ["Allow", "Forbid", "Replace"])
@@ -1457,7 +1471,7 @@ async def test_inflight_record_moves_to_a_live_run_ahead_of_an_ended_one(
 
 
 async def test_inflight_record_of_a_run_left_stays_open_while_it_runs(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
     # The first of two runs under Allow is recorded while the second still
     # runs.  The open record that follows names the second, with the
@@ -1485,6 +1499,13 @@ async def test_inflight_record_of_a_run_left_stays_open_while_it_runs(
         assert (named["kind"], named["pid"]) == ("open", second.proc.pid)
         assert named["startedAt"] == second.started_at.isoformat()
         # the daemon is killed here, and the second run goes on
+        started = platform.process_start_time
+        monkeypatch.setattr(
+            platform,
+            "process_start_time",
+            # the next daemon starts after the run
+            lambda pid: time.time() if pid == os.getpid() else started(pid),
+        )
         beside = cronstable.cron.Cron(None, config_yaml=config)
         await start_state(beside, _no_job_api(tmp_path))
         await _drain_state_writes(beside)
@@ -5362,15 +5383,23 @@ _RETRY_DRAIN_JOB = (
 )
 
 
-async def test_run_drains_pending_retry_on_shutdown(run_cron):
+@pytest.mark.parametrize("durable", [False, True])
+async def test_run_drains_pending_retry_on_shutdown(
+    tmp_path, run_cron, durable
+):
     # the @reboot job fails at once and schedules a retry with a long delay,
     # so a pending (sleeping) retry task sits in retry_state when we shut down.
-    cron = cronstable.cron.Cron(None, config_yaml=_RETRY_DRAIN_JOB)
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(
+        "state:\n  path: {}\n".format(tmp_path) * durable + _RETRY_DRAIN_JOB
+    )
+    cron = cronstable.cron.Cron(str(config))
 
     task = run_cron(cron)
     await _wait_until(
         lambda: any(
-            state.task is not None for state in cron.retry_state.values()
+            state.next_retry_at is not None
+            for state in cron.retry_state.values()
         )
     )
     retry_task = cron.retry_state["test"].task
@@ -5380,45 +5409,606 @@ async def test_run_drains_pending_retry_on_shutdown(run_cron):
     await asyncio.wait_for(task, timeout=5)
 
     # graceful shutdown must cancel and drain the pending retry, not orphan a
-    # task or leave retry_state populated.
-    assert cron.retry_state == {}
+    # task. Only the next daemon can go on with the ladder, from the store.
+    assert ("test" in cron.retry_state) == durable
     assert retry_task.cancelled()
 
 
-async def test_shutdown_drains_a_job_still_starting(monkeypatch, run_cron):
-    cron = Cron(
-        None, config_yaml=JOB_THAT_SUCCEEDS + "    captureStdout: true\n"
+_POOLED = "    pool: p\npools:\n  p:\n    slots: 1\n"
+
+
+def _run_until(release, code=0):
+    """A script that exits with ``code`` once the file ``release`` exists."""
+    return (
+        "import os, time\nfor _ in range(200):\n"
+        "    os.path.exists({!r}) and exit({})\n    time.sleep(0.05)"
+    ).format(str(release), code)
+
+
+async def _end_the_late_run(cron, tmp_path):
+    """Let the run of :func:`_owe_a_run` end once the stop has begun."""
+    await _wait_until(lambda: not cron._catchup_running)
+    (tmp_path / "end").touch()
+
+
+async def _owe_a_run(tmp_path, code=0, extra="", missed="run-once"):
+    """A daemon that owes the job ``j`` a run, which exits with ``code``
+    once the file ``end`` exists, and the job's store."""
+    script = _run_until(tmp_path / "end", code)
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(
+        "state:\n  path: {}\njobs:\n  - name: j\n".format(tmp_path)
+        + yaml_command([sys.executable, "-c", script])
+        + "\n    schedule: '0 0 * * *'\n    onMissed: {}\n".format(missed)
+        + extra
     )
+    backend = _backend(tmp_path)
+    await backend.start()
+    await backend.append_record(
+        "runs/j",
+        {"outcome": "success", "finished_at": "1999-12-01T10:00:00+00:00"},
+    )
+    return cronstable.cron.Cron(str(config)), backend
+
+
+@pytest.mark.parametrize(
+    "code, extra, missed, newest",
+    [
+        (0, "", "run-once", "close"),
+        (1, "", "run-once", "open"),
+        (0, _POOLED, "run-once", "close"),
+        (1, _POOLED, "run-once", "close"),  # its entry has finished
+        # the first of a hundred runs
+        (0, "", "run-all", "open"),
+        (0, _POOLED, "run-all", "open"),
+    ],
+)
+async def test_stop_during_a_catch_up_run(
+    tmp_path, run_cron, code, extra, missed, newest
+):
+    # the next daemon resumes an open backfill
+    cron, backend = await _owe_a_run(tmp_path, code, extra, missed)
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.running_jobs.get("j"))
+    cron.signal_shutdown()
+    await _end_the_late_run(cron, tmp_path)
+    await asyncio.wait_for(task, timeout=10)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == newest
+
+
+@pytest.mark.parametrize(
+    "code, policy, extra, newest",
+    [
+        (0, "Allow", "", "close"),
+        (1, "Allow", "", "open"),
+        (1, "Replace", "", "close"),
+        (0, "Allow", _POOLED.replace("1", "2"), "close"),
+    ],
+)
+async def test_stop_goes_by_the_catch_up_run_alone(
+    tmp_path, run_cron, code, policy, extra, newest
+):
+    cron, backend = await _owe_a_run(tmp_path, code, extra)
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.running_jobs.get("j"))
+    # another run beside it ends later, with the opposite outcome
+    job, later = cron.cron_jobs["j"], tmp_path / "later"
+    job.command = [sys.executable, "-c", _run_until(later, 1 - code)]
+    job.concurrencyPolicy = policy
+    assert await cron.maybe_launch_job(job)
+    if policy == "Allow":  # a pooled run waits in the queue first
+        await _wait_until(lambda: len(cron.running_jobs["j"]) == 2)
+    (tmp_path / "end").touch()
+    await _wait_until(lambda: len(cron.running_jobs["j"]) == 1)
+    await _wait_until(lambda: cron._catchup_closing)
+    cron.signal_shutdown()
+    later.touch()
+    await asyncio.wait_for(task, timeout=10)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == newest
+
+
+async def test_stop_during_a_catch_up_run_that_is_refused(
+    tmp_path, monkeypatch, run_cron
+):
+    cron, backend = await _owe_a_run(tmp_path)
+
+    async def another_node_holds_the_slot(job, **kwargs):
+        cron.signal_shutdown()
+        return False
+
+    monkeypatch.setattr(cron, "maybe_launch_job", another_node_holds_the_slot)
+    await asyncio.wait_for(run_cron(cron), timeout=10)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == "open"
+
+
+@pytest.mark.parametrize(
+    "suspended, elected, replaced, newest",
+    [
+        (False, False, False, "open"),
+        (True, False, False, "open"),
+        (False, True, False, "close"),  # the next leader makes it
+        (False, False, True, "close"),  # another daemon makes it
+    ],
+)
+async def test_stop_during_the_last_catch_up_run_skips_no_slot(
+    tmp_path, run_cron, suspended, elected, replaced, newest
+):
+    # a slot falls due before the run ends, and the next daemon makes it
+    cron, backend = await _owe_a_run(tmp_path)
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.running_jobs.get("j"))
+    cron.signal_shutdown()
+    cron._elect_leader_configured = elected
+    if replaced:
+        record = {"kind": "close", "watermark": "1999-12-31T10:00:00+00:00"}
+        await backend.append_record("catchup/j", record)
+    slot = cron_mod.get_now(_UTC)
+    if suspended:
+        gap = ResumeCatchup(slot - datetime.timedelta(seconds=1), slot, slot)
+        cron._resume_catchup["j"] = deque([gap])
+    else:
+        cron._next_fire["j"] = slot
+    await _end_the_late_run(cron, tmp_path)
+    await asyncio.wait_for(task, timeout=10)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == newest
+    after = datetime.datetime.fromisoformat(records[0]["watermark"])
+    recent = slot - datetime.timedelta(seconds=2) < after < slot
+    assert recent is (newest == "open")
+
+
+@pytest.mark.parametrize(
+    "step, made", [("claim", False), ("prepare", False), ("start", True)]
+)
+async def test_stop_during_the_launch_of_a_catch_up_run(
+    tmp_path, monkeypatch, run_cron, step, made
+):
+    # the next daemon claims the slot for a run that this one doesn't make
+    cron, backend = await _owe_a_run(
+        tmp_path,
+        extra="    concurrencyPolicy: Forbid\n    concurrencyScope: cluster\n",
+    )
+    (tmp_path / "end").touch()
+    launching = threading.Event()
+    real = FilesystemStateBackend._acquire_sync
+
+    def slow_answer(self, name, *args):
+        lease = real(self, name, *args)
+        if name == "slots/j" and step == "claim":
+            launch = cron._catchup_running["j"]
+            launching.set()
+            for _ in range(500):
+                if launch.cancelling():
+                    break
+                time.sleep(0.01)
+        return lease
+
+    async def slow_prepare(*args, **kwargs):
+        if step == "prepare":
+            launching.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                await asyncio.sleep(1.3)  # a plain cancel gets one second
+        return None, {}
+
+    async def slow_start(job, start=RunningJob.start):
+        launching.set()
+        await asyncio.sleep(0.1)
+        await start(job)
+
+    monkeypatch.setattr(FilesystemStateBackend, "_acquire_sync", slow_answer)
+    monkeypatch.setattr(cron, "_prepare_job_api_run", slow_prepare)
+    monkeypatch.setattr(RunningJob, "start", slow_start)
+    task = run_cron(cron)
+    await _wait_until(launching.is_set)
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=5)
+    assert not cron._pending_state_writes  # the exit waits for the release
+    lease = await backend.read_lease("slots/j")
+    runs = await backend.list_records("runs/j")
+    await backend.stop()
+    assert lease is None
+    assert len(runs) == 1 + made
+
+
+def _lasting_job(release):
+    """The job ``k``, which runs until the file ``release`` exists."""
+    return "  - name: k\n    schedule: '@reboot'\n{}\n".format(
+        yaml_command([sys.executable, "-c", _run_until(release)])
+    )
+
+
+async def test_stop_lifts_the_rate_limit(tmp_path, run_cron):
+    release = tmp_path / "release"
+    extra = "    pool: p\n" + _lasting_job(release) + _POOLED.replace("1", "2")
+    cron, backend = await _owe_a_run(tmp_path, extra=extra)
+    task = run_cron(cron)
+    await _wait_until(lambda: len(cron.running_jobs) == 2)
+    # a job's command can wait in a backend that an edit replaced
+    older = _backend(tmp_path)
+    await older.start()
+    cron._state_backends.add(older)
+    for store in older, cron.state_backend:
+        store._rate_limit = _TokenBucket(0.001)
+        store._rate_limit._tokens = 0.0
+    waiting = asyncio.create_task(older.list_records("runs/j"))
+    await asyncio.sleep(0)  # until it waits for the limit
+    cron.signal_shutdown()
+    await _end_the_late_run(cron, tmp_path)
+    # the run that ends gives its slot back while the other one goes on
+    await _wait_until(lambda: len(cron._pools.held) == 1)
+    assert "k" in cron.running_jobs
+    release.touch()
+    await asyncio.wait_for(task, timeout=5)
+    await asyncio.wait_for(waiting, timeout=5)
+    records = await backend.list_records("catchup/j", newest_first=True)
+    await backend.stop()
+    assert records[0]["kind"] == "close"
+
+
+async def test_stop_records_the_end_that_the_store_refused(
+    tmp_path, run_cron
+):
+    # Without it, the next start would run a finished process again.
+    cron, backend = await _owe_a_run(tmp_path, missed="skip")
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.state_backend is not None)
+    close = cron._pools.close
+
+    async def refused_during_the_stop():
+        cron._refused_inflight["j"] = True
+        await close()
+
+    cron._pools.close = refused_during_the_stop
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=5)
+    (record,) = await backend.list_records("inflight/j")
+    await backend.stop()
+    assert record["kind"] == "closed"
+
+
+async def test_stop_records_a_refused_start_at_once(tmp_path, run_cron):
+    # The stop of a container kills a daemon that waits for a process.
+    release = tmp_path / "release"
+    cron, backend = await _owe_a_run(
+        tmp_path, extra=_lasting_job(release), missed="skip"
+    )
+    task = run_cron(cron)
+    await _wait_until(lambda: "k" in cron.running_jobs)
+    await _wait_until(lambda: not cron._pending_state_writes)
+    records = await backend.list_records("inflight/k")
+    cron._refused_inflight["k"] = False
+    cron.signal_shutdown()
+    async with asyncio.timeout(5):
+        while await backend.list_records("inflight/k") == records:
+            await asyncio.sleep(0.05)
+    assert "k" in cron.running_jobs
+    release.touch()
+    await asyncio.wait_for(task, timeout=5)
+    await backend.stop()
+
+
+async def test_stop_records_a_refused_retry(tmp_path, monkeypatch, run_cron):
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(f"state:\n  path: {tmp_path}\n" + _RETRY_DRAIN_JOB)
+    append, down = FilesystemStateBackend.append_record, True
+
+    async def append_record(self, stream, *args, **kwargs):
+        if down and stream == "retries/test":
+            raise PermissionError
+        return await append(self, stream, *args, **kwargs)
+
+    monkeypatch.setattr(FilesystemStateBackend, "append_record", append_record)
+    cron = cronstable.cron.Cron(str(config))
+    task = run_cron(cron)
+    await _wait_until(lambda: cron._refused_retries)
+    down = False
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=5)
+    backend = _backend(tmp_path)
+    await backend.start()
+    (record,) = await backend.list_records("retries/test")
+    await backend.stop()
+    assert record["kind"] == "pending"
+
+
+@pytest.mark.parametrize("stored", [True, False])
+async def test_stop_during_a_failure_report_keeps_the_retry(
+    tmp_path, monkeypatch, run_cron, stored
+):
+    reports = []
+
+    async def report_failure(job):
+        reports.append("failure")
+        cron.signal_shutdown()
+        await asyncio.sleep(0.2)  # the stop goes on
+
+    async def report_permanent_failure(job):
+        reports.append("permanent failure")
+
+    monkeypatch.setattr(RunningJob, "report_failure", report_failure)
+    monkeypatch.setattr(
+        RunningJob, "report_permanent_failure", report_permanent_failure
+    )
+    config = tmp_path / "cronstable.yaml"
+    # a store in a file never comes up
+    config.write_text(
+        "state:\n  path: {}\n".format(tmp_path if stored else config)
+        + _RETRY_DRAIN_JOB
+    )
+    cron = cronstable.cron.Cron(str(config))
+    await asyncio.wait_for(run_cron(cron), timeout=5)
+    if not stored:
+        assert reports == ["failure", "permanent failure"]
+        return
+    assert reports == ["failure"]
+    backend = _backend(tmp_path)
+    await backend.start()
+    (record,) = await backend.list_records("retries/test")
+    await backend.stop()
+    assert record["kind"] == "pending"
+
+
+@pytest.mark.parametrize(
+    "kind, stored",
+    [
+        ("job", False),
+        ("workflow", True),
+        ("retry", False),
+        ("retry", True),
+        ("takeover", True),
+    ],
+)
+async def test_shutdown_drains_a_job_still_starting(
+    tmp_path, monkeypatch, run_cron, kind, stored
+):
+    workflow, attempts = kind == "workflow", 1 + (kind == "retry")
+    config_yaml = JOB_THAT_SUCCEEDS + "    captureStdout: true\n"
+    if kind == "retry":
+        config_yaml = "state:\n  path: {}\n".format(tmp_path) * stored + (
+            "jobs:\n  - name: test\n    captureStdout: true\n"
+            + yaml_command(cmd_print(out="foobar", code=1))
+            + "\n    schedule: '@reboot'\n    onFailure:\n      retry:\n"
+            "        maximumRetries: 9\n        initialDelay: 0.01\n"
+            "        maximumDelay: 60\n        backoffMultiplier: 9000\n"
+        )
+    if workflow:
+        config_yaml = (
+            "state:\n  path: {}\ndags:\n  - name: d\n    tasks:\n"
+            "      - id: a\n        captureStdout: true\n".format(tmp_path)
+            + yaml_command(cmd_print(out="foobar"), indent=8)
+            + "\n      - id: left-to-the-next-daemon\n        command: x\n"
+        )
+    if kind == "takeover":
+        config_yaml = (
+            "state:\n  path: {}\n  slotTtlSeconds: 5\n".format(tmp_path)
+            + config_yaml
+            + "    concurrencyPolicy: Replace\n    concurrencyScope: cluster\n"
+        )
+        other_node = _backend(tmp_path)
+        await other_node.start()
+        lease = await other_node.acquire_lease("slots/test", "other#1", 60)
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(config_yaml)
+    cron = Cron(str(config))
     starting = asyncio.Event()
     release = asyncio.Event()
     launched = []
     real_start = RunningJob.start
 
     async def paused_start(job):
-        starting.set()
-        await release.wait()
+        if len(launched) == attempts - 1:
+            starting.set()
+            await release.wait()
         await real_start(job)
         launched.append(job)
 
     monkeypatch.setattr(RunningJob, "start", paused_start)
     task = run_cron(cron)
+    trigger = None
     try:
+        if workflow:
+            await _wait_until(lambda: cron.state_backend is not None)
+            trigger = asyncio.create_task(cron._dag.trigger("d"))
+        if kind == "takeover":
+            await _wait_until(lambda: cron._slot_pursuits)
+            await other_node.release_lease(lease)
         await asyncio.wait_for(starting.wait(), timeout=5)
         cron.signal_shutdown()
         await asyncio.wait_for(cron._wait_for_running_jobs_task, timeout=5)
+        if workflow:  # it could still start its next task before that
+            await _wait_until(lambda: cron._dag._finishing)
         release.set()
         await asyncio.wait_for(task, timeout=5)
 
-        assert len(launched) == 1
+        assert len(launched) == attempts
         assert not cron.running_jobs
-        assert launched[0].retcode == 0
-        assert launched[0].stdout.strip() == "foobar"
-        assert launched[0].proc._transport.is_closing()
+        assert launched[-1].retcode == attempts - 1
+        assert launched[-1].stdout.strip() == "foobar"
+        assert launched[-1].proc._transport.is_closing()
+        if kind == "retry" and stored:
+            backend = _backend(tmp_path)
+            await backend.start()
+            newest, *_ = await backend.list_records(
+                "retries/test", newest_first=True
+            )
+            run, *_ = await backend.list_records(
+                "runs/test", newest_first=True
+            )
+            await backend.stop()
+            assert (newest["kind"], newest["attempt"]) == ("pending", 2)
+            assert newest["ranAt"] == run["finished_at"]
     finally:
         release.set()
         await asyncio.wait_for(task, timeout=5)
+        if trigger is not None:
+            await trigger
         for job in launched:
             await job.wait()
+
+
+async def test_a_canceled_launch_starts_no_process(monkeypatch):
+    cron = Cron(None, config_yaml=JOB_THAT_SUCCEEDS)
+    started = []
+
+    async def start(job):
+        started.append(job)
+
+    async def launch():
+        # wait_for of Python 3.11 can swallow a cancel like this
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await cron.maybe_launch_job(cron.cron_jobs["test"])
+
+    monkeypatch.setattr(RunningJob, "start", start)
+    task = asyncio.create_task(launch())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not started and not cron.running_jobs
+
+
+async def test_stop_lets_a_canceled_notification_end(monkeypatch, run_cron):
+    cron = Cron(None, config_yaml=JOB_THAT_SUCCEEDS)
+    wait = cron_mod._wait_up_to
+    ended = []
+
+    async def report():
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0.01)  # it closes its connection first
+            ended.append(True)
+
+    monkeypatch.setattr(
+        cron_mod,
+        "_wait_up_to",
+        lambda seconds, tasks: wait(seconds / 10, tasks),
+    )
+    task = run_cron(cron)
+    await asyncio.sleep(0)
+    cron._notify_tasks.add(asyncio.create_task(report()))
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=5)
+    assert ended
+
+
+async def test_shutdown_starts_no_pooled_job_while_a_report_is_sent(
+    tmp_path, monkeypatch, run_cron
+):
+    preparing = asyncio.Event()
+    failed = []
+
+    async def slow_prepare(*args, **kwargs):
+        preparing.set()
+        await asyncio.sleep(0.05)
+        return None, {}
+
+    async def fail_once(pool, action, **kwargs):
+        if action.__name__ == "finish" and not failed:
+            failed.append(pool)
+            raise OSError
+        return await change(pool, action, **kwargs)
+
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(
+        "state:\n  path: {}\npools:\n  p:\n    slots: 1\n".format(tmp_path)
+        + JOB_THAT_SUCCEEDS
+        + "    pool: p\n"
+    )
+    cron = Cron(str(config))
+    change = cron._pools._change
+    monkeypatch.setattr(cron._pools, "_change", fail_once)
+    monkeypatch.setattr(cron, "_prepare_job_api_run", slow_prepare)
+    task = run_cron(cron)
+    await asyncio.wait_for(preparing.wait(), timeout=5)
+    report = asyncio.create_task(asyncio.sleep(0.5))
+    cron._notify_tasks.add(report)
+    report.add_done_callback(cron._notify_tasks.discard)
+    cron.signal_shutdown()
+    await asyncio.wait_for(task, timeout=10)
+    # nothing would watch it, and the next daemon would run it again
+    assert not cron.running_jobs
+    # its entry went back to the queue, although the first write failed
+    assert failed and not cron._pools.held
+
+
+@pytest.mark.parametrize(
+    "started, refusals, hangs",
+    [
+        (False, 0, False),
+        (True, 0, False),
+        (None, 0, False),
+        (True, 2, False),
+        (True, 2, True),
+    ],
+)
+async def test_shutdown_sends_the_notification_of_a_failed_run(
+    tmp_path, monkeypatch, run_cron, started, refusals, hangs
+):
+    sent = []
+    real_start = RunningJob.start
+    real_mutate = FilesystemStateBackend._mutate_document_sync
+
+    def refuse(self, namespace, key, transform):
+        # the store fails to record the end of the pool entry and of the task
+        def checked(current):
+            nonlocal refusals
+            new, result = transform(current)
+            if refusals and re.search("'(finished|failed)'", str(new)):
+                refusals -= 1
+                raise OSError
+            return new, result
+
+        return real_mutate(self, namespace, key, checked)
+
+    async def stop_meanwhile(job):
+        if started:
+            await real_start(job)
+        cron.signal_shutdown()
+        if started is None:
+            raise RuntimeError  # a second pass ends the run
+        if not started:
+            await real_start(job)
+
+    async def slow_report(ctx, report_config):
+        try:
+            await asyncio.sleep(60 if hangs else 0.05)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)  # it closes its connection first
+            sent.append("canceled")
+            raise
+        sent.append(ctx.event)
+
+    monkeypatch.setattr(FilesystemStateBackend, "_mutate_document_sync", refuse)
+    monkeypatch.setattr(cron_mod, "report_event", slow_report)
+    monkeypatch.setattr(RunningJob, "start", stop_meanwhile)
+    fail = [sys.executable, "-c", "exit(1)"]
+    config = tmp_path / "cronstable.yaml"
+    config.write_text(
+        "state:\n  path: {}\nnotify:\n  report:\n    shell:\n"
+        "      command: x\npools:\n  p:\n    slots: 1\n"
+        "dags:\n  - name: d\n    tasks:\n"
+        "      - id: a\n        pool: p\n".format(tmp_path)
+        + yaml_command(fail, indent=8)
+    )
+    cron = Cron(str(config))
+    task = run_cron(cron)
+    await _wait_until(lambda: cron.state_backend is not None)
+    await cron._dag.trigger("d")
+    await asyncio.wait_for(task, timeout=30)
+    assert sent == ["canceled" if hangs else "dag_failure"] and not refusals
+    assert not cron._pools.held
 
 
 _GATED_CLUSTER_BAD_WEB_TOKEN = """
@@ -5532,23 +6122,37 @@ async def test_shutdown_stops_cluster_manager_before_job_drain():
     assert not cron.running_jobs  # ...and the drain then completed
 
 
-async def test_shutdown_closes_the_pooled_webhook_connections():
-    # WebhookReporter keeps one connection pool per loop so reports stop
-    # paying a connect and a TLS handshake each. Nothing reclaims that pool
-    # on its own (aiohttp's connector holds the loop it was built on, so the
-    # weak key never expires), which leaves the shutdown sequence to close
-    # it, for the same reason it closes the pooled statsd endpoints beside
-    # it: the sockets are otherwise released only when the loop is
-    # collected, and aiohttp logs "Unclosed connector" on the way out. It
-    # goes last, after _drain_completions has sent the final reports.
-    cron = cronstable.cron.Cron(None, config_yaml=_WEB_ONE_JOB)
-    loop = asyncio.get_running_loop()
-    pooled = cronstable.job._webhook_connector()
-    assert cronstable.job._WEBHOOK_CONNECTORS[loop] is pooled
+async def test_shutdown_cancels_a_webhook_name_lookup(
+    monkeypatch, caplog, run_cron
+):
+    # asyncio logs an error for a task that is still pending at the exit.
+    lookups = []
+
+    async def getaddrinfo(*args, **kwargs):
+        lookups.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "getaddrinfo", getaddrinfo
+    )
+    # with aiodns installed, the default resolver doesn't ask the loop
+    monkeypatch.setattr(
+        "aiohttp.connector.DefaultResolver", aiohttp.ThreadedResolver
+    )
+    cron = Cron(
+        None,
+        config_yaml="jobs:\n  - name: j\n    schedule: '@reboot'\n"
+        + yaml_command([sys.executable, "-c", "exit(1)"], indent=4)
+        + "\n    onFailure:\n      report:\n        webhook:\n"
+        "          url:\n            value: http://hooks.test/hook\n"
+        "          timeout: 0.01\n",
+    )
+    task = run_cron(cron)
+    await _wait_until(lambda: "webhook reporter of job j" in caplog.text)
     cron.signal_shutdown()
-    await asyncio.wait_for(cron.run(), timeout=10)
-    assert pooled.closed
-    assert loop not in cronstable.job._WEBHOOK_CONNECTORS
+    await asyncio.wait_for(task, timeout=10)
+    (lookup,) = lookups
+    assert lookup.cancelled()
 
 
 @pytest.mark.skipif(
@@ -6047,6 +6651,10 @@ async def test_lifecycle_start_job_api_swallows_start_failure(
         await cron._start_job_api(_lifecycle_state_config(tmp_path))
     assert cron._job_api is None
     assert any("job API failed to start" in r.message for r in caplog.records)
+    # launches go on without it
+    [job] = cron.cron_jobs.values()
+    launch = cron._prepare_job_api_run(job, None)
+    assert await asyncio.wait_for(launch, 5) == (None, {})
 
 
 async def test_lifecycle_stop_job_api_noop_when_absent():
@@ -6923,6 +7531,46 @@ async def test_run_catch_up_serializes_forbid_backfill(tmp_path):
     await cron._run_catch_up(cron.cron_jobs["j"], 3, 0.0, now)
     assert launched == ["j", "j", "j"]
     assert swallowed == []
+    assert not cron._catchup_closing  # a stop has nothing left to close
+
+
+@pytest.mark.parametrize("policy", ["Forbid", "Allow", "Replace"])
+@pytest.mark.parametrize("missed, made", [("run-all", 1), ("run-once", 0)])
+@pytest.mark.parametrize(
+    "launch",
+    [
+        lambda cron: cron._launch_locks["j"],
+        lambda cron: cron._retry_launch_locks["j"],
+        lambda cron: cron._keep_cut_retry(cron.cron_jobs["j"], 1),
+    ],
+    ids=["run", "run with values", "retry"],
+)
+async def test_backfill_waits_for_a_launch_under_way(
+    tmp_path, monkeypatch, launch, missed, made, policy
+):
+    # Forbid would refuse one of the two, Allow would start both, and under
+    # Replace, one could end the other
+    cron = Cron(None, config_yaml=_FORBID_JOB)
+    await start_state(cron, _state_cfg(_state_yaml(tmp_path)))
+    await _put_ledger(cron, "success", "2026-07-01T10:00:00+00:00")
+    job, launched = cron.cron_jobs["j"], []
+    monkeypatch.setattr(job, "onMissed", missed)
+    monkeypatch.setattr(job, "concurrencyPolicy", policy)
+
+    async def fake_launch(job, *, with_retries=True):
+        launched.append(job.name)
+
+    cron.maybe_launch_job = fake_launch  # type: ignore[method-assign]
+    now = datetime.datetime(2026, 7, 1, 10, 1, 30, tzinfo=_UTC)
+    async with launch(cron):
+        backfill = asyncio.create_task(cron._run_catch_up(job, 1, 0.0, now))
+        await asyncio.sleep(0.1)
+        assert not launched
+        cron._sla_last_start["j"] = (
+            cron._process_start + datetime.timedelta(seconds=1)
+        )
+    await backfill
+    assert len(launched) == made
 
 
 # --- backfill must not capture the live retry ladder ------------------------
@@ -6944,6 +7592,7 @@ async def test_backfill_does_not_capture_live_retry_ladder(monkeypatch):
         def __init__(self, config, retry_state, **kwargs):
             captured.append(retry_state)
             self.config = config
+            self.started_at = None
 
         async def start(self):
             return None
@@ -7187,27 +7836,34 @@ async def test_depends_on_past_replace_policy_skips_running_block(tmp_path):
     assert await cron._depends_on_past_ok(cron.cron_jobs["j"]) is False
 
 
-async def test_deferred_catch_up_anchors_to_first_evaluation_instant(
-    tmp_path,
+@pytest.mark.parametrize(
+    "began, first",
+    [(None, 0), (0, 5), (5, 0)],  # the clock can be set back in between
+)
+async def test_deferred_catch_up_ends_where_the_live_schedule_began(
+    tmp_path, began, first
 ):
     # The backend can come up minutes after boot (start_stop_state retries).
     # In between, the live scheduler fired jobs statelessly, so a deferred
-    # evaluation must count missed slots against the FIRST attempt's
-    # instant: counting up to the (later) recovery instant would replay
-    # runs that actually ran.
+    # evaluation must count missed slots against the instant where the live
+    # schedule began: counting up to the (later) recovery instant would
+    # replay runs that actually ran.
     cron = await _cron_with_watermark(
         tmp_path, "2026-07-01T10:00:00+00:00", onmissed="run-all"
     )
     backend = cron.state_backend
     calls, cron.maybe_launch_job = _count_launcher()  # type: ignore[method-assign]
-    # first attempt: backend "not started yet" -> deferred, reference pinned.
+    # 10 slots missed as of _NOW (10:10:30)
+    if began is not None:
+        cron._ensure_seeded(_NOW + datetime.timedelta(minutes=began))
+    # first attempt: backend "not started yet" -> deferred
     cron.state_backend = None
-    await cron._catch_up(_NOW)  # 10 slots missed as of _NOW (10:10:30)
+    await cron._catch_up(_NOW + datetime.timedelta(minutes=first))
     assert cron._caught_up is False and calls == []
-    # backend recovers; the retry arrives 5 minutes later.
+    # backend recovers; the retry arrives minutes later.
     cron.state_backend = backend
     cron._catchup_next_retry = 0.0
-    later = _NOW + datetime.timedelta(minutes=5)
+    later = _NOW + datetime.timedelta(minutes=10)
     await cron._catch_up(later)
     await asyncio.gather(*list(cron._catchup_tasks))
     # still the 10 pre-boot slots -- not 15.

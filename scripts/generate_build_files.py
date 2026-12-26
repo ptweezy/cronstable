@@ -36,8 +36,6 @@ IMAGE_DEFAULTS = dict.fromkeys(
         "builder_env",
         "sodium",
         "runtime_install",
-        "rust_setup",
-        "rust_cleanup",
         "extra_labels",
     ),
     "",
@@ -47,11 +45,17 @@ IMAGE_DEFAULTS.update(
 )
 
 
+#: Packages whose cap excludes a release that fails on every platform, so
+#: the binary lanes take the cap with the floor.
+SHARED_CAPS = frozenset({"uvloop"})
+
+
 def extra_floors(project):
     """Binary lanes choose their own platforms/caps; share the version floors.
 
     Preserve that existing release policy rather than applying pip-extra
     markers to source builds on platforms the wheel-only extra excludes.
+    A package in SHARED_CAPS keeps every version clause.
     """
     floors = {}
     for extra in ("speedups", "push"):
@@ -61,6 +65,9 @@ def extra_floors(project):
             if len(versions) != 1:
                 raise ValueError(f"Expected one version floor: {line}")
             requirement = name + ">=" + versions[0]
+            if name in SHARED_CAPS:
+                clauses = line.split(";", 1)[0][len(name) :]
+                requirement = name + clauses.replace(" ", "")
             if floors.setdefault(name, requirement) != requirement:
                 raise ValueError(f"Conflicting version floors for {name}")
     return floors
@@ -136,11 +143,10 @@ def pin_base_images(image, pins, path):
     return references
 
 
-def render_dockerfile(template, image, orjson_requirement):
+def render_dockerfile(template, image):
     values = IMAGE_DEFAULTS | image
     values.setdefault("runtime", values["builder"])
     values["wheel_libc"] = "musl" if values["libc"] == "musl" else "glibc"
-    values["orjson_requirement"] = orjson_requirement
     # Empty optional blocks must not leave blank continuation lines in RUNs.
     lines = []
     for line in template.splitlines():
@@ -157,23 +163,13 @@ def render_dockerfile(template, image, orjson_requirement):
 
 def generated_files(root=ROOT, pins=None):
     project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
-    dev = project["optional-dependencies"]["dev"]
     files = {
-        # PEP 508 markers cannot distinguish a free-threaded interpreter.
-        # orjson rejects that ABI; exercise cronstable's stdlib fallback.
-        "requirements/dev-freethreaded.txt": GENERATED
-        + "# Free-threaded Python: all dev dependencies except orjson.\n"
-        + "\n".join(
-            line for line in dev if re.match(r"[\w.-]+", line)[0] != "orjson"
-        )
-        + "\n",
         "requirements/min.txt": GENERATED
         + "# Pinned minimum dependency versions for tox -e mindeps.\n"
         + "\n".join(minimum_requirements(project))
         + "\n",
     }
-    floors = extra_floors(project)
-    for name, requirement in floors.items():
+    for name, requirement in extra_floors(project).items():
         files[f"pyinstaller/requirements/{name}.txt"] = requirement + "\n"
     matrix = json.loads((root / ".github/docker-matrix.json").read_text())
     images = tomllib.loads((root / "docker/images.toml").read_text())
@@ -181,7 +177,7 @@ def generated_files(root=ROOT, pins=None):
         raise ValueError(
             "Docker image definitions must match the release matrix"
         )
-    template = (root / "docker/templates/Dockerfile").read_text()
+    template = (root / "docker/templates/Dockerfile.tmpl").read_text()
     requested = dict(pins or {})
     declared = set()
     problems = []
@@ -201,9 +197,7 @@ def generated_files(root=ROOT, pins=None):
         except PinError as error:
             problems.append(str(error))
             continue
-        files[row["dockerfile"]] = render_dockerfile(
-            template, image, floors["orjson"]
-        )
+        files[row["dockerfile"]] = render_dockerfile(template, image)
     problems.extend(
         f"{IMAGES} declares no base image named {name}."
         for name in sorted(set(requested) - declared)

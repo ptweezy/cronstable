@@ -5,12 +5,11 @@ key and hands the ciphertext, plus an opaque coalescing id, to a hosted
 relay that forwards it to the platform push service (APNs).  X25519
 devices get libsodium sealed boxes (PyNaCl); X-Wing devices get
 single-shot HPKE over the post-quantum hybrid KEM (cryptography).  The
-relay never sees plaintext: it learns only a device token, a ciphertext
-and a hash, so a self-hosted daemon can use a shared relay without
-trusting it with job names, log lines or hostnames.  See
+relay never sees plaintext, so a self-hosted daemon can use a shared
+relay without trusting it with job names, log lines or hostnames.  See
 wiki/Push-Notifications.md and docs/relay-protocol.md.
 
-Three pieces live here:
+Four pieces live here:
 
 - sealing and payload sizing (:func:`seal_to_device`,
   :func:`build_payload`, :func:`fit_payload`), bounded so the relay's
@@ -24,7 +23,9 @@ Three pieces live here:
   web handlers, published through :func:`set_service` /
   :func:`get_service` (reporters are stateless singletons, so they
   reach the daemon's service through this module seam, the same way
-  the loop reaches the daemon's config).
+  the loop reaches the daemon's config);
+- :func:`report_connector`: the connections of push alerts and webhook
+  reports.
 
 Both crypto libraries ride the ``push`` extra
 (``pip install "cronstable[push]"``): PyNaCl seals X25519 on every
@@ -47,19 +48,20 @@ import json
 import logging
 import os
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 if TYPE_CHECKING:
-    # aiohttp is the relay client, and nothing else here touches it.  Importing
-    # it at module scope taxed every daemon start (cron.py imports this module
-    # unconditionally) with ~144 ms and ~14 MB of RSS for a reporter that only
-    # a paired deployment ever uses, so the real import lives at the two send
-    # sites and this block exists only to resolve the ClientSession annotation
-    # under the type checker.
+    # aiohttp is the client of push alerts and webhook reports.  Importing it
+    # at module scope taxed every daemon start (cron.py imports this module
+    # unconditionally) with ~144 ms and ~14 MB of RSS, so each function that
+    # needs it imports it, and this block exists only to resolve the
+    # ClientSession annotation under the type checker.
     import aiohttp
 
 try:
@@ -334,6 +336,19 @@ STORE_LOCK_WAIT = STORE_OP_TIMEOUT / 2
 LOG_TAIL_MAX_LINES = 40
 
 _FIELD_LIMITS = {"name": 64, "platform": 32, "pushToken": 512}
+
+#: The fields of a stored device record.  Pairing writes text in each, or
+#: null in ``createdBy`` when no token authenticated the pairing.
+_RECORD_FIELDS = (
+    "id",
+    "name",
+    "platform",
+    "pushToken",
+    "publicKey",
+    "suite",
+    "createdAt",
+    "createdBy",
+)
 
 
 # urlsplit deletes exactly these three characters from a URL before it
@@ -930,6 +945,20 @@ def _keyed_id(ident: dict[str, Any], salt: str, domain: bytes) -> str:
     return hashlib.sha256(keyed).hexdigest()[:32]
 
 
+def device_salt(salt: str, push_token: Any) -> str:
+    """The installation ``salt`` bound to one device's push token.
+
+    Under the bare salt, an alert's ids would match on every device it
+    goes to and tell the relay which devices share an installation.  The
+    relay already knows a device by its token, so the token adds nothing
+    to link by: a rotated token gets unrelated ids, where a public key or
+    a record id would carry over, and two records of one phone still
+    coalesce.  The relay ignores a token's letter case, hence the
+    lowercase.
+    """
+    return json.dumps([salt, str(push_token).lower()])
+
+
 def collapse_id(payload: dict[str, Any], salt: str) -> str:
     """An opaque coalescing key for the relay: same alert, same id.
 
@@ -939,12 +968,13 @@ def collapse_id(payload: dict[str, Any], salt: str) -> str:
     alert has one: ``run_id`` (job runs, DAG events) and ``run_key``
     (DAG events) are identity fields, so each run of a job that fails in
     a loop arrives under a fresh id.  Flap suppression across runs keys
-    on :func:`flap_id` instead.  ``salt`` is the per-installation
-    secret kept beside the device registry (see ``ensure_salt`` on the
-    stores): without it the identity fields are low-entropy (on a
+    on :func:`flap_id` instead.  ``salt`` is the device's own, which
+    :func:`device_salt` derives from the per-installation secret kept
+    beside the device registry (see ``ensure_salt`` on the stores).
+    Without that secret the identity fields are low-entropy (on a
     stateless install ``run_id`` is absent, leaving only kind + name),
     and a relay could recover job names from a precomputed wordlist.
-    The salt is shared by every node using the registry, so cross-node
+    Every node using the registry shares the secret, so cross-node
     coalescing still works; it is never sent to the relay.
     """
     ident = {
@@ -1002,7 +1032,7 @@ def flap_id(
       field.  Each check of a job keeps a key of its own, and the node
       stays in for the same reason as for job runs.
     - ``approval_waiting``: no flap identity.  Each gate is a one-shot
-      request for a decision, and the daemon notifies it only once, so a
+      request for a decision, and the daemon notifies it once per start, so a
       suppressed gate would wait unannounced.  The relay's rate bucket
       and digest still bound a flood of gates.
     - Other events: ``kind``, ``event``, ``name``, and ``dag``.
@@ -1014,10 +1044,9 @@ def flap_id(
       covers both directions under one event name, and its ``role``
       and ``leader`` fields stay out of the key.
 
-    The hash takes the same per-installation salt as
-    :func:`collapse_id`, under its own domain, so the two ids differ
-    even where the identities match (a quorum loss, a leadership
-    change).
+    The hash takes the same salt as :func:`collapse_id`, under its own
+    domain, so the two ids differ even where the identities match (a
+    quorum loss, a leadership change).
     """
     kind = payload.get("kind")
     if kind == "event" and payload.get("event") == "approval_waiting":
@@ -1081,16 +1110,32 @@ def public_device(device: dict[str, Any]) -> dict[str, Any]:
     suite = device.get("suite") or DEFAULT_SUITE
     return {
         "id": device.get("id"),
-        "name": device.get("name"),
-        "platform": device.get("platform"),
-        "publicKey": device.get("publicKey"),
+        "name": device.get("name") or "",
+        "platform": device.get("platform") or "",
+        "publicKey": device.get("publicKey") or "",
         "suite": suite,
         "sealableHere": suite in sealable_suites(),
         "fingerprint": key_fingerprint(device.get("publicKey")),
         "pushToken": "…" + token[-6:] if token else "",
-        "createdAt": device.get("createdAt"),
+        # an emptied field (see _usable_records) is no date
+        "createdAt": device.get("createdAt") or None,
         "createdBy": device.get("createdBy"),
     }
+
+
+def _device_records(stored: list[Any]) -> list[dict[str, Any]]:
+    """The records in ``stored``, each with a number for an ID made text.
+
+    A number still names its record, but the API, a URL, and the state
+    store's document keys compare IDs as text.
+    """
+    return [
+        {**record, "id": str(record["id"])}
+        if isinstance(record.get("id"), int | float)
+        else record
+        for record in stored
+        if isinstance(record, dict)
+    ]
 
 
 async def _call_on_daemon_thread(fn: Callable[[], Any], name: str) -> Any:
@@ -1269,7 +1314,7 @@ class FileDeviceStore:
         salt = doc.get("collapseSalt")
         if isinstance(salt, str) and salt:
             self._salt = salt
-        return [d for d in devices if isinstance(d, dict)]
+        return _device_records(devices)
 
     def _sweep_stale_temps(self) -> None:
         """Drop write-temps an earlier process died without renaming.
@@ -1468,7 +1513,7 @@ class StateDeviceStore:
             "listing paired devices",
             backend.list_documents(PUSH_DOC_NAMESPACE),
         )
-        return [d for d in docs if isinstance(d, dict) and d.get("id")]
+        return _device_records(docs)
 
     async def upsert(self, device: dict[str, Any]) -> None:
         backend = self._backend()
@@ -1525,10 +1570,10 @@ class PushService:
 
     Interactive paths (the ``/push/devices`` handlers) await the store
     directly so a pairing either durably happened or the caller gets an
-    error.  The reporting path reads only the in-memory mirror,
-    refreshed at most every :data:`REGISTRY_REFRESH_SECONDS`, so a slow
-    or absent store can delay a *new* pairing taking effect but can
-    never stall a report fan-out.
+    error.  The reporting path uses the in-memory mirror.  An alert
+    refreshes it first if it's older than :data:`REGISTRY_REFRESH_SECONDS`,
+    and after :meth:`start`.  A slow or absent store can hold an alert up
+    for :data:`STORE_OP_TIMEOUT`, and then the mirror serves as it is.
     """
 
     def __init__(
@@ -1570,6 +1615,8 @@ class PushService:
         # standing mismatch costs one warning per change of the set
         # rather than one per refresh.
         self._warned_unsealable: set[str] = set()
+        # The damaged records already logged, as (id, damaged fields).
+        self._warned_damaged: set[tuple[str, tuple[str, ...]]] = set()
 
     async def start(self) -> None:
         """Warm the device mirror; never fatal (the store may be down)."""
@@ -1592,6 +1639,9 @@ class PushService:
                 len(self._devices),
                 self.store.describe(),
             )
+            # The service that this one replaces may have paired or removed
+            # a device during the read, so the next alert reads again.
+            self._mirror_fresh_until = 0.0
 
     @staticmethod
     def _log_sealing_capability() -> None:
@@ -1634,6 +1684,11 @@ class PushService:
                 "alerts are unaffected",
                 reason,
             )
+
+    def inherit(self, old: "PushService") -> None:
+        """Use what ``old`` knew until the registry can be read."""
+        self._devices = old._devices
+        self._local_salt = old._collapse_salt or old._local_salt
 
     async def refresh(self, force: bool = False) -> None:
         """Re-read the registry unless the mirror is still fresh.
@@ -1682,7 +1737,7 @@ class PushService:
                 )
                 raise
             self._registry_error = None
-            self._devices = {d["id"]: d for d in devices if d.get("id")}
+            self._devices = self._usable_records(devices)
             self._warn_about_unsealable_records()
             self._mirror_fresh_until = (
                 asyncio.get_running_loop().time() + REGISTRY_REFRESH_SECONDS
@@ -1692,12 +1747,52 @@ class PushService:
                     self._collapse_salt = await self.store.ensure_salt()
                 except PushError as exc:
                     logger.warning(
-                        "push: no persistent collapse salt yet (%s); "
-                        "using a process-local one (alerts still send; "
-                        "cross-node coalescing resumes when the "
-                        "registry store recovers)",
+                        "push: the persistent collapse salt is unavailable "
+                        "(%s); using the last-known one, or a process-local "
+                        "one if there is none (alerts still send)",
                         exc,
                     )
+
+    def _usable_records(
+        self, records: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """The registry's records by id, with each damaged field emptied.
+
+        Whatever reads the mirror takes a field for text, so one value of
+        another type can break the device list or every alert.  The rest
+        of the record stays in use: a phone with a damaged ``createdAt``
+        still gets alerts, and one with a damaged ``pushToken`` stays
+        listed, to be revoked.  A record with a damaged ``id`` is left out.
+        The log names each damaged record once, by its id or, without one,
+        by the fingerprint of its key or by its name.
+        """
+        usable: dict[str, dict[str, Any]] = {}
+        damaged: set[tuple[str, tuple[str, ...]]] = set()
+        for record in records:
+            fields = tuple(
+                field
+                for field in _RECORD_FIELDS
+                if not isinstance(record.get(field), str | None)
+                or (field == "id" and not record.get("id"))
+            )
+            if fields:
+                record = {**record, **dict.fromkeys(fields, "")}
+                key = key_fingerprint(record.get("publicKey"))
+                named = "key " + key if key else record.get("name")
+                damaged.add((record.get("id") or named or "unnamed", fields))
+            if record.get("id"):
+                usable[record["id"]] = record
+        for device_id, fields in sorted(damaged - self._warned_damaged):
+            logger.warning(
+                "push: damaged device record %r in %s (%s must be text). If "
+                "the device gets no alerts, remove the record and pair the "
+                "device again.",
+                device_id,
+                self.store.describe(),
+                ", ".join(fields),
+            )
+        self._warned_damaged = damaged
+        return usable
 
     def _warn_about_unsealable_records(self) -> None:
         """Name the mirrored devices this node cannot seal to.
@@ -1894,20 +1989,10 @@ class PushService:
         # `run_id`, which collapse_id hashes as an identity field, so
         # deriving the id from the trimmed payload made a long alert
         # coalesce under a different id than the same alert reported by a
-        # node whose copy happened to fit.  Per-device fitting would have
-        # widened that into one id per suite; taking the id from the
-        # untrimmed payload removes the coupling entirely.  The flap id
-        # comes from the same untrimmed payload, so fitting touches
-        # neither id.
+        # node whose copy happened to fit.  The flap id comes from the
+        # same untrimmed payload, so fitting touches neither id.
         salt = self._collapse_salt or self._local_salt
-        coalesce = collapse or collapse_id(payload, salt)
-        # A caller that picks its own collapse id is sending a one-off
-        # (the test alert), and a one-off has no flap identity.  Keyed on
-        # the test alert's constant kind and name, a flap key would let
-        # the relay start suppressing a run of test sends, the one alert
-        # that has to arrive every time.
         node = self._node() if self._node is not None else None
-        flap = None if collapse else flap_id(payload, salt, node)
         is_event = payload.get("kind") == "event"
         targets = [only] if only else list(self._devices.values())
 
@@ -1916,8 +2001,36 @@ class PushService:
         # and reaching it means an alert is already being sent.
         import aiohttp
 
+        async def send(
+            session: aiohttp.ClientSession, device: dict[str, Any]
+        ) -> dict[str, Any]:
+            own = device_salt(salt, device.get("pushToken"))
+            return await self._send_to_device(
+                session,
+                device,
+                payload,
+                collapse or collapse_id(payload, own),
+                priority,
+                is_event,
+                # A caller that picks its own collapse id is sending a
+                # one-off (the test alert), and a one-off has no flap
+                # identity.  Keyed on the test alert's constant kind and
+                # name, a flap key would let the relay start suppressing a
+                # run of test sends, the one alert that has to arrive
+                # every time.
+                flap=None if collapse else flap_id(payload, own, node),
+            )
+
         timeout = aiohttp.ClientTimeout(total=self.relay_timeout)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            # The requests of one alert share this session.  A cookie that
+            # the relay set on one of them would come back with another and
+            # link the devices.
+            cookie_jar=aiohttp.DummyCookieJar(),
+            connector=report_connector(asyncio.get_running_loop()),
+            connector_owner=False,
+        ) as session:
             # All devices at once, not one after another.  The POSTs are
             # independent, and serially a relay that black-holes packets
             # charged the caller one relay_timeout PER PAIRED DEVICE
@@ -1928,18 +2041,7 @@ class PushService:
             # Fanned out, a dead relay costs one timeout no matter how
             # many devices are paired.
             outcomes = await asyncio.gather(
-                *(
-                    self._send_to_device(
-                        session,
-                        device,
-                        payload,
-                        coalesce,
-                        priority,
-                        is_event,
-                        flap=flap,
-                    )
-                    for device in targets
-                ),
+                *(send(session, device) for device in targets),
                 return_exceptions=True,
             )
         results = []
@@ -1971,7 +2073,7 @@ class PushService:
                                 type(outcome).__name__, outcome
                             ),
                             self.relay_url,
-                        ),
+                        )[:512],
                     }
                 )
             else:
@@ -2081,18 +2183,38 @@ class PushService:
 
         outcome["error"] = None
         try:
-            async with session.post(self.relay_url, json=body) as resp:
+            # allow_redirects=False: the relay is untrusted, and a redirect
+            # could steer this POST into a service that only the daemon can
+            # reach, its own control API included.
+            async with session.post(
+                self.relay_url, json=body, allow_redirects=False
+            ) as resp:
                 outcome["status"] = resp.status
+                if 300 <= resp.status < 400:
+                    outcome["error"] = (
+                        "relay HTTP {}: a redirect isn't followed; set "
+                        "push.relay.url to the relay's final address"
+                    ).format(resp.status)
                 if resp.status >= 400:
                     # Body text only; the URL stays out of logs (webhook
-                    # reporter convention).
-                    outcome["error"] = "relay HTTP {}: {}".format(
-                        resp.status, (await resp.text())[:512]
+                    # reporter convention).  The relay is untrusted, so only
+                    # the start of the body, quoted to stay on one log line.
+                    start = b""
+                    while chunk := await resp.content.read(2048 - len(start)):
+                        start += chunk
+                    outcome["error"] = "relay HTTP {}: {!r}".format(
+                        resp.status, start.decode("utf-8", "replace")[:512]
                     )
+        except aiohttp.ServerDisconnectedError:
+            # Its text would be every header that arrived, up to 1 MB of
+            # them, and take ten times that to format.
+            outcome["error"] = "relay unreachable: Server disconnected"
         except (TimeoutError, aiohttp.ClientError) as exc:
+            # A timeout has no text, and a parser error quotes the reply.
             outcome["error"] = _redact_userinfo_in(
-                "relay unreachable: {}".format(exc), self.relay_url
-            )
+                "relay unreachable: {}".format(str(exc) or type(exc).__name__),
+                self.relay_url,
+            )[:512]
 
 
 def _relay_caps_below_ours(
@@ -2122,3 +2244,68 @@ def get_service() -> PushService | None:
 def set_service(service: PushService | None) -> None:
     global _service
     _service = service
+
+
+#: How long a server can take to read the rest of a report after the request
+#: has ended.
+REPORT_CLOSE_SECONDS = 30.0
+
+
+@lru_cache(maxsize=1)
+def report_connector(loop: asyncio.AbstractEventLoop) -> Any:
+    """The connector of a loop's webhook reports and push alerts.
+
+    They share its name lookups.  With one per report, a slow name server
+    could use up the timeout of every report in a burst.
+    """
+    import aiohttp
+
+    class Connector(aiohttp.TCPConnector):
+        async def connect(self, *args: Any, **kwargs: Any) -> Any:
+            connection: Any = await super().connect(*args, **kwargs)
+            transport = connection.transport
+            # None if the connection was lost at once
+            sock = transport and transport.get_extra_info("socket")
+
+            def cut_off() -> None:
+                # At the socket, because abort() can leave a TLS connection
+                # open.  The one that uvloop gives has no shutdown().
+                if (fd := sock.fileno()) != -1:  # not closed yet
+                    whole = socket.socket(
+                        sock.family, sock.type, sock.proto, fd
+                    )
+                    # macOS refuses SHUT_RDWR after the server has sent a FIN.
+                    with contextlib.suppress(OSError):
+                        whole.shutdown(socket.SHUT_WR)
+                    whole.detach()
+
+            # Without a limit, a server that never reads would keep the
+            # connection, and so a file descriptor of the daemon.  The limit
+            # that asyncio and uvloop have for TLS ends when the server ends
+            # its side.
+            if sock is not None:
+                connection.add_callback(
+                    lambda: loop.call_later(REPORT_CLOSE_SECONDS, cut_off)
+                )
+            return connection
+
+    def open_socket(info: Any) -> socket.socket:
+        sock = socket.socket(*info[:3])
+        # uvloop goes on reading while the data fills its buffer of 256 KB.  A
+        # server that sends without a pause, for example 1xx responses, could
+        # use up the daemon's memory before the request can time out.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
+        return sock
+
+    # Each request closes its connection.  Through one that stays open, a
+    # webhook's receiver could fill the daemon's memory, and the relay could
+    # link the devices.  With aiohttp's limit of 100 connections, receivers
+    # that hang could hold up every other report.
+    return Connector(force_close=True, limit=0, socket_factory=open_socket)
+
+
+async def close_report_connector() -> None:
+    """Cancel a name lookup that outlived its report (daemon shutdown)."""
+    if report_connector.cache_info().currsize:
+        await report_connector(asyncio.get_running_loop()).close()
+        report_connector.cache_clear()

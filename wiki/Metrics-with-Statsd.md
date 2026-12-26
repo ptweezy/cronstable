@@ -84,7 +84,8 @@ A run whose command never launches (the subprocess could not be spawned, or `res
 statsd metrics are telemetry and never affect job execution or the scheduler.
 
 - **Fire-and-forget UDP.** cronstable keeps one UDP endpoint per statsd host and port and reuses it for later sends, reopening it every 60 seconds or after an error. Nothing is acknowledged or retried. If more than 1 MiB is queued on an endpoint, new datagrams are dropped. The network or OS silently drops lost datagrams. Inbound datagrams are ignored.
-- **Send failures are caught and logged, never fatal.** `_on_start` catches `OSError`; `_on_stop` catches any `Exception`. A failure, such as an unresolvable `host`, is logged with `logger.warning(...)` plus `exc_info=True`, and the job proceeds normally. The messages are:
+- **Metrics go out in the background.** A run doesn't wait for them. With uvloop, which looks up two names at a time, a mail report can wait behind the lookup of a statsd host. The start metric goes out before the stop metrics. When the daemon stops, it waits for the metrics that are under way.
+- **Send failures are caught and logged, never fatal.** Both sends catch any `Exception`. A failure, such as an unresolvable `host`, is logged with `logger.warning(...)` plus `exc_info=True`, and the job proceeds normally. The messages are:
   - `Job <name>: failed to send statsd job_started metric`
   - `Job <name>: failed to send statsd job_stopped metric`
 - **UDP protocol errors are logged separately.** The `statsd` logger records asyncio-level UDP errors surfaced through the datagram protocol as `UDP error received: <exc>` (see [logging configuration](Logging-Configuration) for logger names).

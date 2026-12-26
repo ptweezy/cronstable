@@ -1034,6 +1034,33 @@ def pid_alive(pid: int) -> bool | None:
         return not _is_zombie(pid)
 
 
+def process_group_exists(pid: int | None) -> bool:
+    """Whether a process of the group that ``pid`` started still runs.
+
+    ``False`` on Windows, which doesn't tell.
+    """
+    if not pid or sys.platform == "win32":
+        return False
+    try:
+        os.killpg(pid, 0)
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        import psutil
+
+        members = psutil.pids()
+    except Exception:  # noqa: BLE001 - any failure -> cannot tell
+        return True
+    # zombies keep the group too (see _is_zombie)
+    for member in members:
+        with contextlib.suppress(OSError):
+            if os.getpgid(member) == pid and not _is_zombie(member):
+                return True
+    return False
+
+
 def _is_zombie(pid: int) -> bool:
     """Return whether ``pid`` has exited but has not been reaped.
 
@@ -1049,9 +1076,15 @@ def _is_zombie(pid: int) -> bool:
     try:
         import psutil
 
-        return bool(psutil.Process(pid).status() == psutil.STATUS_ZOMBIE)
+        if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+            return False
     except Exception:  # noqa: BLE001 - any failure -> cannot tell
         return False
+    # on Linux, a process whose main thread has ended has that status, too,
+    # while its other threads run
+    with contextlib.suppress(OSError):
+        return len(os.listdir("/proc/{}/task".format(pid))) < 2
+    return True
 
 
 def process_start_time(pid: int) -> float | None:
@@ -1071,6 +1104,29 @@ def process_start_time(pid: int) -> float | None:
         return float(psutil.Process(pid).create_time())
     except Exception:  # noqa: BLE001 - any failure -> cannot tell
         return None
+
+
+#: Whether two start times keep their order when the wall clock changes.
+#: Linux counts them from the OS boot, and the others read the clock.
+START_TIMES_KEEP_ORDER = sys.platform == "linux"
+
+
+def is_own_process(pid: int) -> bool:
+    """Whether ``pid`` is this process, a thread of it, or a descendant.
+
+    A previous daemon can't have left such a process, unless a shell that ran
+    it has become this process with ``exec``. A restarted container hands out
+    the same pids again. ``False`` if unknown.
+    """
+    own = os.getpid()
+    if pid == own or os.path.exists("/proc/self/task/{}".format(pid)):
+        return True
+    try:
+        import psutil
+
+        return any(p.pid == own for p in psutil.Process(pid).parents())
+    except Exception:  # noqa: BLE001 - any failure -> cannot tell
+        return False
 
 
 # --- Advisory exclusive file locking -------------------------------------

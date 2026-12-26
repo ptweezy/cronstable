@@ -2,9 +2,11 @@ import asyncio
 import io
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -831,6 +833,58 @@ def test_version_never_builds_an_event_loop(monkeypatch):
     assert exc.value.code == 0
 
 
+@pytest.mark.parametrize(
+    "platform_name, euid, expected",
+    [
+        pytest.param("darwin", 0, "stock", id="macos-root"),
+        pytest.param("darwin", 501, "uvloop", id="macos-user"),
+        pytest.param("linux", 0, "uvloop", id="linux-root"),
+    ],
+)
+def test_only_root_on_macos_leaves_an_installed_uvloop_unused(
+    monkeypatch, platform_name, euid, expected
+):
+    loops = {
+        name: types.SimpleNamespace(create_connection=None)
+        for name in ("uvloop", "stock")
+    }
+    fake_uvloop = types.SimpleNamespace(new_event_loop=lambda: loops["uvloop"])
+    monkeypatch.setitem(sys.modules, "uvloop", fake_uvloop)
+    monkeypatch.setattr(asyncio, "new_event_loop", lambda: loops["stock"])
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(os, "geteuid", lambda: euid, raising=False)
+    assert main._new_event_loop() is loops[expected]
+
+
+def test_a_failed_connection_under_uvloop_detaches_its_socket(monkeypatch):
+    # uvloop closes the descriptor, and another file can get its number.
+    async def connect(*, sock=None, ssl=None):
+        if ssl:
+            raise ssl
+        return sock
+
+    uvloop = types.SimpleNamespace(
+        new_event_loop=lambda: types.SimpleNamespace(create_connection=connect)
+    )
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "uvloop", uvloop)
+        patch.setattr(sys, "platform", "linux")
+        loop = main._new_event_loop()
+
+    with socket.socket() as sock:
+        number = sock.fileno()
+        assert asyncio.run(loop.create_connection(sock=sock)) is sock
+        assert sock.fileno() == number
+        for own, error in (
+            (sock, asyncio.CancelledError),
+            (None, ConnectionResetError),
+        ):
+            with pytest.raises(error):
+                asyncio.run(loop.create_connection(sock=own, ssl=error))
+        assert sock.fileno() == -1
+    socket.close(number)
+
+
 def test_daemon_executor_is_sized_and_named():
     # The shared default pool carries the config reparse, the leadership lease
     # round-trip and every per-completion offload, so a 1-2 vCPU container must
@@ -845,6 +899,31 @@ def test_daemon_executor_is_sized_and_named():
     finally:
         loop.close()
     assert name.startswith(main.EXECUTOR_THREAD_PREFIX)
+
+
+def test_deep_json_in_an_executor_thread_does_not_kill_the_process():
+    # In a subprocess, because the failure is a stack overflow.  512 KiB is
+    # OpenBSD's default thread stack.  Python 3.14 and later survive it on
+    # glibc, so the size is asserted too.
+    code = """
+import asyncio, sys, threading
+from cronstable import _json, __main__ as main
+
+expected = 0  # the default, which is enough on macOS and Windows
+if sys.platform not in ("darwin", "win32"):
+    threading.stack_size(512 << 10)
+    expected = 8 << 20
+loop = asyncio.new_event_loop()
+main._install_default_executor(loop)
+assert threading.stack_size() == expected
+for depth in (9_000, 200_000):
+    text = b"[" * depth + b"]" * depth
+    try:
+        loop.run_until_complete(loop.run_in_executor(None, _json.loads, text))
+    except _json.UnsupportedValue:
+        pass
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
 def test_run_and_shutdown_wiring(monkeypatch):

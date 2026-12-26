@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 import weakref
+from collections.abc import Coroutine
 from typing import Any
 
 logger = logging.getLogger("statsd")
@@ -108,9 +109,7 @@ async def _endpoint(host, port, message):
 
     Opening one endpoint per datagram cost a socket, a connect, a
     protocol/transport object graph and a close for every metric, and,
-    for a non-numeric host, one ``getaddrinfo`` per datagram, dispatched to
-    the shared default executor that the config reload and every other
-    ``to_thread`` caller share.
+    for a non-numeric host, one ``getaddrinfo`` per datagram.
     """
     loop = asyncio.get_running_loop()
     endpoints = _ENDPOINTS.get(loop)
@@ -140,9 +139,7 @@ async def _endpoint(host, port, message):
         # retrying. A waiter CANCELLED while the open is still in flight
         # is not a failed open: the shield keeps that task running, so
         # evicting on its behalf would drop a live transport out of the
-        # pool with nothing left holding it to close. (RunningJob._on_stop
-        # joins the spawned job_started emission on a bound, so a slow
-        # open really does get cancelled here.) Evict only what has
+        # pool with nothing left holding it to close. Evict only what has
         # actually finished badly, by the same rule the pool hit above
         # uses.
         if (
@@ -155,33 +152,63 @@ async def _endpoint(host, port, message):
     return transport, mine
 
 
-async def send_to_statsd(host, port, message):
+async def send_to_statsd(host, port, message, after=None):
+    """Send one datagram, behind the one that the task ``after`` sends."""
     transport, already_sent = await _endpoint(host, port, message)
     # Only the emit that OPENED the endpoint gets its datagram sent from
     # connection_made; siblings sharing that open, and every later emit,
     # write through the transport.
     if already_sent:
         return
+    if after is not None:
+        # Not before the open, which both share: if the lookup failed, this
+        # emit would repeat it.
+        await after
     if transport.get_write_buffer_size() > MAX_QUEUED_BYTES:
         return
     transport.sendto(message.encode())
 
 
-def close_endpoints() -> None:
+#: The sends that nothing awaits until :func:`close_endpoints` does.
+_SENDS: set[asyncio.Task] = set()
+
+
+def in_background(send: Coroutine[Any, Any, None]) -> asyncio.Task:
+    """Run ``send`` in a task, because it can wait for a name lookup."""
+    task = asyncio.create_task(send)
+    _SENDS.add(task)
+    task.add_done_callback(_SENDS.discard)
+    return task
+
+
+async def close_endpoints() -> None:
     """Close every pooled endpoint of the running loop (daemon shutdown).
 
-    Safe to call more than once and outside a loop; the next emit reopens
-    whatever it needs.
+    The sends in flight finish first.  A limit would save no time, because
+    the exit waits for a name lookup in flight anyway.  Safe to call more
+    than once; the next emit reopens whatever it needs.
     """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    for task in list(_ENDPOINTS.pop(loop, {}).values()):
-        if not task.done():
-            task.cancel()
-        elif not task.cancelled() and task.exception() is None:
-            task.result()[0].close()
+    if _SENDS:
+        await asyncio.wait(_SENDS)
+    opens = list(_ENDPOINTS.pop(asyncio.get_running_loop(), {}).values())
+    for task in opens:
+        task.cancel()
+    await asyncio.gather(*opens, return_exceptions=True)
+    for task in opens:
+        if not task.cancelled() and task.exception() is None:
+            transport = task.result()[0]
+            # On Windows, one datagram goes out per turn of the loop, and a
+            # failed one can leave the rest queued for good.  On some Python
+            # versions, close() leaves the socket open in both cases, so wait
+            # for the last write, and then use abort().
+            for _ in range(10_000):
+                if not (
+                    transport.get_write_buffer_size()
+                    or getattr(transport, "_write_fut", None)
+                ):
+                    break
+                await asyncio.sleep(0)
+            transport.abort()
 
 
 #: statsd wire-format metacharacters (CR, LF, ':', '|'), deleted from a
@@ -208,7 +235,8 @@ class StatsdJobMetricWriter:
             "{prefix}.start:1|g\n".format(prefix=self.prefix),
         )
 
-    async def job_stopped(self) -> None:
+    async def job_stopped(self, after: asyncio.Task | None = None) -> None:
+        """Send the stop metrics, once ``after`` has sent the start metric."""
         if self.start_time is None:
             return
         duration_seconds = time.perf_counter() - self.start_time
@@ -246,4 +274,4 @@ class StatsdJobMetricWriter:
             message += "{prefix}.memory_limit_exceeded:1|c\n".format(
                 prefix=self.prefix
             )
-        await send_to_statsd(self.host, self.port, message)
+        await send_to_statsd(self.host, self.port, message, after)

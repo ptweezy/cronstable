@@ -15,7 +15,8 @@ def job(command, verify):
     ).jobs[0]
     config.command = [sys.executable, "-c", command]
     config.verify = {"command": [sys.executable, "-c", verify], "timeout": 5}
-    config.killTimeout = 0.1
+    # long enough to see a killed process exit on a busy machine
+    config.killTimeout = 2
     return RunningJob(config, None)
 
 

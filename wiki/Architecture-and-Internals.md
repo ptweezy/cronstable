@@ -109,10 +109,22 @@ loop for the test suite. A loop passed in stays the caller's to close, while
 one built by `_run_daemon` is closed there.
 
 The daemon runs on Windows too. On POSIX the daemon runs on uvloop when the
-`speedups` extra is installed, and on stock asyncio otherwise; Windows uses the
-Proactor loop. POSIX also wires `SIGHUP` to an immediate reload.
+`speedups` extra is installed, and on stock asyncio otherwise. On macOS, a
+daemon that runs as root always uses stock asyncio, because uvloop can't start
+a job that sets `user` there. Windows uses the Proactor loop. POSIX also wires
+`SIGHUP` to an immediate reload.
 `_run_daemon` also installs an explicitly sized,
-named default thread pool (see `executor_workers()`).
+named default thread pool (see `executor_workers()`). Most name lookups run in
+other threads, because they can take long while a name server is down. Callers
+there that look up the same name and port for the same kind of connection at
+the same time share one lookup. If it fails, callers that came after its start
+ask once more, because the outage can be over. The webhook reports and push
+alerts to one host count as one caller, because aiohttp shares their lookup.
+These threads end when no lookup runs. One spare thread stays, because no
+other can start while a job uses up a container's process limit. While lookups
+wait for it, the daemon tries every 5 seconds to start another. With uvloop,
+the lookups for mail servers, statsd hosts, and listeners run in uvloop's own
+threads, two at a time.
 
 `main_loop` parses arguments (`-c/--config`, `-l/--log-level`,
 `-v/--validate-config`, `--version`). The two pure config questions answer
@@ -209,7 +221,9 @@ often.
 
    The same `try` block then reconciles the observability overlay
    (`start_stop_observability`), the state backend (`start_stop_state`), and
-   push (`start_stop_push`).
+   push (`start_stop_push`). When `start_stop_state` opens a store, it starts
+   push, and the job API if none is running, before the rehydrate, which can
+   raise alerts and launch runs.
 
 3. **Web app start/stop.**
    `await self.start_stop_web_app(config.web_config, config.mcp_config)`
@@ -238,8 +252,8 @@ often.
 6. **Sleep until the next wake.** `_sleep_interval()` returns the smallest of
    the soonest job fire, the next housekeeping minute boundary
    (`next_sleep_interval()`), and the next DAG wake. The loop then waits on
-   `_wake_event` with that timeout, so a shutdown or a `SIGHUP` reload request
-   wakes it immediately.
+   `_wake_event` with that timeout, so a shutdown, a `SIGHUP` reload request, or
+   the start of the DAG scheduler wakes it immediately.
 
 `startup` is `True` only on the first iteration and is set to `False`
 immediately after the first `_service_slots`. This drives the `@reboot` startup
@@ -303,10 +317,10 @@ re-running.
 
 Boot identity comes from `platform.os_boot_id()` (Linux's
 `/proc/sys/kernel/random/boot_id`, an exact per-boot UUID), falling back to
-`platform.os_boot_time()` (boot time derived from uptime: `GetTickCount64` on
-Windows, `/proc/uptime` on POSIX) compared within `BOOT_TIME_TOLERANCE`
-(60 s). Where neither source exists (macOS/BSD) the behavior is unchanged
-(runs every daemon start). The marker also carries the host and the job's
+`platform.os_boot_time()` (`GetTickCount64` on Windows, `/proc/uptime` on
+Linux, and `kern.boottime` on macOS and the BSDs) compared within
+`BOOT_TIME_TOLERANCE` (60 s). If every source fails, the job runs at every
+daemon start. The marker also carries the host and the job's
 per-job digest (`fingerprint.job_digest`), so a redefined `@reboot` job runs
 again.
 
@@ -321,11 +335,18 @@ backend's `reboot_ran` path.
 When `_stop_event` is set the `while` loop exits and `Cron.run` logs
 `"Shutting down (after currently running jobs finish)..."`, then:
 
-1. Drains pending retries: while `self.retry_state` is nonempty, it
-   `cancel_job_retries(name)` for every entry concurrently with
-   `asyncio.gather`, passing `settle=None`. With a `state:` section configured,
-   a graceful stop leaves each pending durable retry record in place for the
-   next boot's re-arm (see "Retry state machine").
+1. Goes back to the previous state backend if the one of an edit couldn't start,
+   lifts the limit of `state.maxOpsPerSecond` (`_lift_rate_limits`), writes the
+   records of pauses, of runs in progress, and of waiting retries again that the
+   state store refused (`_replay_pending_pause_writes`,
+   `_repeat_refused_records`), and cancels pending retries
+   (`_stop_retries`). Without a state backend, it calls
+   `cancel_job_retries(name)` for every entry of `self.retry_state`. With
+   one, it cancels only the timer tasks. Either way, a retry whose process is
+   already starting (`Cron._spawn`) goes on. Each pending durable retry record
+   stays in place for the next boot's re-arm, and a running job keeps its retry
+   state, from which `handle_job_failure` saves its next retry (see "Retry
+   state machine").
 2. If a leadership backend is running, logs `"Stopping cluster manager"` and
    `await self.cluster_manager.stop()` (which releases leadership best-effort
    for fast failover: gossip cancels the poll loop and tears down the mTLS
@@ -336,18 +357,36 @@ When `_stop_event` is set the `while` loop exits and `Cron.run` logs
    is unbounded, and holding leadership through it would stall every `Leader`
    job cluster-wide until the slowest local job finishes. The trade-off is
    confined to the still-draining jobs: the new owner may start one of those
-   while it finishes here, the same overlap a crash produces. (Retries were all
-   canceled in step 1, so no retry task consults the stopped manager.)
+   while it finishes here, the same overlap a crash produces. (No retry task
+   consults the stopped manager: step 1 canceled them all, except one whose
+   process is already starting, which has passed the leadership check.)
 3. `await self._wait_for_running_jobs_task` awaits the reaper, which returns
-   only after `self.running_jobs` is empty and the stop event is set.
+   only after `self.running_jobs` is empty and the stop event is set. A job
+   that was still starting then is drained the same way
+   (`_drain_late_launches`). Nothing would watch a job that starts later, so a
+   later workflow pass claims no task, a pass under way gives back each task
+   that it hasn't started (`DagScheduler._may_launch`), and the launches that
+   catch-up and the pools still prepare are canceled. A backfill whose last run
+   succeeded in the meantime, or ended in a pool, closes its checkpoint, unless
+   another slot has fallen due. A pass under way has up to
+   five seconds to end (`DagScheduler.finish_passes`). Then `Cron.run` waits for
+   the reports of finished jobs, however long they take, and up to five seconds
+   for the notifications under way. The last writes to the state store get up to
+   five seconds too. They repeat the records from step 1 and each completion of
+   a pool entry (`PoolScheduler.tick`) or a workflow task
+   (`DagScheduler._retry_completions`) that the store refused. Meanwhile,
+   requests in progress on a server that a reload replaced get up to four
+   seconds to finish.
 4. If a web server is running, logs `"Stopping http server"` and
-   `await self.web_runner.cleanup()`.
+   `await self.web_runner.cleanup()`. Requests in progress get up to four
+   seconds to finish.
 
 `signal_shutdown` calls `self._stop_event.set()`. The platform shutdown handler
 invokes it (`SIGINT`/`SIGTERM` on POSIX, Ctrl-C/Ctrl-Break on Windows; see "The
-event loop"). `handle_job_failure` early-returns when `_stop_event.is_set()`, so
-jobs that finish during shutdown are not reported as failures and do not
-schedule new retries.
+event loop"). When `_stop_event.is_set()`, `handle_job_failure` reports nothing
+and, with a state store, only saves the next retry: `schedule_retry_job` returns
+once it has queued the retry's record, and the last writes to the state store
+include that record.
 
 ## Configuration hot reload
 
@@ -518,8 +557,10 @@ merging, and defaults application all happen inside `parse_config*`. See
 `start_stop_web_app(web_config)` reconciles a single `aiohttp` `AppRunner`:
 
 - If a runner exists and the new `web_config` is `None` or differs from the
-  currently applied `self.web_config`, the old server is cleaned up and
-  `self.web_runner` is reset to `None`.
+  currently applied `self.web_config`, `_retire_web_runner` closes the old
+  server's `https://` and `unix://` listeners and finishes its requests in a
+  task, and `self.web_runner` becomes `None` or the replacement, which takes
+  over the `http://` listeners that it still needs.
 - If a `web_config` with a nonempty `listen` list exists and no runner is
   running, a new `web.Application` is built. When `authToken` or scoped
   `authTokens` entries are configured, `_resolve_web_tokens` resolves each
@@ -855,8 +896,8 @@ calls `await running_job.start()`, and registers the instance with
    embedded NUL), or `OSError` (a bad `argv[0]` or `cwd`, plus the
    resource-exhaustion and permission cases), the error is logged,
    `self.start_failed = True` is set, and `start()` returns without a process.
-   On success `_on_start()` emits the statsd `job_started` metric
-   (best-effort; `OSError` is caught) and a `StreamReader` task is started for
+   On success a background task emits the statsd `job_started` metric
+   (`_on_start()`, best-effort) and a `StreamReader` task is started for
    each captured stream.
 
    The job's `priority` reaches the spawn through the same two-platform split.
@@ -1083,7 +1124,11 @@ Flow:
   (`_launch_job_locked`), after the `Forbid` check and before a `Replace`
   launch cancels the running instances. For a pooled job,
   `launch_scheduled_job` calls `_begin_retry_sequence` before it queues the
-  fire. A scheduled fire of a job with no pool that arrives while another
+  fire. The `@reboot` run of a job with `maximumRetries: -1` is the exception:
+  `PoolScheduler.enqueue` ends the earlier retries in the write that adds the
+  entry, or returns an entry of the job on this host that still waits or runs.
+  If the pool refuses the run, `_arm_next_retry` makes it the first retry. A
+  scheduled fire of a job with no pool that arrives while another
   launch of the same job holds the launch lock, such as a retry attempt that
   is starting its process, waits for the lock and leaves the retry state
   alone until it holds the lock. The concurrency policy then rules on the
@@ -1114,8 +1159,7 @@ Flow:
 - **`cancel_job_retries(name)`** pops the state (no-op if absent), sets
   `cancelled = True`, and awaits or cancels the pending `task`. It takes a
   `settle` reason (default `"superseded"`) for the durable retry state described
-  next; the shutdown drain passes `settle=None` so a graceful stop settles
-  nothing.
+  next; `settle=None` settles nothing.
 
 With a `state:` section configured, the machine gains a durable half (without
 one, the preceding flow is complete and retries die with the process):
@@ -1142,17 +1186,28 @@ one, the preceding flow is complete and retries die with the process):
   launch (at-least-once, a bounded one-attempt replay window); under
   `fail-closed` the launch defers and re-checks, exactly like a closed cluster
   gate. A graceful shutdown deliberately does *not* settle: the surviving
-  pending record is the restart handoff.
+  pending record is the restart handoff. A retry whose launch the shutdown
+  cancels gets a new pending record (`_keep_cut_retry`).
 
 - **Boot re-arm** (`_rehydrate_retries`). When the backend first comes up,
   each configured retry-enabled job whose newest retry record is `pending`
   (and which has no live retry state or running instance; live activity takes
-  precedence over the ledger) is re-armed at the persisted position. A fresh
+  precedence over the ledger) is re-armed at the persisted position. An
+  `@reboot` process that outlived the previous daemon counts as a running
+  instance too, unless it was a manual start with run parameter values. A fresh
   `JobRetryState` is replayed to the recorded attempt (`count` and the next
   delay as if the process never restarted) and the ordinary
   `schedule_retry_job` is scheduled with only the time remaining until
   `notBefore` (zero if it passed while down), so the cluster-gate re-check and
   cleanup for removed jobs behave just as they would without a restart.
+
+  If a read of a job's in-flight record or saved retry fails or takes longer
+  than `STATE_OP_TIMEOUT` at the start, `_read_unread_jobs` reads the job again
+  about once a minute. The same applies if the retry of an interrupted run
+  can't be saved in that time, and the in-flight record of that run stays open
+  until then. The jobs are read one by one, because running jobs need the store
+  too, and supervised processes come first. A stream whose last read still hangs
+  isn't read again until that read ends.
 
   A record is settled instead of re-armed on:
 
@@ -1161,14 +1216,20 @@ one, the preceding flow is complete and retries die with the process):
     fingerprinted settings, so unrelated config edits do not discard the retry);
   - a disabled job;
   - an exhausted budget;
-  - a record older than the job's `startingDeadlineSeconds`;
+  - a record older than the job's `startingDeadlineSeconds`, unless the job
+    supervises a process (`_supervised`);
   - an `@reboot` job whose boot marker does not cover the current OS boot
     (`superseded-by-reboot`: the new boot run supersedes the previous retry
     sequence).
 
   Conversely, a *covered* marker re-arms the pending retry, which is what lets
-  an `@reboot` `maximumRetries: -1` keep-alive survive daemon restarts. Every
-  ambiguous case settles: the bias is no-run over double-run.
+  an `@reboot` `maximumRetries: -1` keep-alive survive daemon restarts. An
+  unreadable marker re-arms it too, and `_launch_boot_gated` starts no boot run
+  beside an armed retry. If a crash interrupted its run,
+  `_reconcile_crashed_run` records that retry before the re-arm. A boot run
+  that waits for an elected owner (see "Startup pass (`@reboot`)" earlier)
+  supersedes the retry whatever the marker says. Every other ambiguous case
+  settles: the bias is no-run over double-run.
 
 For the operator-facing options, see
 [failure detection and retries](Failure-Detection-and-Retries).
@@ -1205,8 +1266,8 @@ node-local enforcement only for that run, `fail-closed` skips.
 
 The contract is at-least-once, not exactly-once: a holder that loses its lease
 to a store outage keeps running, so a peer that then wins the slot overlaps it.
-The slot releases when the job's last local instance finishes; a crashed
-holder's slot frees by TTL expiry.
+The slot releases when the job's last local instance finishes, or when the
+launch that claims it is canceled; a crashed holder's slot frees by TTL expiry.
 
 The `replaced` flag is the single mechanism distinguishing an
 operator/scheduler-initiated replacement from an actual job failure. See
@@ -1229,9 +1290,15 @@ datagrams per run: `job_started` sends the single `.start` line, and
 one datagram. `job_stopped` also early-returns without sending if `start_time`
 is `None` (that is, `job_started` never ran). `send_to_statsd` sends through a
 pooled per-target UDP endpoint (`StatsdClientProtocol`), rebuilt every 60 s or
-after an error. `_on_start` catches `OSError` and `_on_stop` catches any
-`Exception`, and both log a warning so telemetry never crashes the
-scheduler. See [metrics with statsd](Metrics-with-Statsd).
+after an error.
+
+Both sends run in background tasks (`statsd.in_background`), because the first
+send on an endpoint waits for the lookup of the statsd host. `job_stopped` gets
+the `job_started` task and awaits it before it sends, so the start datagram
+goes first. Both tasks catch any `Exception` and log a warning, so telemetry
+never crashes the scheduler. At shutdown, `Cron.run` awaits
+`statsd.close_endpoints()`, which waits for the sends in flight and closes the
+endpoints. See [metrics with statsd](Metrics-with-Statsd).
 
 ## Prometheus metrics
 

@@ -36,8 +36,15 @@ updates:
     versioning-strategy: increase-if-necessary
     exclude-paths:
       - "requirements/min.txt"
-      - "requirements/dev-freethreaded.txt"
       - "pyinstaller/requirements/**"
+    # The `speedups` extra caps uvloop below 0.24 for the reason its comment
+    # in pyproject.toml gives. Ignoring 0.24.0 keeps a version update from
+    # widening the cap to admit it. A later uvloop release brings the update
+    # back: accept it only when that release fixes both failures, and
+    # regenerate the build files so the binary lanes get the new cap.
+    ignore:
+      - dependency-name: "uvloop"
+        versions: ["0.24.0"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
@@ -45,10 +52,22 @@ updates:
       python:
         patterns: ["*"]
 
+  # The tools in ci.in and the packages that they bring in.
+  - package-ecosystem: uv
+    directory: "/requirements/ci"
+    allow:
+      - dependency-type: all
+    schedule:
+      interval: weekly
+    groups:
+      ci-tools:
+        patterns: ["*"]
+
   # scripts/generate_build_files.py writes /Dockerfile and docker/Dockerfile.*
   # and keeps the digest on each FROM line, so a digest bump there needs no
-  # other edit. A tag bump also needs the new tag in docker/images.toml. A uv
-  # bump in pyinstaller/Dockerfile also moves SETUP_UV_VERSION in release.yml.
+  # other edit. A tag bump also needs the new tag in docker/images.toml.
+  # Dependabot reads only FROM lines, so update uv in pyinstaller/Dockerfile by
+  # hand, together with SETUP_UV_VERSION in release.yml.
   # .clusterfuzzlite/Dockerfile pins the OSS-Fuzz builder's moving v1 tag by
   # digest, so its updates are digest bumps.
   # Review, do not automerge: a new base image can change the default Python.

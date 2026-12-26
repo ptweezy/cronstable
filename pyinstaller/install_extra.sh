@@ -1,10 +1,9 @@
 #!/bin/sh
 # Install ONE optional extra into the current build env and prove it works,
 # with the failure policy the calling lane chose. The release binary lanes
-# bundle uvloop, pynacl, cryptography and zeroconf in per-lane subsets and
-# policies; this replaces their hand-spelled install+verify blocks so the
-# choreography lives once. orjson stays on install_orjson.sh (it carries its
-# own Rust source-build ladder and stays best-effort everywhere).
+# bundle uvloop, isal, pynacl, cryptography and zeroconf in per-lane subsets
+# and policies; this replaces their hand-spelled install+verify blocks so the
+# choreography lives once.
 #
 # Everything here happens in the BUILD env. The lanes that bundle
 # cryptography also gate the frozen artifact on `cronstable
@@ -12,9 +11,10 @@
 #
 # Usage: install_extra.sh NAME SPEC hard|soft|wheel [FALLBACK]
 #   NAME      verify_extra.py probe name, also the pip name to uninstall
-#   SPEC      @ uses the floor generated from pyproject.toml; @,<51 adds a
-#             lane-specific cap. A full requirement also works (e.g. the
-#             zeroconf version resolved by the release source-offer job).
+#   SPEC      @ uses the requirement generated from pyproject.toml: the
+#             floor, and for uvloop its cap. @,<51 adds a lane-specific
+#             cap. A full requirement also works (e.g. the zeroconf
+#             version resolved by the release source-offer job).
 #   hard      install and verify must both succeed, else exit nonzero. On
 #             the lanes that pick this, a wheel always exists, so absence
 #             means a broken build (a soft-fail would let a transient index
@@ -28,7 +28,7 @@
 #   FALLBACK  what the binary uses instead, for the soft-path log lines
 #             (default: "not bundled").
 #
-# Optional env knobs (the same contract as install_orjson.sh):
+# Optional env knobs:
 #   PIP        install command    (default: pip)              e.g. "uv pip"
 #   PIPUNINST  uninstall command  (default: "$PIP uninstall -y")
 #   PY         python command     (default: python)           e.g. "uv run python"

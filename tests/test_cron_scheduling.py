@@ -8,6 +8,7 @@ import pytest
 
 import cronstable.cron
 from cronstable.job import JobOutputStream, JobRetryState
+from cronstable.state import _TokenBucket
 from tests._configs import (
     _ONE_JOB,
     _PAUSABLE_JOB,
@@ -3281,6 +3282,19 @@ async def test_catchup_reboot_gate_read_timeout_marks_sick_then_runs(tmp_path):
     # default degrade policy: a read timeout latches sick and runs the job.
     assert await cron._reboot_boot_gate(cron.cron_jobs["boot"]) is True
     assert cron._reboot_gate_sick is True
+
+
+async def test_catchup_reboot_gate_bypasses_the_rate_limit(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("cronstable.platform.os_boot_id", lambda: "boot-A")
+    cron = await _catchup_reboot_cron(tmp_path)
+    # the other operations of a start have used up maxOpsPerSecond
+    cron.state_backend._rate_limit = _TokenBucket(0.001)
+    cron.state_backend._rate_limit._tokens = 0.0
+    boot = cron.cron_jobs["boot"]
+    assert await cron._reboot_boot_gate(boot) is True  # records its marker
+    assert await cron._reboot_boot_gate(boot) is False  # and finds it
 
 
 async def test_catchup_reboot_gate_reraises_cancelled_write(tmp_path):

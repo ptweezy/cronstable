@@ -165,7 +165,6 @@ def test_bench_smoke_produces_results(tmp_path):
     # Provenance the comparison depends on: the optional-backend flags
     # (compare.py hard-fails a pairing whose sides disagree on them) and the
     # per-benchmark wall clock (how the CI timeout ceiling gets triaged).
-    assert isinstance(doc["orjson"], bool)
     assert isinstance(doc["uvloop"], bool)
     assert isinstance(doc["isal"], bool)
     for r in doc["results"]:
@@ -191,9 +190,8 @@ def test_bench_smoke_produces_results(tmp_path):
     # Excused, each for an environment reason the release runner does not
     # share: the webui.* browser metrics (smoke must not launch Chromium),
     # the POSIX-only RSS metrics on Windows, push.seal_500 and
-    # push.fanout_8x100 where PyNaCl is absent (the tox and WSL envs),
-    # push.seal_xwing_500 where cryptography is absent, and
-    # json.roundtrip_orjson_3k where orjson is absent (the tox envs).
+    # push.fanout_8x100 where PyNaCl is absent (the tox and WSL envs), and
+    # push.seal_xwing_500 where cryptography is absent.
     needs_nacl = ("push.seal_500", "push.fanout_8x100")
     for name in _expected_gated_names():
         # Ahead of the excuses: an excused metric skips, and a skipped
@@ -208,8 +206,6 @@ def test_bench_smoke_produces_results(tmp_path):
         if name in needs_nacl and not _importable("nacl"):
             continue
         if name == "push.seal_xwing_500" and not _importable("cryptography"):
-            continue
-        if name == "json.roundtrip_orjson_3k" and not _importable("orjson"):
             continue
         assert not results[name]["skipped"], results[name]
 
@@ -1839,7 +1835,6 @@ def test_incomparable_sides_refuse_to_gate(tmp_path):
         "mode": "full",
         "python": "3.14.0",
         "platform": "linux",
-        "orjson": True,
         "uvloop": False,
         "isal": True,
     }
@@ -1847,7 +1842,6 @@ def test_incomparable_sides_refuse_to_gate(tmp_path):
         "mode": "quick",
         "python": "3.13.0",
         "platform": "darwin",
-        "orjson": False,
         "uvloop": True,
         "isal": False,
     }

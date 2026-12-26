@@ -38,26 +38,19 @@ STRIP = sys.platform != "win32"
 # the LGPL notice for bundled zeroconf must travel inside the binary itself.
 datas = collect_data_files("cronstable")
 
-# uvloop and orjson are optional runtime accelerators, each imported behind a
-# try/except with a stdlib fallback: uvloop by cronstable/__main__._new_event_loop
-# (else asyncio) and orjson by cronstable/_json (else stdlib json). A frozen binary
-# only contains what is importable in the build environment, so bundle each (as
-# a hidden import, since the guarded import is easy for the analysis to miss)
+# uvloop is an optional runtime accelerator, imported behind a try/except in
+# cronstable/__main__._new_event_loop (else asyncio). A frozen binary only
+# contains what is importable in the build environment, so bundle it (as a
+# hidden import, since the guarded import is easy for the analysis to miss)
 # exactly when the build env actually has it -- the binary CI jobs best-effort
-# install a wheel, or source-build it, before freezing (see install_orjson.sh /
-# the uvloop steps). Absent (an arch with no wheel and no working source build)
-# the list stays empty and the binary simply runs on the stdlib equivalents.
+# install a wheel, or source-build it, before freezing (see install_extra.sh).
+# Absent (an arch with no wheel and no working source build) the binary simply
+# runs on asyncio.
 hiddenimports = []
 try:
     import uvloop  # noqa: F401
 
     hiddenimports.append("uvloop")
-except ImportError:
-    pass
-try:
-    import orjson  # noqa: F401
-
-    hiddenimports.append("orjson")
 except ImportError:
     pass
 # isal (the `speedups` extra's SIMD gzip; cronstable/_gzip falls back to
@@ -170,9 +163,9 @@ except ImportError:
 # bundle. cronstable is a headless daemon with an ANSI TUI (raw termios/tty on
 # POSIX, console key events through ctypes on Windows) and an HTML/JSON web UI,
 # so no GUI toolkit is ever imported; the TUI reads raw keypresses itself and
-# never uses readline; durable state is JSON (orjson / stdlib json), never
-# sqlite. Excluding a module that was never going to be collected is a harmless
-# no-op, so this list is insurance against dead weight sneaking in. Verified
+# never uses readline; durable state is JSON, never sqlite. Excluding a module
+# that was never going to be collected is a harmless no-op, so this list is
+# insurance against dead weight sneaking in. Verified
 # against the tree and the runtime deps
 # (aiohttp / jinja2 / strictyaml / sentry-sdk / aiosmtplib / psutil / tzdata);
 # the per-arch `--version` smoke test is the build-time backstop.

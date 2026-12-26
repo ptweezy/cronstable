@@ -1366,6 +1366,21 @@ def test_every_required_build_and_preparation_gates_publication():
     assert "pq-wheels" not in ancestors(jobs, "docker-musl")
 
 
+def test_the_job_that_checks_the_credentials_installs_nothing():
+    jobs = workflow()["jobs"]
+    assert "if" not in jobs["credentials"]
+    steps = jobs["credentials"]["steps"]
+    assert [step["run"] for step in steps if "run" in step] == [
+        "python .github/scripts/release_preflight.py"
+    ]
+    # preflight installs packages, so it gets no secret and no identity token.
+    assert "secrets." not in json.dumps(jobs["preflight"])
+    assert "permissions" not in jobs["preflight"]
+    for name, job in jobs.items():
+        if name == "preflight" or "outputs.release ==" in job.get("if", ""):
+            assert "credentials" in ancestors(jobs, name), name
+
+
 def test_builds_overlap_tests_but_advisory_jobs_wait_for_required_rows():
     jobs = workflow()["jobs"]
     checks = {
@@ -1484,6 +1499,66 @@ def test_native_binary_acceptance_is_in_the_release_gate(name, layouts):
             "--cronstable-bin dist/cronstable/cronstable.exe"
             in acceptance[1]["run"]
         )
+
+
+def build_scripts(job):
+    """Yield each script of a job: its `run` steps and its action inputs."""
+    for step in job.get("steps") or []:
+        yield from (
+            text
+            for text in [step.get("run"), *(step.get("with") or {}).values()]
+            if isinstance(text, str)
+        )
+
+
+def test_every_binary_lane_verifies_uvloop_before_it_freezes():
+    # Except as root on macOS, the daemon runs on uvloop whenever it
+    # imports, so a bundled uvloop that cannot launch a subprocess fails
+    # every job. install_extra.sh runs verify_extra.py, which launches one,
+    # and its soft policy uninstalls a build that fails, so the binary runs
+    # on asyncio. "@" is the generated requirement, which carries the cap of
+    # the `speedups` extra.
+    install = (
+        'sh pyinstaller/install_extra.sh uvloop "@" soft "using asyncio"'
+    )
+    package = re.compile(r"\bpy3\d*-uvloop\b")
+    verified = set()
+    for name, job in workflow()["jobs"].items():
+        scripts = [
+            [line.strip() for line in script.splitlines()]
+            for script in build_scripts(job)
+        ]
+        mentions = [
+            line
+            for lines in scripts
+            for line in lines
+            if "uvloop" in line and not line.startswith("#")
+        ]
+        # No lane takes uvloop by another route or with its own requirement:
+        # each mention is the verified install or an operating system
+        # package that it checks.
+        assert all(
+            line == install or package.search(line) for line in mentions
+        ), (name, mentions)
+        if not mentions:
+            continue
+        assert mentions.count(install) == 1, (name, mentions)
+        (lines,) = (lines for lines in scripts if install in lines)
+        # The project comes first, because the probe imports cronstable.
+        # The freeze comes last, because the spec bundles uvloop only when
+        # the build environment still holds it.
+        order = [
+            next(i for i, line in enumerate(lines) if re.search(step, line))
+            for step in (
+                r"(pip|\$PIP) install \.(\s|$)",
+                re.escape(install),
+                r"pyinstaller pyinstaller/cronstable\.spec$",
+            )
+        ]
+        assert order == sorted(order), (name, order)
+        verified.add(name)
+    # The fence must find the lanes it guards.
+    assert {"binaries", "binaries-container", "binaries-macos"} <= verified
 
 
 def test_each_docker_platform_has_one_build_and_only_its_required_wheel():

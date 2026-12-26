@@ -11,7 +11,7 @@ files next to it:
   extra fails the build loudly (KeyError) instead of silently shipping
   without it.  push carries both sealing libraries, PyNaCl for `x25519`
   and cryptography for post-quantum `xwing`.  From the speedups extra it
-  takes uvloop and isal; orjson has its own install step.
+  takes uvloop and isal.
 - build-requires.txt: build-system.requires, for the throwaway buildenv
   the project install builds its wheel with.
 

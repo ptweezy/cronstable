@@ -13,11 +13,8 @@ After an intentional format change, run
 Comparisons exclude empty directories, file permissions, and modification
 times.
 
-The saved store uses orjson, which writes non-ASCII text as UTF-8. The
-standard library encoder escapes that text; both decoders accept either
-form. If orjson is unavailable, compare JSON files containing non-ASCII text
-by parsed value. Compare every other file byte for byte. See
-``cronstable/_json.py``.
+The writing check compares every file byte for byte, so non-ASCII text must
+stay raw UTF-8. See ``cronstable/_json.py``.
 """
 
 import datetime
@@ -27,7 +24,7 @@ import shutil
 
 import pytest
 
-from cronstable import _json, dag, jobstate, pools, state
+from cronstable import dag, jobstate, pools, state
 from cronstable import config as config_mod
 from cronstable import cron as cron_mod
 from cronstable.config import parse_config_string
@@ -107,11 +104,7 @@ async def test_generator_reproduces_the_committed_tree(
     committed = gen.tree(GOLDEN)
     assert sorted(fresh) == sorted(committed)
     for path in sorted(committed):
-        if fresh[path] == committed[path]:
-            continue
-        # the one documented normalization; see the module docstring.
-        assert _json.orjson is None and not committed[path].isascii(), path
-        assert json.loads(fresh[path]) == json.loads(committed[path]), path
+        assert fresh[path] == committed[path], path
 
 
 async def test_every_stream_lists_and_nothing_is_quarantined(
