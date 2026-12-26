@@ -598,6 +598,14 @@ class PoolScheduler:
             )
         )
 
+    async def late_run_ended(self, job, watermark):
+        """Whether the pooled ``run-once`` run for ``watermark`` has ended."""
+        if job.pool is None or job.onMissed != "run-once":
+            return False
+        key = self.catchup_key(job, watermark, 0)
+        body = await self._change(job.pool, _read_body)
+        return body["entries"].get(key, {}).get("state") == "finished"
+
     @staticmethod
     def _retry_scope(name, host):
         return json.dumps([name, host], separators=(",", ":"))

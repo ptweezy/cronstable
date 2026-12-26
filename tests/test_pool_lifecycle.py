@@ -263,6 +263,35 @@ async def test_catchup_leaves_out_the_runs_of_the_pool(
         assert body["entries"][key]["expiresAt"] > deadline
 
 
+async def test_a_finished_late_run_covers_no_later_slot(dag_cron, monkeypatch):
+    # The daemon was gone before it could close that run's checkpoint.
+    cron = await make(
+        dag_cron, monkeypatch, CONFIG.replace('"@reboot"', '"* * * * *"')
+    )
+    job = cron.cron_jobs["one"]
+    job.onMissed = "run-once"
+    before, ended = "2026-07-01T10:00:05+00:00", "2026-07-01T10:02:30+00:00"
+    now = datetime.datetime(2026, 7, 1, 10, 2, 45, tzinfo=datetime.UTC)
+    later = now + datetime.timedelta(minutes=1)
+    await cron._checkpoint_catchup("one", "open", before)
+    key = cron._pools.catchup_key(job, before, 0)
+    await cron._pools.enqueue_job(job, with_retries=False, key=key)
+    # Until it has run, it is the late run of every slot.
+    assert await cron._missed_occurrences(job, later) == (1, before, True)
+
+    def finish(body):
+        body["entries"][key]["state"] = "finished"
+        return body, None
+
+    await cron.state_backend.mutate_document(NAMESPACE, "database", finish)
+    record = {"outcome": "success", "finished_at": ended}
+    await cron.state_backend.append_record("runs/one", record)
+    assert await cron._missed_occurrences(job, now) == (0, ended, True)
+    assert await cron._missed_occurrences(job, later) == (1, ended, True)
+    job.onMissed = "run-all"  # it was only the first of the late runs
+    assert await cron._missed_occurrences(job, later) == (3, before, True)
+
+
 async def test_the_wait_of_a_first_run_starts_again(dag_cron, monkeypatch):
     cron = await make(
         dag_cron, monkeypatch, CONFIG.replace('"@reboot"', '"* * * * *"')

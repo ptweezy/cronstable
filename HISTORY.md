@@ -186,7 +186,9 @@
   run. A scheduled run that waits in a pool when cronstable stops runs once
   after the next start, and its `queueTimeout` starts again then. If a job's
   last catch-up run succeeds while cronstable stops, the next start doesn't
-  repeat it.
+  repeat it. If cronstable stops or crashes once the late run of a pooled
+  `run-once` job is on record, the next start still makes up for runs that the
+  job misses after that.
 - When a stop cancels the launch of a job, cronstable gives back the job's
   cluster-wide slot and its pool slots at once. The next daemon can then
   start a run that it owes, such as a missed run or a retry, without waiting

@@ -446,7 +446,8 @@ How the evaluation works:
   [Pausing Jobs](Pausing-Jobs#what-a-pause-does)), so a later restart does
   not resume it. The trade is at-least-once: a crash between the last
   backfill launch and the `close` record replays, and the boot that resumes
-  a cycle recounts it from its watermark.
+  a cycle recounts it from its watermark. If the backfill run of a `run-once`
+  job in a pool has ended, that boot counts from the job's last run instead.
   Scheduled [DAGs](Orchestration-and-DAGs) keep the same discipline in their
   own `catchup-dag/<dag>` streams.
 * **Backfilled runs do not retry.** Each backfilled launch

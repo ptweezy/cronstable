@@ -10930,7 +10930,12 @@ class Cron:
             # even on a job's first run. Ordinary completions after resume
             # must not erase them or add older, deliberately dropped slots.
             after, watermark = resume.after, resume.after.isoformat()
-        if pending_dt is not None and (after is None or pending_dt < after):
+        if (
+            pending_dt is not None
+            and (after is None or pending_dt < after)
+            # A late run that has ended makes up for no slot after it.
+            and not await self._pools.late_run_ended(job, pending)
+        ):
             after, watermark = pending_dt, pending
         if self._resume_satisfied(
             job, resume.after if resume else self._process_start
