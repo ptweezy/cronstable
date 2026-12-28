@@ -81,7 +81,6 @@ jobapi.read_path_10k
 jobapi.sem_denied_64x10
 json.loads_wide_int_2k
 json.roundtrip_3k
-json.roundtrip_orjson_3k
 loop.idle_wake_rate
 loop.sla_pass_5k_x10
 loop.stall_completions_500

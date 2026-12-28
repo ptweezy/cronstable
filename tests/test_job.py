@@ -1,24 +1,33 @@
 import asyncio
+import contextlib
 import errno
 import gc
+import html
 import logging
 import os
 import signal
 import socket
+import ssl
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import aiohttp
 import aiosmtplib
 import pytest
 from sentry_sdk.utils import Dsn
 
+import cronstable.__main__ as main
 import cronstable.config
+import cronstable.cron
 import cronstable.job
 import cronstable.platform
+import cronstable.push
 import cronstable.statsd
 from cronstable import limits
 from cronstable.limits import Capability, LimitsRecord
@@ -1064,11 +1073,12 @@ def _webhook_setup(url_yaml: str, extra: str = "", **job_over):
 class _WebhookServer:
     """A local aiohttp server capturing every request the reporter makes."""
 
-    def __init__(self, status: int = 200) -> None:
+    def __init__(self, status: int = 200, headers=None) -> None:
         from aiohttp import web
 
         self.requests = []
         self.status = status
+        self.headers = headers
         app = web.Application()
         app.router.add_route("*", "/hook", self._handler)
         self._app = app
@@ -1082,12 +1092,11 @@ class _WebhookServer:
                 "method": request.method,
                 "headers": dict(request.headers),
                 "body": await request.text(),
-                # the client's (host, port): identical across two requests
-                # only if the second rode the first one's connection.
-                "peer": request.transport.get_extra_info("peername"),
             }
         )
-        return web.Response(status=self.status, text="a response body")
+        return web.Response(
+            status=self.status, text="a response body", headers=self.headers
+        )
 
     async def __aenter__(self) -> str:
         from aiohttp.test_utils import TestServer
@@ -1190,6 +1199,15 @@ def test_scrub_url_in():
     assert "s3cr3tTOKEN" not in scrub(
         "bad target /hook?a=1&amp;token=s3cr3tTOKEN", q_url
     )
+    # a page can also quote one part, or escape what separates the parts
+    assert scrub("bad token s3cr3tTOKEN", url) == "bad token <redacted>"
+    assert "s3cr3tTOKEN" not in scrub("T0\\/B0\\/s3cr3tTOKEN", url)
+    # aiohttp sends the "%2F" of a query as "/"; only long parts are left out
+    s_url = "https://hooks.example/hook?sig=s3cr3ts%2Fs1gnatur"
+    assert scrub("bad s3cr3ts/s1gnatur", s_url) == "bad s3cr3ts/<redacted>"
+    # the token can hold another part of the path
+    w_url = "https://hooks.example/webhooks/my-webhooks-s3cr3t"
+    assert scrub("no my-webhooks-s3cr3t", w_url) == "no <redacted>"
     # a root-path webhook must not turn every slash into a redaction
     assert scrub("a/b/c not found", "https://hooks.example/") == (
         "a/b/c not found"
@@ -1207,6 +1225,9 @@ async def test_report_webhook_error_body_cannot_echo_the_secret_url(caplog):
     from aiohttp.test_utils import TestServer
 
     secret_path = "/services/T00000/B00000/s3cr3tTOKEN"
+    # The second copy crosses the 1,024 characters that the log shows.
+    page = "<pre>Cannot POST {0}</pre>".format(secret_path)
+    page = page.ljust(990, ".") + secret_path + "." * 99
 
     async def echoing(request):
         # The echoed target is the local constant, not request.path.  The
@@ -1216,7 +1237,7 @@ async def test_report_webhook_error_body_cannot_echo_the_secret_url(caplog):
         # job is to put the secret path into a response body.
         return aioweb.Response(
             status=404,
-            text="<pre>Cannot POST {}</pre>".format(secret_path),
+            text=page,
             content_type="text/html",
         )
 
@@ -1233,12 +1254,28 @@ async def test_report_webhook_error_body_cannot_echo_the_secret_url(caplog):
             )
     finally:
         await server.close()
-    assert "server returned HTTP 404" in caplog.text
-    assert "s3cr3tTOKEN" not in caplog.text
-    assert "<redacted>" in caplog.text
+    assert caplog.messages == [
+        "webhook reporter of job test: server returned HTTP 404: {!r}".format(
+            page.replace(secret_path, "<redacted>")[:1024]
+        )
+    ]
 
 
-async def test_report_webhook_undecodable_error_body_keeps_the_status(caplog):
+@pytest.mark.parametrize(
+    "encoding, content_type",
+    [
+        ("latin-1", "text/plain; charset=utf-8"),
+        ("utf-16", "text/plain; charset=utf-16"),
+        ("latin-1", "text/plain"),
+        ("latin-1", "text/plain; charset=no-such"),
+        # Python knows these two, but can't decode a page with them.
+        ("latin-1", "text/plain; charset=hex"),
+        ("latin-1", "text/plain; charset=idna"),
+    ],
+)
+async def test_report_webhook_undecodable_error_body_keeps_the_status(
+    encoding, content_type, caplog
+):
     # A receiver whose error page does not match its own declared charset
     # (a latin-1 gateway page labelled utf-8) made aiohttp's strict
     # resp.text() raise UnicodeDecodeError.  That is NOT a ClientError,
@@ -1255,9 +1292,9 @@ async def test_report_webhook_undecodable_error_body_keeps_the_status(caplog):
         return aioweb.Response(
             status=500,
             body="rejected: caf\xe9 at {}".format(request.path).encode(
-                "latin-1"
+                encoding
             ),
-            headers={"Content-Type": "text/plain; charset=utf-8"},
+            headers={"Content-Type": content_type},
         )
 
     app = aioweb.Application()
@@ -1273,14 +1310,13 @@ async def test_report_webhook_undecodable_error_body_keeps_the_status(caplog):
             )
     finally:
         await server.close()
-    assert "server returned HTTP 500" in caplog.text
-    assert "rejected:" in caplog.text
-    assert "request failed" not in caplog.text
     # the undecodable byte degrades to U+FFFD; the token still never
     # reaches the log, because the scrub runs on the decoded text
-    assert "�" in caplog.text
-    assert "s3cr3tTOKEN" not in caplog.text
-    assert "<redacted>" in caplog.text
+    cafe = "caf\xe9" if encoding == "utf-16" else "caf\ufffd"
+    assert caplog.messages == [
+        "webhook reporter of job test: server returned HTTP 500: "
+        "'rejected: {} at <redacted>'".format(cafe)
+    ]
 
 
 async def test_report_webhook_unencodable_body_is_not_a_request_failure(
@@ -1419,6 +1455,62 @@ async def test_report_webhook_http_error(caplog):
     )
 
 
+@pytest.mark.parametrize("status", [301, 307])
+async def test_report_webhook_does_not_follow_a_redirect(status, caplog):
+    # A receiver that redirects the daemon picks where the next request
+    # goes.  After a 301, that would be a GET without the report.
+    target = _WebhookServer()
+    async with target as elsewhere:
+        async with _WebhookServer(status, {"Location": elsewhere}) as url:
+            job_config, job = _webhook_setup(_url_value(url))
+            with caplog.at_level(logging.ERROR, logger="cronstable"):
+                await cronstable.job.WebhookReporter().report(
+                    False, job, job_config.onFailure["report"]
+                )
+    assert target.requests == []
+    assert "HTTP {}: a redirect isn't followed".format(status) in caplog.text
+
+
+async def test_report_webhook_reads_only_the_start_of_an_error_page(caplog):
+    # The receiver picks the size of the page, and a small compressed one
+    # can unpack to more than the daemon's memory.  This one never ends, and
+    # the read stops near the end of a copy of the webhook's path.
+    from aiohttp import web as aioweb
+    from aiohttp.test_utils import TestServer
+
+    secret_path = "/" + "s3cr3t&" * 100
+    echo = html.escape(secret_path) + "\n"
+    over = asyncio.Event()
+
+    async def endless(request):
+        response = aioweb.StreamResponse(status=500)
+        await response.prepare(request)
+        await response.write(b"no\n")
+        await asyncio.sleep(0.01)  # so that the page arrives in pieces
+        await response.write(b"." * 577 + echo.encode() * 20)
+        await over.wait()
+        return response
+
+    app = aioweb.Application()
+    app.router.add_post(secret_path, endless)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        job_config, job = _webhook_setup(
+            _url_value(str(server.make_url(secret_path)))
+        )
+        with caplog.at_level(logging.ERROR, logger="cronstable"):
+            await cronstable.job.WebhookReporter().report(
+                False, job, job_config.onFailure["report"]
+            )
+    finally:
+        over.set()
+        await server.close()
+    # Quoted, so that the text can't start a log line of its own.
+    assert "HTTP 500: 'no\\n...." in caplog.text
+    assert "s3cr3t" not in caplog.text
+
+
 async def test_report_webhook_custom_method_and_body():
     server = _WebhookServer()
     async with server as url:
@@ -1441,105 +1533,180 @@ async def test_report_webhook_custom_method_and_body():
     assert request["body"] == "job test: rc=123"
 
 
-async def test_webhook_reports_share_one_pooled_connection():
-    # Every report used to build its own ClientSession and pay a fresh TCP
-    # connect (and, over https, a fresh TLS handshake) on the reaper, the one
-    # loop that handles every job's completion. The sessions are still
-    # per-report; the CONNECTOR under them is shared per event loop, so the
-    # second report rides the first one's connection. Two reporter instances
-    # on purpose: the pool belongs to the loop, not to a reporter, so the
-    # SlaBreach/notify fan-outs share it with the job reports.
-    server = _WebhookServer()
-    try:
-        async with server as url:
-            job_config, job = _webhook_setup(_url_value(url))
-            for _ in range(2):
-                await cronstable.job.WebhookReporter().report(
-                    False, job, job_config.onFailure["report"]
-                )
-        first, second = server.requests
-        assert first["peer"] == second["peer"]
-    finally:
-        await cronstable.job.close_webhook_pool()
+async def test_a_webhook_connection_closes_after_its_report():
+    # Through a connection that stays open, the receiver could fill the
+    # daemon's memory after the report.
+    closed = asyncio.Event()
+
+    async def receive(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        await reader.read()  # until the daemon closes the connection
+        closed.set()
+        writer.close()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        url = "http://127.0.0.1:{}/hook".format(port)
+        job_config, job = _webhook_setup(_url_value(url))
+        await cronstable.job.WebhookReporter().report(
+            False, job, job_config.onFailure["report"]
+        )
+        await asyncio.wait_for(closed.wait(), timeout=5)
 
 
-def test_a_dead_loops_webhook_pool_is_swept_on_the_next_report():
-    # The pool is keyed weakly, but the key cannot expire: aiohttp's connector
-    # stores the loop it was built on, so the value pins its own key. A loop
-    # that reported and never called close_webhook_pool therefore kept a live
-    # connector, and its idle sockets, for the life of the process: one per
-    # reporting test in a suite that builds a loop per test, each of them an
-    # "Unclosed connector" line at exit. The next report clears them.
-    async def _open():
-        return cronstable.job._webhook_connector()
-
-    dead_loop = asyncio.new_event_loop()
-    stale = dead_loop.run_until_complete(_open())
-    dead_loop.close()
-    assert not stale.closed  # nothing has reclaimed it yet
-
-    live_loop = asyncio.new_event_loop()
-    try:
-        live = live_loop.run_until_complete(_open())
-        assert stale.closed
-        assert dead_loop not in cronstable.job._WEBHOOK_CONNECTORS
-        assert live is not stale
-    finally:
-        live_loop.run_until_complete(cronstable.job.close_webhook_pool())
-        live_loop.close()
+#: More than the kernel's buffers hold.
+_LARGE = 16 * 1024 * 1024
 
 
-async def test_webhook_pool_does_not_cap_reports_in_flight():
-    # aiohttp's TCPConnector defaults to limit=100 connections. That default
-    # was harmless while every report built its own connector (a cap of one,
-    # applied to a pool of one), but a single loop-wide pool turns it into a
-    # daemon-wide ceiling on concurrent webhook reports across every job and
-    # every receiver. The wait for a slot happens INSIDE each report's own
-    # ClientTimeout, so a fleet-wide burst of completions at :00 would start
-    # timing reports out on connection acquisition, and one job with a long
-    # webhook.timeout could hold a slot while short-timeout reports expired
-    # behind it. The pooled connector is built with the cap off.
-    server = _WebhookServer()
-    try:
-        async with server as url:
-            job_config, job = _webhook_setup(_url_value(url))
-            await cronstable.job.WebhookReporter().report(
-                False, job, job_config.onFailure["report"]
-            )
-        loop = asyncio.get_running_loop()
-        assert cronstable.job._WEBHOOK_CONNECTORS[loop].limit == 0
-    finally:
-        await cronstable.job.close_webhook_pool()
+def _large_report(server, scheme="http"):
+    """A webhook report of :data:`_LARGE` bytes to the socket ``server``."""
+    url = "{}://127.0.0.1:{}/hook".format(scheme, server.getsockname()[1])
+    body = "          body: \"{{{{ 'x' * {} }}}}\"\n".format(_LARGE)
+    job_config, job = _webhook_setup(_url_value(url), body)
+    return cronstable.job.WebhookReporter().report(
+        False, job, job_config.onFailure["report"]
+    )
 
 
-async def test_close_webhook_pool_releases_the_connections():
-    # The pool outlives a report, so something has to close it at daemon
-    # shutdown or aiohttp logs "Unclosed connector" on teardown (the same
-    # reason cronstable.statsd grew close_endpoints). Closing must also leave
-    # the reporter usable: a report arriving after the pool was closed (a
-    # late alert during shutdown) opens a fresh one rather than failing on a
-    # dead connector.
+@pytest.mark.filterwarnings("ignore:Sending a large body")
+@pytest.mark.parametrize("in_time", [True, False])
+async def test_a_receiver_can_read_a_report_for_30_seconds_more(
+    monkeypatch, caplog, in_time
+):
+    # Closing the connection sends the rest of the report first.  A receiver
+    # that never reads would keep it, and a file descriptor, forever.
     loop = asyncio.get_running_loop()
+    clock = loop.time
+    skipped = []
+    monkeypatch.setattr(loop, "time", lambda: clock() + sum(skipped))
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.setblocking(False)
+        report = asyncio.create_task(_large_report(server))
+        receiver, _ = await loop.sock_accept(server)
+    with receiver:
+        received = len(await loop.sock_recv(receiver, 1))
+        skipped.append(60)  # more than the report's timeout
+        await report
+        if not in_time:
+            skipped.append(30)
+            await asyncio.sleep(0.01)
+        with contextlib.suppress(ConnectionResetError):  # on Windows
+            while data := await loop.sock_recv(receiver, 1024 * 1024):
+                received += len(data)
+    # Windows takes over the whole report at once, whatever its size, so the
+    # daemon has closed its side by then.
+    assert (received > _LARGE) is (in_time or IS_WINDOWS)
+    skipped.append(30)
+    await asyncio.sleep(0.01)
+    assert not [r for r in caplog.records if r.name == "asyncio"]
+
+
+@pytest.mark.filterwarnings("ignore:Sending a large body")
+@pytest.mark.parametrize(
+    "tls, farewell", [(False, "FIN"), (True, "FIN"), (True, "close_notify")]
+)
+async def test_a_receiver_that_ends_its_side_is_cut_off_too(
+    monkeypatch, tmp_path, caplog, tls, farewell
+):
+    # With TLS, it also ends the limit of the event loop.
+    if tls:
+        material = _write_tls(tmp_path)
+        context = server_ssl_context(material)
+        monkeypatch.setattr(
+            "aiohttp.connector._SSL_CONTEXT_VERIFIED",
+            ssl.create_default_context(cafile=material["ca"]),
+        )
+    loop = asyncio.get_running_loop()
+    clock, connect = loop.time, loop.sock_connect
+    skipped, sockets = [], []
+
+    async def sock_connect(sock, address):
+        sockets.append(sock)
+        await connect(sock, address)
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + sum(skipped))
+    monkeypatch.setattr(loop, "sock_connect", sock_connect)
+
+    def receive(server):
+        receiver, _ = server.accept()
+        if tls:
+            receiver = context.wrap_socket(receiver, server_side=True)
+        receiver.recv(1)
+        receiver.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        if farewell == "FIN":
+            receiver.shutdown(socket.SHUT_WR)
+        else:
+            with contextlib.suppress(ssl.SSLError):  # the report comes instead
+                receiver.unwrap()
+        return receiver
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(30)
+        report = asyncio.create_task(
+            _large_report(server, "https" if tls else "http")
+        )
+        receiver = await asyncio.to_thread(receive, server)
+    with receiver:
+        await report
+        (sock,) = sockets
+        await asyncio.sleep(0.05)
+        assert sock.fileno() != -1 or IS_WINDOWS  # see the test above
+        skipped.append(30)
+        await _wait_until(lambda: sock.fileno() == -1)
+    assert not [r for r in caplog.records if r.name == "asyncio"]
+
+
+async def test_a_report_connection_has_a_small_receive_buffer(monkeypatch):
+    # uvloop goes on reading while the data fills its buffer of 256 KB, so a
+    # server that sends without a pause could use up the daemon's memory.
+    loop = asyncio.get_running_loop()
+    connect = loop.sock_connect
+    sizes = []
+
+    async def sock_connect(sock, address):
+        sizes.append(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+        await connect(sock, address)
+
+    monkeypatch.setattr(loop, "sock_connect", sock_connect)
     server = _WebhookServer()
-    try:
-        async with server as url:
-            job_config, job = _webhook_setup(_url_value(url))
-            reporter = cronstable.job.WebhookReporter()
-            await reporter.report(False, job, job_config.onFailure["report"])
-            pooled = cronstable.job._WEBHOOK_CONNECTORS[loop]
-            assert not pooled.closed
+    async with server as url:
+        job_config, job = _webhook_setup(_url_value(url))
+        await cronstable.job.WebhookReporter().report(
+            False, job, job_config.onFailure["report"]
+        )
+    assert len(server.requests) == 1
+    (size,) = sizes
+    assert size <= 32 * 1024  # Linux doubles the 16 KB
 
-            await cronstable.job.close_webhook_pool()
-            assert pooled.closed
-            assert loop not in cronstable.job._WEBHOOK_CONNECTORS
-            # idempotent, and safe with no pool at all
-            await cronstable.job.close_webhook_pool()
 
-            await reporter.report(False, job, job_config.onFailure["report"])
-            assert cronstable.job._WEBHOOK_CONNECTORS[loop] is not pooled
-        assert len(server.requests) == 2
-    finally:
-        await cronstable.job.close_webhook_pool()
+async def test_webhook_reports_share_one_name_lookup(monkeypatch):
+    loop = asyncio.get_running_loop()
+    lookup = loop.getaddrinfo
+    names = []
+
+    async def getaddrinfo(host, *args, **kwargs):
+        if host == "hooks.test":
+            names.append(host)
+            host = "127.0.0.1"
+        return await lookup(host, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+    # with aiodns installed, the default resolver doesn't ask the loop
+    monkeypatch.setattr(
+        "aiohttp.connector.DefaultResolver", aiohttp.ThreadedResolver
+    )
+    server = _WebhookServer()
+    async with server as url:
+        url = url.replace("127.0.0.1", "hooks.test")
+        job_config, job = _webhook_setup(_url_value(url))
+        report = cronstable.job.WebhookReporter().report
+        config = job_config.onFailure["report"]
+        await asyncio.gather(*(report(False, job, config) for _ in range(3)))
+    assert len(server.requests) == 3
+    assert names == ["hooks.test"]
+    assert cronstable.push.report_connector(loop).limit == 0
 
 
 def test_template_vars_key_sets_stay_in_step():
@@ -1670,6 +1837,103 @@ jobs:
     assert kwargs["env"]["FOO"] == "bar"
     assert run_type == expected_type
     assert args == expected_args
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX process groups")
+@pytest.mark.parametrize(
+    "code, own_session, fails_when, left",
+    [
+        # the next daemon can ask for the process group
+        (0, False, "always: false", None),
+        (3, False, "nonzeroReturn: false", None),
+        (0, True, "always: false", True),
+        (3, False, "always: false", False),
+        (0, False, "always: true", False),
+    ],
+)
+async def test_command_that_ends_before_its_output(
+    monkeypatch, tmp_path, code, own_session, fails_when, left
+):
+    child = tmp_path / "child"
+    script = (
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen(['sleep', '60'], "
+        f"start_new_session={own_session}); "
+        f"pathlib.Path({str(child)!r}).write_text(str(p.pid)); "
+        f"sys.exit({code})"
+    )
+    job = _running_job(
+        "jobs:\n  - name: test\n"
+        + yaml_command([PYTHON, "-c", script])
+        + '\n    schedule: "* * * * *"\n'
+        + f"    failsWhen:\n      {fails_when}\n"
+    )
+    asked, reported = [], []
+    group_exists = cronstable.platform.process_group_exists
+
+    def ask(pid):
+        asked.append(pid)
+        return group_exists(pid)
+
+    monkeypatch.setattr(cronstable.platform, "process_group_exists", ask)
+    job.on_left_process = reported.append
+    await job.start()
+    try:
+        await _wait_until(lambda: asked or reported, tries=6000)
+        assert job.left_process is left
+        assert reported == ([] if left is None else [job])
+    finally:
+        os.kill(int(child.read_text()), signal.SIGKILL)
+        await job.wait()
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX process groups")
+async def test_command_that_ends_before_the_watch():
+    job = _running_job(
+        "jobs:\n  - name: test\n    command: 'sleep 60 & exit 3'\n"
+        "    schedule: '* * * * *'\n"
+    )
+    reported = []
+    await job.start()
+    try:
+        await _wait_until(lambda: job.proc.returncode is not None, tries=6000)
+        job._watch_exit(reported.append)
+        await _wait_until(lambda: reported)
+    finally:
+        os.killpg(job.proc.pid, signal.SIGKILL)
+        await job.wait()
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX process groups")
+@pytest.mark.parametrize("looks, left", [(3, True), (8, None)])
+async def test_process_that_leaves_the_group_later(monkeypatch, looks, left):
+    # the daemon looks for it for a minute
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    monkeypatch.setattr(
+        loop,
+        "call_later",
+        lambda delay, *args, **kw: call_later(min(delay, 0.01), *args, **kw),
+    )
+    answers = [False] + [True] * (looks - 1)
+    monkeypatch.setattr(
+        cronstable.platform, "process_group_exists", lambda _: answers.pop()
+    )
+    job = _running_job(
+        "jobs:\n  - name: test\n"
+        + yaml_command(["sh", "-c", "sleep 60 &"])
+        + '\n    schedule: "* * * * *"\n'
+    )
+    reported = []
+    job.on_left_process = reported.append
+    await job.start()
+    try:
+        await _wait_until(lambda: reported or len(answers) == 1, tries=3000)
+        await asyncio.sleep(0.1)
+        assert job.left_process is left
+    finally:
+        os.killpg(job.proc.pid, signal.SIGKILL)
+        await job.wait()
 
 
 async def test_capture_pipes_do_not_buffer_a_whole_maxlinelength():
@@ -2586,7 +2850,7 @@ async def test_cancel_during_verification_ends_the_run(monkeypatch):
     job.config.verify = {"command": "true", "timeout": 30}
     stops = []
 
-    async def job_stopped():
+    async def job_stopped(after):
         stops.append(job.failed)
 
     job.statsd_writer = Mock(job_stopped=job_stopped)
@@ -2605,6 +2869,7 @@ async def test_cancel_during_verification_ends_the_run(monkeypatch):
     assert job.ended_at is ended_at
     # a repeated cancel sends no second set of stop metrics
     await job.cancel()
+    await cronstable.statsd.close_endpoints()
     assert stops == [True]
     assert job.ended_at is ended_at
 
@@ -2996,7 +3261,8 @@ async def test_statsd_resource_metrics():
     _host, port = transport.get_extra_info("sockname")
     job = _statsd_job(
         port=port,
-        command=cmd_sleep(0.3),
+        # long enough for the first sample on a loaded runner
+        command=cmd_sleep(2),
         extra="    monitorResources: true\n",
     )
     await job.start()
@@ -3132,8 +3398,8 @@ async def test_statsd_failure_does_not_crash(monkeypatch):
 
     job = _statsd_job()
 
-    await job.start()  # _on_start must swallow the OSError
-    await job.wait()  # _on_stop must swallow the OSError
+    await job.start()
+    await job.wait()
     assert job.retcode == 0
 
 
@@ -3144,7 +3410,7 @@ async def test_stalled_statsd_does_not_block_job_launch(monkeypatch):
     # the job_started send inline, so a dead statsd host drained a due-job
     # backlog 16 launches at a time and wedged DAG-task launches with no
     # statsd config of their own.  start() must return with the send still
-    # pending; the completion path then joins it, bounded.
+    # pending.
     release = asyncio.Event()
     sends = []
 
@@ -3166,13 +3432,12 @@ async def test_stalled_statsd_does_not_block_job_launch(monkeypatch):
 async def test_finished_telemetry_task_exception_is_retrieved(
     monkeypatch, caplog
 ):
-    # _on_start's net only catches OSError, but the statsd endpoint machinery
-    # can raise RuntimeError (e.g. a closing transport). When that lands in
-    # the spawned job_started task and the task finishes before _on_stop
-    # runs, the already-done path must still retrieve the outcome and log
-    # it; otherwise asyncio reports "Task exception was never retrieved"
+    # The statsd endpoint machinery can raise more than OSError, for example
+    # RuntimeError (a closing transport). Nothing awaits the spawned
+    # job_started task for its outcome, so the task has to log the failure;
+    # otherwise asyncio reports "Task exception was never retrieved"
     # through the loop exception handler at GC time, once per affected run.
-    async def boom(host, port, message):
+    async def boom(host, port, message, after=None):
         if ".start:" in message:
             raise RuntimeError("transport is closing")
 
@@ -3189,9 +3454,8 @@ async def test_finished_telemetry_task_exception_is_retrieved(
             await job.start()
             task = job._start_telemetry
             assert task is not None
-            # let the emission fail before the job completes, so _on_stop
-            # takes the already-done branch. asyncio.wait joins WITHOUT
-            # retrieving the exception, which is the point under test.
+            # asyncio.wait joins WITHOUT retrieving the exception, which is
+            # the point under test.
             done, _ = await asyncio.wait({task}, timeout=5)
             assert task in done
             await job.wait()
@@ -3219,12 +3483,9 @@ async def test_stop_telemetry_runtime_error_does_not_propagate(
 ):
     # The stop-side sibling of the retrieval test above: the statsd
     # machinery can raise RuntimeError (a closing transport) from the
-    # job_stopped send too, and _on_stop is the choke point every
-    # completion path funnels through, so anything escaping its net
-    # would break the finished-run accounting rather than just lose a
-    # datagram. The send must be best-effort: log the warning, finish
-    # the run normally.
-    async def boom(host, port, message):
+    # job_stopped send too. The send must be best-effort: log the warning,
+    # finish the run normally.
+    async def boom(host, port, message, after=None):
         if ".stop:" in message:
             raise RuntimeError("transport is closing")
 
@@ -3234,9 +3495,116 @@ async def test_stop_telemetry_runtime_error_does_not_propagate(
 
     with caplog.at_level(logging.WARNING, logger="cronstable"):
         await job.start()
-        await job.wait()  # _on_stop must swallow the RuntimeError
+        await job.wait()
+        await cronstable.statsd.close_endpoints()
     assert job.retcode == 0
     assert "failed to send statsd job_stopped metric" in caplog.text
+
+
+@contextlib.asynccontextmanager
+async def _slow_statsd(error=None):
+    """A statsd server whose name lookup takes until ``answer`` is set.
+
+    The lookup then fails with ``error``, if there is one.
+    """
+    loop = asyncio.get_running_loop()
+    open_endpoint = loop.create_datagram_endpoint
+    slow = SimpleNamespace(answer=asyncio.Event(), lookups=0, received=[])
+
+    class Server(asyncio.DatagramProtocol):
+        def datagram_received(self, data, addr):
+            slow.received.append(data.decode())
+
+    async def create_datagram_endpoint(*args, **kwargs):
+        slow.lookups += 1
+        await slow.answer.wait()
+        if error is not None:
+            raise error
+        return await open_endpoint(*args, **kwargs)
+
+    server, _ = await open_endpoint(Server, local_addr=("127.0.0.1", 0))
+    slow.port = server.get_extra_info("sockname")[1]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            loop, "create_datagram_endpoint", create_datagram_endpoint
+        )
+        try:
+            yield slow
+        finally:
+            server.close()
+
+
+async def test_a_run_does_not_wait_for_its_statsd_metrics(monkeypatch):
+    # While a name server is down, the lookup of the statsd host takes
+    # seconds.  The run ends meanwhile, and its metrics go out later.
+    async with _slow_statsd() as slow:
+        # the lookup is already under way for other runs
+        others = [
+            asyncio.create_task(
+                cronstable.statsd.send_to_statsd("127.0.0.1", slow.port, "x")
+            )
+            for _ in range(10)
+        ]
+        job = _statsd_job(port=slow.port)
+        began = time.perf_counter()
+        await job.start()
+        await asyncio.wait_for(job.wait(), 30)
+        await asyncio.sleep(0)
+        took = time.perf_counter() - began
+        assert slow.received == []
+        # a stop of the daemon waits for them, even if it takes a minute
+        loop, skipped = asyncio.get_running_loop(), []
+        clock = loop.time
+        monkeypatch.setattr(loop, "time", lambda: clock() + sum(skipped))
+        loop.call_later(0.1, skipped.append, 60)
+        loop.call_later(60.2, slow.answer.set)
+        cron = cronstable.cron.Cron(None)
+        cron.signal_shutdown()
+        await cron.run()
+        assert all(other.done() for other in others)
+        await _wait_until(lambda: len(slow.received) == 12)
+    assert slow.received[:11] == ["x"] * 10 + ["the.prefix.start:1|g\n"]
+    stop = dict(line.split(":") for line in slow.received[11].splitlines())
+    assert stop["the.prefix.stop"] == "1|g"
+    # the time that the run took, without the wait for the lookup
+    duration = int(stop["the.prefix.duration"].removesuffix("|ms"))
+    assert duration <= took * 1000 + 1
+
+
+async def test_a_failed_statsd_lookup_ends_both_metrics_of_a_run(caplog):
+    error = socket.gaierror("no name server answers")
+    async with _slow_statsd(error) as slow:
+        job = _statsd_job(port=slow.port)
+        await job.start()
+        await asyncio.wait_for(job.wait(), 30)
+        slow.answer.set()
+        await cronstable.statsd.close_endpoints()
+    assert slow.lookups == 1
+    for metric in ("job_started", "job_stopped"):
+        assert f"failed to send statsd {metric} metric" in caplog.text
+
+
+async def test_a_run_that_ends_with_its_statsd_lookup_keeps_the_order():
+    # A send can find the endpoint open while the one before it has yet to
+    # wake up.
+    for turns in range(8):
+        async with _slow_statsd() as slow:
+            other = asyncio.create_task(
+                cronstable.statsd.send_to_statsd("127.0.0.1", slow.port, "0")
+            )
+            job = _statsd_job(port=slow.port)
+            await job.start()
+            await job.proc.wait()
+            slow.answer.set()
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            await job._on_stop()
+            await cronstable.statsd.close_endpoints()
+            await other
+            await _wait_until(lambda: len(slow.received) == 3)
+            await job.wait()
+        kinds = [data.split(":")[0] for data in slow.received]
+        assert kinds == ["0", "the.prefix.start", "the.prefix.stop"], turns
 
 
 @pytest.mark.parametrize("failing", ["connect", "send_message"])
@@ -3355,6 +3723,59 @@ def test_demote_clears_groups_when_no_username(monkeypatch):
 
     assert [name for name, _ in calls] == ["setgroups", "setgid", "setuid"]
     assert calls[0] == ("setgroups", ([],))
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="privilege drop is POSIX-only")
+@pytest.mark.parametrize(
+    "platform_name, gid, initgroups_gid",
+    [
+        ("darwin", 4294967294, -2),
+        ("darwin", 20, 20),
+        ("linux", 4294967294, 4294967294),
+    ],
+)
+def test_demote_passes_initgroups_a_signed_gid_on_macos(
+    monkeypatch, platform_name, gid, initgroups_gid
+):
+    calls = []
+    _record_priv_syscalls(monkeypatch, calls)
+
+    job = _make_job_with_ids(uid=gid, gid=gid, username="nobody")
+    monkeypatch.setattr(sys, "platform", platform_name)
+    job._demote()
+
+    # setgid and setuid reject a negative id, so only initgroups gets one
+    assert calls == [
+        ("initgroups", ("nobody", initgroups_gid)),
+        ("setgid", (gid,)),
+        ("setuid", (gid,)),
+    ]
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="privilege drop is POSIX-only")
+def test_demote_logs_nothing(monkeypatch, caplog):
+    # asyncio's loop calls _demote once stderr belongs to the job
+    _record_priv_syscalls(monkeypatch, [])
+    job = _make_job_with_ids(uid=1000, gid=1000, username="bob")
+    with caplog.at_level(logging.DEBUG, logger="cronstable"):
+        job._demote()
+    assert not caplog.records
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or os.geteuid() == 0,
+    reason="needs macOS, and would drop root",
+)
+def test_demote_passes_a_gid_that_macos_accepts_for_nobody():
+    import pwd
+
+    nobody = pwd.getpwnam("nobody")
+    assert nobody.pw_gid == 4294967294
+    job = _make_job_with_ids(nobody.pw_uid, nobody.pw_gid, "nobody")
+    # The kernel refuses a caller other than root, but only after CPython
+    # has accepted the gid
+    with pytest.raises(RuntimeError, match=r"initgroups: \[Errno 1\]"):
+        job._demote()
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="privilege drop is POSIX-only")
@@ -4792,7 +5213,7 @@ class _FakeEsmtp(asyncio.Protocol):
         self._drain()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def smtp_client_name(monkeypatch):
     """Pin the dotted host name mail reports give in EHLO.
 
@@ -4808,7 +5229,7 @@ def smtp_client_name(monkeypatch):
     [
         # A dotted hostname goes out as is, without a lookup.
         ("client.example.test", "client.example.test", []),
-        # aiosmtplib looks up a hostname without a dot, which can qualify it.
+        # The reporter looks up one without a dot, which can qualify it.
         ("client", "client.example.test", [""]),
     ],
 )
@@ -4832,6 +5253,479 @@ async def test_mail_report_ehlo_names_the_host(
     assert server.ehlo_names == [ehlo_name]
     assert looked_up == lookups
     assert len(server.messages) == 1
+
+
+@pytest.mark.parametrize("own_name", ["client.test", "client"])
+def test_mail_reports_hold_up_no_other_lookup_or_thread(monkeypatch, own_name):
+    # While a name server is down, more mail reports wait than any pool has
+    # threads, so they share a lookup.  A host whose name has no dot is looked
+    # up before the server.
+    job_config, report = _mail_report_config()
+    job = _mail_job_mock(job_config)
+    answer = threading.Event()
+    waiting = []
+
+    def wait():
+        waiting.append(1)
+        answer.wait()
+        raise socket.gaierror
+
+    def getaddrinfo(host, port, *, flags=0, **kwargs):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        return [host] if host == "hooks.test" else wait()
+
+    monkeypatch.setattr(cronstable.job, "gethostname", lambda: own_name)
+    monkeypatch.setattr(socket, "getfqdn", wait)
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        blocked = [
+            loop.create_task(
+                cronstable.job.MailReporter().report(False, job, report)
+            )
+            for _ in range(main._MAX_EXECUTOR_WORKERS + 1)
+        ]
+        threads = main.executor_workers()
+        try:
+            async with asyncio.timeout(10):
+                while not waiting:
+                    await asyncio.sleep(0.01)
+                await asyncio.to_thread(bool)
+                # A full default pool doesn't hold up a lookup either.
+                for _ in range(threads):
+                    blocked.append(loop.run_in_executor(None, answer.wait))
+                found = await loop.getaddrinfo("hooks.test", 80)
+                numeric = socket.NI_NUMERICHOST | socket.NI_NUMERICSERV
+                name = await loop.getnameinfo(("127.0.0.1", 80), numeric)
+            assert found == ["hooks.test"]
+            assert name == ("127.0.0.1", "80")
+            assert waiting == [1]
+        finally:
+            answer.set()
+            await asyncio.gather(*blocked, return_exceptions=True)
+
+    loop = asyncio.new_event_loop()
+    cron = SimpleNamespace(config_arg=None, run=run)
+    try:
+        main._run_daemon(cron, loop, shutdown_handlers=False)
+    finally:
+        loop.close()
+
+
+async def test_equal_name_lookups_share_one(monkeypatch, caplog):
+    answer = threading.Event()
+    asked = []
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            if host == "192.0.2.1":
+                return [host]
+            raise socket.gaierror
+        asked.append(host)
+        if (port, flags) != (80, 0):
+            return [port, flags]
+        answer.wait(30)
+        if host == "down.test":
+            raise socket.gaierror
+        return [host]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    lookups = [
+        loop.create_task(loop.getaddrinfo("up.test", 80)) for _ in range(3)
+    ]
+    try:
+        for _ in range(2):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    await loop.getaddrinfo("down.test", 80)
+        # uvloop asks for each address that it connects to.
+        assert await loop.getaddrinfo("192.0.2.1", 80) == ["192.0.2.1"]
+        await _wait_until(lambda: len(asked) == 2)
+        # Another port or other flags have another answer.
+        assert await loop.getaddrinfo("up.test", 443) == [443, 0]
+        assert await loop.getaddrinfo("up.test", 80, flags=1) == [80, 1]
+        lookups.pop().cancel()
+    finally:
+        answer.set()
+    one, two = await asyncio.gather(*lookups)
+    assert one == two == ["up.test"]
+    assert one is not two
+    assert sorted(asked) == ["down.test", *["up.test"] * 3]
+    await asyncio.sleep(0.05)
+    async with asyncio.timeout(10):
+        while len(asked) == 4:  # the next caller asks again
+            with pytest.raises(socket.gaierror):
+                await loop.getaddrinfo("down.test", 80)
+    gc.collect()
+    assert not caplog.records
+    await _lookup_threads_end()
+
+
+async def _lookup_threads_end():
+    # A container's process limit counts the threads.
+    await _wait_until(
+        lambda: not [
+            thread
+            for thread in threading.enumerate()
+            if thread.name.startswith("cronstable-names")
+        ]
+    )
+
+
+async def test_name_lookups_that_hang(monkeypatch):
+    monkeypatch.setattr(main, "_MAX_LOOKUP_THREADS", 4)
+    answer = threading.Event()
+    hung = []
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        if host != "up.test" and (host != "once.test" or host not in hung):
+            hung.append(host)
+            answer.wait(30)
+        return [host]
+
+    def look_up(host):
+        return loop.create_task(loop.getaddrinfo(host, 80))
+
+    async def give_up(host):
+        nonlocal late
+        lookup = look_up(host)
+        await asyncio.sleep(0)
+        await _wait_until(lambda: host in hung)
+        late += 61
+        with pytest.raises(socket.gaierror):
+            await lookup
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    try:
+        await give_up("once.test")
+        # The next caller asks again.
+        assert await look_up("once.test") == ["once.test"]
+        for _ in range(3):
+            await give_up("hangs.test")
+        # Half of the threads stay free for other names.
+        assert hung == ["once.test", "hangs.test"]
+        assert await look_up("up.test") == ["up.test"]
+        # The threads that hang count too.
+        lookups = [look_up(f"{number}.test") for number in range(3)]
+        await _wait_until(lambda: len(hung) == 4)
+        await asyncio.sleep(0.05)
+        assert len(hung) == 4
+    finally:
+        answer.set()
+    await asyncio.gather(*lookups)
+    await _lookup_threads_end()
+
+
+@pytest.mark.parametrize("over", [True, False])
+async def test_name_lookups_after_a_shared_error(monkeypatch, over):
+    asked, answer = [], threading.Event()
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        answer.wait(30)
+        if len(asked) == 1 or not over:
+            raise socket.gaierror(socket.EAI_AGAIN, "down")
+        return [host]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    lookups = asyncio.gather(
+        *(loop.getaddrinfo("mail.test", 25) for _ in range(4)),
+        return_exceptions=True,
+    )
+    await _wait_until(lambda: asked)
+    answer.set()
+    first, *others = await lookups
+    assert isinstance(first, socket.gaierror)
+    # They came after the lookup had begun, so its error can be out of date.
+    for found in others:
+        assert found == ["mail.test"] if over else isinstance(found, OSError)
+    assert len(asked) == 2
+
+
+async def test_a_late_answer_keeps_the_newer_name_lookup(monkeypatch):
+    answers = [threading.Event(), threading.Event()]
+    asked = []
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        number = len(asked)
+        answers[number - 1].wait(30)
+        return [number]
+
+    def look_up():
+        return loop.create_task(loop.getaddrinfo("mail.test", 25))
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    try:
+        first = look_up()
+        await _wait_until(lambda: asked)
+        late += 61
+        with pytest.raises(socket.gaierror):
+            await first
+        lookups = [look_up()]
+        await _wait_until(lambda: len(asked) == 2)
+        answers[0].set()
+        await asyncio.sleep(0.1)
+        lookups.append(look_up())
+        await asyncio.sleep(0.05)
+        assert len(asked) == 2
+    finally:
+        for answer in answers:
+            answer.set()
+    assert await asyncio.gather(*lookups) == [[2], [2]]
+
+
+async def test_name_lookups_while_no_thread_can_start(monkeypatch, caplog):
+    # for example, because a job uses up a container's process limit
+    asked, answer, second = [], threading.Event(), threading.Event()
+
+    def refuse(thread):
+        raise RuntimeError("can't start new thread")
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        if host == "down.test":
+            answer.wait(30)
+        elif host == "2.hooks":
+            second.set()
+        elif host == "1.hooks":
+            second.wait(30)  # The other one has a thread, too.
+        return [host, threading.current_thread().name]
+
+    def look_up(*names):
+        return [loop.create_task(loop.getaddrinfo(n, 80)) for n in names]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    names = [f"{number}.test" for number in range(3)]
+    other = asyncio.new_event_loop()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", refuse)
+            main._separate_name_lookups(other)  # a daemon starts even then
+            found = await asyncio.gather(*look_up(*names))
+            assert [name for name, _thread in found] == names
+            down, *waiting = look_up("down.test", "1.hooks", "2.hooks")
+            await _wait_until(lambda: "down.test" in asked)
+        late += 5  # The spare thread is still busy.
+        for name, thread in await asyncio.gather(*waiting):
+            assert name.endswith("hooks")
+            assert thread.startswith("cronstable-names")
+    finally:
+        answer.set()
+        other.close()
+    await down
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse)
+        await loop.getaddrinfo("last.test", 80)
+    late += 5  # It's done, so no thread starts for it.
+    await asyncio.sleep(0.05)
+    await _lookup_threads_end()
+    hosts = [*names, "1.hooks", "2.hooks", "down.test", "last.test"]
+    assert sorted(asked) == sorted(hosts)
+    assert not caplog.records
+
+
+async def test_name_lookup_once_threads_can_start_again(monkeypatch):
+    asked, answer = [], threading.Event()
+
+    def refuse(thread):
+        raise RuntimeError("can't start new thread")
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        if host.endswith("down"):
+            answer.wait(30)
+        return [host]
+
+    def look_up(name):
+        return loop.create_task(loop.getaddrinfo(name, 80))
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    down = [look_up("1.down")]
+    try:
+        await _wait_until(lambda: "1.down" in asked)
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", refuse)
+            down += look_up("2.down"), look_up("3.down")
+            await _wait_until(lambda: "2.down" in asked)
+        alert = look_up("hooks")
+        # The thread that starts for it takes an older lookup.
+        await _wait_until(lambda: "3.down" in asked)
+        late += 5
+        assert await alert == ["hooks"]
+        assert not any(lookup.done() for lookup in down)
+    finally:
+        answer.set()
+    await asyncio.gather(*down)
+    await _lookup_threads_end()
+
+
+async def test_name_lookup_that_its_pool_starts_no_thread_for(monkeypatch):
+    # Before Python 3.13, the pool can take a busy thread for a free one.
+    asked, answer, items = [], threading.Event(), []
+    submit = ThreadPoolExecutor.submit
+
+    def count(pool, item):
+        items.append(item)
+        return submit(pool, item)
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        if host == "down":
+            answer.wait(30)
+        return [host]
+
+    def look_up(name):
+        return loop.create_task(loop.getaddrinfo(name, 80))
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    down = look_up("down")
+    try:
+        await _wait_until(lambda: asked)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ThreadPoolExecutor, "_adjust_thread_count", lambda pool: None
+            )
+            alert = look_up("hooks")
+            await asyncio.sleep(0.05)
+        assert asked == ["down"]
+        late += 5
+        assert await alert == ["hooks"]
+        # While all of them run, no other thread starts.
+        monkeypatch.setattr(ThreadPoolExecutor, "submit", count)
+        for _ in range(100):
+            late += 5
+            await asyncio.sleep(0.001)
+        assert not items
+        with pytest.raises(socket.gaierror):
+            await down
+    finally:
+        answer.set()
+    await _lookup_threads_end()
+
+
+async def test_name_lookup_that_waits_too_long_for_a_thread(monkeypatch):
+    monkeypatch.setattr(main, "_MAX_LOOKUP_THREADS", 1)
+    answer = threading.Event()
+    asked, items = [], []
+    submit = ThreadPoolExecutor.submit
+
+    def count(pool, item):
+        items.append(item)
+        return submit(pool, item)
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        answer.wait(30)
+        return [host]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", count)
+    late = 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + late)
+    try:
+        lookups = [
+            loop.create_task(loop.getaddrinfo(name, 80))
+            for name in ("running", "waiting", "waiting")
+        ]
+        await _wait_until(lambda: asked)
+        for _ in range(100):
+            late += 5
+            lookups.append(loop.create_task(loop.getaddrinfo("waiting", 80)))
+            await asyncio.sleep(0.001)
+        # One that hangs for good doesn't fill the queue.
+        assert items.count(items[0]) < 20
+        late += 61
+        for lookup in lookups:
+            # not CancelledError, which would end the caller
+            with pytest.raises(socket.gaierror):
+                await lookup
+    finally:
+        answer.set()
+    await _lookup_threads_end()
+    assert asked == ["running"]
+
+
+async def test_queued_name_lookup_ends_with_its_last_caller(monkeypatch):
+    monkeypatch.setattr(main, "_MAX_LOOKUP_THREADS", 1)
+    answer = threading.Event()
+    asked = []
+
+    def getaddrinfo(host, port, *, flags=0):
+        if flags & socket.AI_NUMERICHOST:
+            raise socket.gaierror
+        asked.append(host)
+        answer.wait(30)
+        return [host]
+
+    def look_up(*names):
+        return [loop.create_task(loop.getaddrinfo(n, 80)) for n in names]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    main._separate_name_lookups(loop)
+    lookups = look_up("running")
+    try:
+        await _wait_until(lambda: asked)
+        stays, *leave = look_up("shared", "shared", "dropped", "again")
+        await asyncio.sleep(0)
+        for task in leave:
+            task.cancel()
+        lookups += [stays, *look_up("again")]
+        await asyncio.wait(leave)
+    finally:
+        answer.set()
+    found = await asyncio.gather(*lookups)
+    assert found == [["running"], ["shared"], ["again"]]
+    assert asked == ["running", "shared", "again"]
 
 
 @pytest.mark.parametrize("starttls", [False, True])
@@ -6815,12 +7709,13 @@ async def test_a_weighed_run_without_caps_records_no_limits(
     job = _running_job(_IDLE_JOB)
     stopped = []
 
-    async def job_stopped():
+    async def job_stopped(after):
         stopped.append(job.limits_record)
 
     await job.start()
     job.statsd_writer = Mock(job_stopped=job_stopped)
     await job.wait()
+    await cronstable.statsd.close_endpoints()
     ((name, nice, run),) = weighted
     # the weight follows the run's priority; Windows has its class
     assert (name, nice) == ("t", None if IS_WINDOWS else 19)
@@ -7352,11 +8247,12 @@ async def test_stop_metrics_see_the_final_limits_record(fake_limits):
     await job.start()
     seen = []
 
-    async def job_stopped():
+    async def job_stopped(after):
         seen.append(job.limits_record)
 
     job.statsd_writer = Mock(job_stopped=job_stopped)
     await job.wait()
+    await cronstable.statsd.close_endpoints()
     assert seen == [job.limits_record]
     assert seen[0].memory_exceeded
     # exit 0, failed anyway

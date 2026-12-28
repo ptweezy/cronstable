@@ -280,9 +280,9 @@ their own:
     Two things worth knowing about how this is wired:
 
     - The alert is **sealed on the node** before it leaves. The relay sees a
-      device token, a ciphertext and an opaque coalescing hash, never the
-      job name, hostname or log tail. Point `PUSH_RELAY_URL` at your own
-      relay to keep even that metadata in-house.
+      device token, a ciphertext, and routing metadata such as opaque hashes,
+      never the job name, hostname, or log tail. Point `PUSH_RELAY_URL` at
+      your own relay to keep even that metadata in-house.
     - `push.allowUnauthenticated: true` in [`platform.yaml`](platform.yaml)
       is there **only** because the tour boots with an open dashboard on a
       published port. Without it the daemon refuses to start, because

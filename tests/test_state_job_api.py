@@ -10,25 +10,29 @@ wiring end to end: env injection at launch and token/lock cleanup at finish.
 
 Style: bare ``async def`` tests, real temp store via the conftest ``job_api``
 harness (the config-override cases build theirs via its conftest sibling,
-``job_api_factory``), no frozen clock (lock TTLs are kept at the floor and
-never waited on for a renewal).
+``job_api_factory``), no frozen clock (lock TTLs are kept at the floor, and
+only one test waits for a renewal).
 """
 
 import asyncio
+import datetime
 import io
 import json
 import logging
 import os
 import sys
+import time
 
 import aiohttp
 import pytest
 from aiohttp import web
 
-from cronstable import jobapi
+import cronstable.cron
+import cronstable.state
+from cronstable import jobapi, netutil
 from cronstable.config import parse_config_string
-from cronstable.cron import Cron
-from cronstable.job import RunningJob
+from cronstable.cron import Cron, JobRunInfo
+from cronstable.job import JobOutputStream, RunningJob
 from cronstable.jobapi import (
     MAX_LOCK_PERMITS,
     MAX_LOCK_TTL,
@@ -38,11 +42,16 @@ from cronstable.jobapi import (
     run_environment,
 )
 from cronstable.jobstate import JobStateError
-from cronstable.state import Lease
+from cronstable.state import FilesystemStateBackend, Lease
 from tests._helpers import (
+    _drain_state_writes,
+    _free_port,
     _instant_sleep,
+    _slow_first_renewal,
     _state_cfg,
+    _wait_until,
     bare_http_raises,
+    begin_request,
     start_state,
 )
 
@@ -616,13 +625,28 @@ async def test_lock_acquire_after_run_ended_does_not_leak(job_api):
     api.register_run(_ctx(token="a", job="alpha"))
     api.register_run(_ctx(token="b", job="alpha"))
     await api.finish_run("a")  # run a ends before its acquire lands
-    result = await api.locks.acquire("a", "global", "L")
-    assert result["acquired"] is False
-    assert result.get("runEnded") is True
+    with pytest.raises(JobStateError, match="lost its access"):
+        await api.locks.acquire("a", "global", "L")
     assert api.locks._holds == {}  # nothing recorded, no renewer
     # the lease was handed straight back, so a live run can take it.
     r = await api.locks.acquire("b", "global", "L")
     assert r["acquired"] is True
+
+
+async def test_a_lapsed_lease_keeps_other_runs_out(job_api, monkeypatch):
+    # the computer slept for longer than the TTL, and nothing renewed it
+    api = job_api.api
+    api.register_run(_ctx(token="a"))
+    api.register_run(_ctx(token="b"))
+    held = await api.locks.acquire("a", "global", "L")
+    now = cronstable.state._now
+    monkeypatch.setattr(cronstable.state, "_now", lambda: now() + 3600)
+    assert not (await api.locks.acquire("b", "global", "L"))["acquired"]
+    # also if another node took the lease and has released it
+    api.locks._holds[held["token"]].lost = True
+    assert not (await api.locks.acquire("b", "global", "L"))["acquired"]
+    await api.finish_run("a")
+    assert (await api.locks.acquire("b", "global", "L"))["acquired"]
 
 
 async def test_lock_per_acquire_ttl_used_for_hold(job_api_factory):
@@ -652,11 +676,11 @@ async def test_lock_acquire_non_numeric_fields_400(job_api):
 
 
 async def test_lock_acquire_non_finite_ttl_400_lock_not_bricked(job_api):
-    # --ttl inf sails through argparse type=float; expires_at = now + inf
-    # would then be persisted by orjson as expiresAt: null -- an unreadable
-    # lease that acquire, release AND the sweeper all fail closed on,
-    # permanently bricking that lock fleet-wide. Non-finite must be the
-    # caller's clean 400 up front, and the lock must remain acquirable.
+    # --ttl inf sails through argparse type=float, and expires_at = now + inf
+    # has no JSON form. Acquire, release AND the sweeper all fail closed on a
+    # lease with no readable expiresAt, so a node that writes one as null
+    # bricks that lock fleet-wide. Non-finite must be the caller's clean 400
+    # up front, and the lock must remain acquirable.
     api, s = job_api.api, job_api.session
     for bad in ("inf", "-inf", "nan", "1e999"):
         for body in (
@@ -687,7 +711,7 @@ async def test_lock_acquire_non_finite_ttl_400_lock_not_bricked(job_api):
 
 async def test_idempotency_claim_non_finite_ttl_400(job_api):
     # inf would make the claim's expiresAt non-finite, which is not
-    # fleet-portable JSON (orjson rewrites it to null): a clean 400 up front.
+    # fleet-portable JSON: a clean 400 up front.
     for bad in ("inf", "nan"):
         r = await job_api.session.post(
             job_api.url("/v1/idempotency/claim"),
@@ -712,15 +736,13 @@ async def test_lock_acquire_permits_over_cap_400(job_api):
 
 
 def test_json_response_is_compact_and_falls_back():
-    # The orjson-accelerated encoder replaces aiohttp's stdlib json.dumps on
-    # every handler: compact separators, and a value the portability gate
-    # rejects degrades to the stdlib rather than 500ing a transient response.
+    # Compact separators, and a value that JSON has no form for degrades to
+    # null rather than 500ing a transient response.
     resp = jobapi._json_response({"a": 1, "b": "x"})
     assert resp.body == b'{"a":1,"b":"x"}'
     assert resp.content_type == "application/json"
-    # a store-read value the fleet-portability gate refuses (non-finite float)
     fallback = jobapi._json_response({"value": float("inf")})
-    assert fallback.body in (b'{"value":Infinity}', b'{"value": Infinity}')
+    assert fallback.body == b'{"value":null}'
     assert jobapi._json_response({}, status=503).status == 503
 
 
@@ -755,6 +777,19 @@ async def test_finish_run_revokes_token(job_api):
     await job_api.api.finish_run("tok")
     r = await job_api.session.get(job_api.url("/v1/run"))
     assert r.status == 401  # token no longer valid
+
+
+async def test_stop_cuts_a_request_in_progress_short(
+    job_api_factory, monkeypatch
+):
+    # the scheduler and the daemon's exit both wait for stop()
+    monkeypatch.setattr(netutil, "SHUTDOWN_TIMEOUT", 0.05)
+    api = (await job_api_factory()).api
+    port = int(api.base_url.rpartition(":")[2])
+    await begin_request(
+        port, "/v1/kv/set", "Authorization: Bearer tok\r\n"
+    )
+    await asyncio.wait_for(api.stop(), 5)
 
 
 # --------------------------------------------------------------------------
@@ -822,6 +857,35 @@ async def test_cron_jobapi_disabled(tmp_path):
     finally:
         if cron.state_backend is not None:
             await cron.state_backend.stop()
+
+
+@pytest.mark.parametrize(
+    "listen, more",
+    [
+        ("http://a..b:9", "    allowNonLoopbackBind: true\n"),
+        ("http://a\\0b:9", "    allowNonLoopbackBind: true\n"),
+        (
+            "https://127.0.0.1:0",
+            '    tls:\n      cert: "a\\0b"\n      key: k\n',
+        ),
+    ],
+)
+async def test_a_value_the_system_refuses_stops_only_the_job_api(
+    tmp_path, caplog, listen, more
+):
+    # The rehydrate follows the job API's start, so a raise would skip it.
+    cron = Cron(None, config_yaml=_ONE_JOB.format(path=tmp_path))
+    await start_state(
+        cron,
+        _state_cfg(
+            'state:\n  path: {}\n  jobApi:\n    listen: "{}"\n{}'.format(
+                tmp_path, listen, more
+            )
+        ),
+    )
+    assert "job API failed to start" in caplog.text
+    assert cron._job_api is None
+    assert cron._state_rehydrated
 
 
 async def test_end_to_end_real_subprocess(tmp_path):
@@ -984,6 +1048,341 @@ async def test_cron_stages_secrets(tmp_path):
             await cron.state_backend.stop()
 
 
+# --------------------------------------------------------------------------
+# An edit of `state:` while jobs run
+# --------------------------------------------------------------------------
+
+_LOCK = {"scope": "global", "name": "m"}
+
+
+def _section(path, state="", job_api="", ttl=5, limit=8):
+    """A `state:` section with a short lock TTL and small size limits."""
+    return _state_cfg(
+        "state:\n  path: {}\n{}  jobApi:\n    lockTtlSeconds: {}\n"
+        "    maxValueBytes: {}\n    maxArtifactBytes: {}\n{}".format(
+            path, state, ttl, limit, limit, job_api
+        )
+    )
+
+
+async def _cron_with_runs(tmp_path, job_api=""):
+    """A started Cron, and the environment of two runs of its job."""
+    cron = Cron(None, config_yaml=_ONE_JOB.format(path=tmp_path))
+    await start_state(cron, _section(tmp_path, job_api=job_api))
+    job = cron.cron_jobs["j"]
+    envs = [(await cron._prepare_job_api_run(job, None))[1] for _ in "ab"]
+    return cron, *envs
+
+
+async def _post(env, path, **body):
+    """Send a running job's request, with the environment it started with."""
+    async with aiohttp.ClientSession(
+        headers=_auth(env["CRONSTABLE_STATE_TOKEN"])
+    ) as s:
+        url = env["CRONSTABLE_STATE_URL"] + path
+        async with s.post(url, json=body) as r:
+            return r.status, await r.json()
+
+
+def _refuse(*args):
+    raise OSError("mount gone")
+
+
+async def _has_access(env):
+    """Whether a running job still reaches the store."""
+    try:
+        status, _ = await _post(env, "/v1/kv/set", key="k", value="x")
+    except aiohttp.ClientError:
+        return False
+    return status == 200  # another listener can have the port by now
+
+
+async def _serves_only_new_runs(cron, env):
+    """Whether the endpoint serves a new run, but not the one of ``env``."""
+    _, new = await cron._prepare_job_api_run(cron.cron_jobs["j"], None)
+    old = {**env, "CRONSTABLE_STATE_URL": new["CRONSTABLE_STATE_URL"]}
+    for token in env["CRONSTABLE_STATE_TOKEN"], "":
+        if await _has_access({**old, "CRONSTABLE_STATE_TOKEN": token}):
+            return False
+    return await _has_access(new)
+
+
+async def _wait_for_lock(env, locks, monkeypatch):
+    """Start a request that waits for the held lock; return its task."""
+    looked = asyncio.Event()
+    lease_name = locks._slot_lease_name
+
+    def noting(*args):
+        looked.set()
+        return lease_name(*args)
+
+    monkeypatch.setattr(locks, "_slot_lease_name", noting)
+    task = asyncio.create_task(
+        _post(env, "/v1/lock/acquire", wait=True, blockSeconds=60, **_LOCK)
+    )
+    await asyncio.wait_for(looked.wait(), 5)
+    return task
+
+
+async def test_an_edit_that_keeps_the_store_spares_running_jobs(
+    tmp_path, monkeypatch
+):
+    cron, a, b = await _cron_with_runs(tmp_path)
+    _, held = await _post(a, "/v1/lock/acquire", **_LOCK)
+    first = cron.state_backend
+    waiting = await _wait_for_lock(b, cron._job_api.locks, monkeypatch)
+    hold = cron._job_api.locks._holds[held["token"]]
+    before = hold.lease.expires_at
+    big = {"key": "k", "value": "x" * 90000}
+    puts = "/v1/kv/set", "/v1/artifact/put?name=big"
+    assert [(await _post(a, put, **big))[0] for put in puts] == [413, 413]
+    await start_state(
+        cron,
+        _section(tmp_path, "  maxRunsPerJob: 200\n", ttl=6, limit=100000),
+    )
+    assert cron.state_backend is not first
+    # the new backend renews the lease and serves the waiting job
+    monkeypatch.setattr(first, "renew_lease", None)
+    monkeypatch.setattr(first, "acquire_lease", None)
+    await _wait_until(lambda: hold.lease.expires_at > before, tries=1000)
+    assert not waiting.done()
+    # the new limit and lock TTL apply to the running jobs
+    assert [(await _post(a, put, **big))[0] for put in puts] == [200, 200]
+    _, other = await _post(a, "/v1/lock/acquire", name="other")
+    assert other["ttl"] == 6
+    await _post(a, "/v1/lock/release", token=held["token"])
+    _, got = await waiting
+    assert got["acquired"] is True
+
+
+async def test_a_run_that_ends_during_an_edit_is_recorded(
+    tmp_path, monkeypatch
+):
+    cron, _a, _b = await _cron_with_runs(tmp_path)
+    for cls in (JobStateAPI, FilesystemStateBackend):
+
+        async def start(self, start=cls.start):
+            # a run ends while the listener or the new backend starts
+            now = datetime.datetime.now(datetime.UTC)
+            output = JobOutputStream()
+            cron._record_run(
+                "j", JobRunInfo("success", 0, now, now, None, output)
+            )
+            await start(self)
+
+        monkeypatch.setattr(cls, "start", start)
+    edit = "    listen: 127.0.0.1:{}\n".format(_free_port())
+    await start_state(cron, _section(tmp_path, job_api=edit))
+    await _drain_state_writes(cron)
+    assert len(await cron.state_backend.list_records("runs/j")) == 2
+
+
+@pytest.mark.parametrize("edit", ["enabled: false", "listen: 127.0.0.1:{}"])
+@pytest.mark.parametrize("down", [False, True])
+async def test_a_job_that_loses_its_address_keeps_its_lock(
+    tmp_path, monkeypatch, edit, down
+):
+    listen = "    listen: 127.0.0.1:{}\n".format(_free_port())
+    cron, a, b = await _cron_with_runs(tmp_path, listen)
+    await _post(a, "/v1/lock/acquire", **_LOCK)
+    waiting = await _wait_for_lock(b, cron._job_api.locks, monkeypatch)
+    edit = "    {}\n".format(edit.format(_free_port()))
+    if "enabled" in edit:
+        edit += listen
+
+    def refuse(*args):
+        # the edit applies to the endpoint without waiting for the store
+        assert cron._job_api.base_url != a["CRONSTABLE_STATE_URL"]
+        _refuse()
+
+    with monkeypatch.context() as patch:
+        if down:
+            patch.setattr(cronstable.cron, "make_state_backend", refuse)
+        await start_state(cron, _section(tmp_path, job_api=edit))
+    assert not await _has_access(a)
+    api = cron._job_api
+    assert api.base_url != a["CRONSTABLE_STATE_URL"]
+    token = b["CRONSTABLE_STATE_TOKEN"]
+    assert not (await api.locks.acquire(token, "global", "m"))["acquired"]
+    # only the end of its run releases it, for the request that still waits
+    await api.finish_run(a["CRONSTABLE_STATE_TOKEN"])
+    _, got = await waiting
+    assert got["acquired"] is True
+    # another edit brings the address back for new runs only: the old tokens
+    # went on being sent there while anybody could take it
+    await start_state(cron, _section(tmp_path, job_api=listen))
+    assert await _serves_only_new_runs(cron, b)
+
+
+@pytest.mark.parametrize("taken", [False, True])
+async def test_a_rebind_that_loses_the_address_ends_the_tokens(
+    tmp_path, monkeypatch, taken
+):
+    # `listen` names no port, or another process takes it in between
+    listen = "    listen: 127.0.0.1:{}\n".format(_free_port() if taken else 0)
+    cron, a, _b = await _cron_with_runs(tmp_path, listen)
+    section = _section(tmp_path, job_api=listen)
+    with monkeypatch.context() as patch:
+        if taken:
+            patch.setattr(web.TCPSite, "start", _refuse)
+        while cron._job_api.base_url == a["CRONSTABLE_STATE_URL"]:
+            # again if the kernel gives back the same port
+            await cron._start_job_api(section, rebind=True)
+        assert (cron._job_api.base_url is None) is taken
+    await cron._start_job_api(section)  # as the next edit does
+    assert await _serves_only_new_runs(cron, a)
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize(
+    "path, body",
+    [("artifact/put?name=n", b"x"), ("lock/acquire", b'{"name": "n"}')],
+)
+async def test_a_slow_request_outlives_the_listener_but_not_a_move(
+    tmp_path, moved, path, body
+):
+    cron, a, _b = await _cron_with_runs(tmp_path)
+
+    async def slowly():
+        edit = "    listen: 127.0.0.1:{}\n".format(_free_port())
+        store = tmp_path / "moved" if moved else tmp_path
+        await start_state(cron, _section(store, job_api=edit))
+        await asyncio.sleep(0.4)  # longer than the web server's clients get
+        yield body
+
+    async with aiohttp.ClientSession(
+        headers=_auth(a["CRONSTABLE_STATE_TOKEN"]),
+        timeout=aiohttp.ClientTimeout(total=10),
+    ) as s:
+        url = a["CRONSTABLE_STATE_URL"] + "/v1/" + path
+        # with expect100, the body starts once the server waits for it
+        async with s.post(url, data=slowly(), expect100=True) as r:
+            assert r.status == (503 if moved else 200)
+            # it didn't even try the new store
+            assert ("backend is unavailable" in await r.text()) is moved
+
+
+@pytest.mark.parametrize("removed", [False, True])
+@pytest.mark.parametrize("down", [False, True])
+async def test_a_store_that_moves_ends_the_access_of_running_jobs(
+    tmp_path, monkeypatch, removed, down
+):
+    cron, a, _b = await _cron_with_runs(tmp_path)
+    await _post(a, "/v1/lock/acquire", **_LOCK)
+    first = cron.state_backend
+    if down:
+        # an edit whose backend can't start leaves the jobs their access
+        with monkeypatch.context() as patch:
+            patch.setattr(cronstable.cron, "make_state_backend", _refuse)
+            await start_state(
+                cron, _section(tmp_path, "  maxRunsPerJob: 200\n")
+            )
+        assert cron.state_backend is None
+        assert await _has_access(a)
+    api = cron._job_api
+    begun, end = asyncio.Event(), asyncio.Event()
+    mutate = first.mutate_document
+
+    async def slow(*args):
+        begun.set()
+        await end.wait()
+        return await mutate(*args)
+
+    monkeypatch.setattr(first, "mutate_document", slow)
+    request = asyncio.create_task(_post(a, "/v1/kv/set", key="k", value="x"))
+    await asyncio.wait_for(begun.wait(), 5)
+    await start_state(cron, None if removed else _section(tmp_path / "moved"))
+    # the request that the store is still carrying out gets its answer
+    end.set()
+    assert (await request)[0] == 200
+    assert not await _has_access(a)
+    assert api.locks._holds == {}
+    # the lock isn't released in the old store, but lapses there
+    assert await first.read_lease("lock/global/m#0") is not None
+
+
+async def test_a_stop_saves_what_an_edit_left(tmp_path, monkeypatch):
+    # An edit's backend couldn't start. The previous one takes the record of a
+    # job that ends during the stop and, at the second try, that of a pause.
+    # The locks and leases end.
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        _ONE_JOB.format(path=tmp_path / "state").replace(
+            "* * * * *", "0 0 29 2 *"
+        )
+    )
+    cron = Cron(str(path))
+    task = asyncio.create_task(cron.run())
+    try:
+        await _wait_until(lambda: cron._job_api is not None, tries=1000)
+        job = cron.cron_jobs["j"]
+        _, env = await cron._prepare_job_api_run(job, None)
+        await _post(env, "/v1/lock/acquire", **_LOCK)
+        renewer = asyncio.create_task(asyncio.sleep(3600))
+        monkeypatch.setattr(cronstable.cron, "make_state_backend", _refuse)
+        backend, cron.state_backend = cron.state_backend, None
+        await cron.pause_job_by_name("j")
+        lease = await backend.acquire_lease("dagadvance/d/r", "h", 60)
+        cron._dag._owned["d", "r"] = lease
+        cron._dag._renewers["d", "r"] = renewer
+        lifted = asyncio.Event()
+        monkeypatch.setattr(backend, "lift_rate_limit", lifted.set)
+        append, refusals = backend.append_record, [OSError("read-only")]
+
+        async def refuse_a_pause(stream, *args, **kwargs):
+            if stream == "paused/j" and refusals:
+                raise refusals.pop()
+            return await append(stream, *args, **kwargs)
+
+        monkeypatch.setattr(backend, "append_record", refuse_a_pause)
+
+        async def drain(drain=cron._drain_completions):
+            await _wait_until(lambda: "j" in cron._pause_pending_writes)
+            now = datetime.datetime.now(datetime.UTC)
+            cron._record_run(
+                "j",
+                JobRunInfo("success", 0, now, now, None, JobOutputStream()),
+            )
+            await drain()
+
+        monkeypatch.setattr(cron, "_drain_completions", drain)
+    finally:
+        cron.signal_shutdown()
+        await asyncio.wait_for(task, 30)
+    # maxOpsPerSecond doesn't hold up the last commands of the jobs
+    assert lifted.is_set()
+    assert cron._job_api is None
+    for stream in ("runs/j", "paused/j"):
+        assert len(await backend.list_records(stream)) == 1
+    for name in ("lock/global/m#0", "dagadvance/d/r"):
+        assert await backend.read_lease(name) is None
+    assert renewer.cancelled()
+
+
+@pytest.mark.parametrize("peer", [False, True])
+async def test_stop_ends_a_wait_for_a_lock(job_api, monkeypatch, peer):
+    # another run holds the lock, or another node, which keeps it
+    api = job_api.api
+    if peer:
+        await job_api.backend.acquire_lease("lock/global/m#0", "peer", 60)
+    else:
+        api.register_run(_ctx(token="a"))
+        assert (await api.locks.acquire("a", "global", "m"))["acquired"]
+    env = run_environment(job_api.ctx, api.base_url)
+    waiting = await _wait_for_lock(env, api.locks, monkeypatch)
+    release = job_api.backend.release_lease
+
+    async def slow(lease):
+        await release(lease)
+        await asyncio.sleep(0.7)  # the waiting job looks again meanwhile
+
+    monkeypatch.setattr(job_api.backend, "release_lease", slow)
+    await api.stop()
+    # an answer, not a cut connection, and no lock for a run that has ended
+    assert (await waiting)[0] == 503
+    assert api.locks._holds == {}
+
+
 # ===========================================================================
 # Degraded paths: a vanished backend, probe/renewal timeouts, lease
 # takeover, junk request bodies, and the auth/bind parsers.
@@ -995,16 +1394,32 @@ def _lease(name="lock/s/l#0", holder="h#x", fence=1):
 
 
 class _ScriptedBackend:
-    """A lease backend whose renew outcomes are scripted per call."""
+    """A lease backend whose renew and read outcomes are scripted per call.
 
-    def __init__(self, renew_outcomes=()):
+    The read outcome "ours" is the lease of the last acquire. After the
+    scripted reads, a peer holds the lease, and after the scripted renewals,
+    the store no longer answers one.
+    """
+
+    def __init__(self, renew_outcomes=(), reads=(), expires_at=9e18):
         self.renews = list(renew_outcomes)
+        self.reads = list(reads)
+        self.expires_at = expires_at
         self.released = []
 
     async def acquire_lease(self, name, holder, ttl):
-        return Lease(name, holder, 1, 9e18)
+        self.lease = Lease(name, holder, 1, self.expires_at)
+        return self.lease
+
+    async def read_lease(self, name):
+        outcome = self.reads.pop(0) if self.reads else _lease(holder="peer")
+        if isinstance(outcome, Exception):
+            raise outcome
+        return self.lease if outcome == "ours" else outcome
 
     async def renew_lease(self, lease, ttl):
+        if not self.renews:
+            await asyncio.Event().wait()
         outcome = self.renews.pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -1069,14 +1484,57 @@ async def test_blocking_acquire_retries_until_deadline(monkeypatch):
     result = await mgr.acquire("run", "s", "l", wait=True, block_seconds=0.05)
     assert result == {"acquired": False}
     assert backend.attempts > 1  # it kept retrying between sleeps
+    # the end of the run ends the wait
+    mgr = _manager(backend, live=False)
+    with pytest.raises(JobStateError, match="lost its access"):
+        await mgr.acquire("run", "s", "l", wait=True, block_seconds=1)
 
 
 async def test_acquire_after_run_ended_hands_lease_back():
     backend = _ScriptedBackend()
     mgr = _manager(backend, live=False)
-    result = await mgr.acquire("run", "s", "l")
-    assert result == {"acquired": False, "runEnded": True}
+    with pytest.raises(JobStateError, match="lost its access") as ended:
+        await mgr.acquire("run", "s", "l")
+    assert ended.value.status == 503
     assert backend.released  # the just-won lease went straight back
+
+
+@pytest.mark.parametrize("fences", [(1, 2, 3), (2, 1, 3)])
+async def test_a_run_in_a_lock_gets_the_newer_of_two_leases(fences):
+    # Two runs ask at once, and one lease has lapsed before the store grants
+    # the other. The answers can come in either order.
+    leases, asked = [], []
+
+    class _Slow(_ScriptedBackend):
+        async def acquire_lease(self, name, holder, ttl):
+            lease = Lease(name, holder, fences[len(leases)], 9e18)
+            leases.append(lease)
+            if len(leases) == 1:
+                await _wait_until(lambda: len(leases) == 2)
+            elif len(leases) == 2:
+                await _wait_until(lambda: mgr._holds)
+                for hold in mgr._holds.values():
+                    hold.lost = True
+            return lease
+
+    mgr = _manager(_Slow())
+    mgr._ttl = 0.5  # shorter pauses
+    mgr._is_run_live = lambda run: asked.append(run) or True
+    first, second = (
+        asyncio.ensure_future(
+            mgr.acquire(run, "s", "l", wait=True, block_seconds=60)
+        )
+        for run in ("run", "other")
+    )
+    token = (await first)["token"]
+    hold = mgr._holds[token]
+    await _wait_until(lambda: "other" in asked)  # it goes on waiting
+    assert hold.lease is leases[fences.index(2)]
+    assert hold.lost is (fences[0] == 2)
+    assert await mgr.release("run", token) is True
+    assert (await second)["acquired"] is True
+    # The release of the first run can still be on its way.
+    assert leases[2].holder != leases[1].holder
 
 
 async def test_safe_release_swallows_backend_errors():
@@ -1138,8 +1596,8 @@ async def test_finish_run_without_token_is_noop(job_api):
 # ---------------------------------------------------------------------------
 
 
-async def _acquired(mgr):
-    got = await mgr.acquire("run", "s", "l")
+async def _acquired(mgr, ttl=None):
+    got = await mgr.acquire("run", "s", "l", ttl=ttl)
     assert got["acquired"] is True
     return got["token"]
 
@@ -1151,26 +1609,72 @@ async def test_renew_updates_then_flags_takeover(monkeypatch):
     _instant_sleep(monkeypatch)
     token = await _acquired(mgr)
     hold = mgr._holds[token]
-    await asyncio.wait_for(hold.renewer, 5)
+    await _wait_until(lambda: hold.lost)
     # first tick adopted the renewed lease, second saw the takeover
     assert hold.lease is fresh
-    assert hold.lost is True
     # a lost hold is not released back (a peer holds it now)
     assert await mgr.release("run", token) is True
     assert backend.released == []
 
 
 async def test_renew_retries_through_transient_errors(monkeypatch):
+    # The store refuses three times before a peer has the lease: a write
+    # failed, so the lease is still ours, and two reads found nothing out.
     backend = _ScriptedBackend(
-        renew_outcomes=[TimeoutError(), RuntimeError("blip"), None]
+        renew_outcomes=[TimeoutError(), RuntimeError("blip")] + [None] * 4,
+        reads=["ours", None, OSError()],
+        expires_at=time.time() + 15,
+    )
+    mgr = _manager(backend)
+    delays = _instant_sleep(monkeypatch)
+    _slow_first_renewal(monkeypatch)
+    token = await _acquired(mgr, ttl=30)
+    hold = mgr._holds[token]
+    await _wait_until(lambda: hold.lost)
+    assert backend.renews == []  # all outcomes were consumed
+    # It tried again before the lease expired, but a slow try slowed it down.
+    waits = [delay for delay in delays if delay >= 1]
+    assert max(waits[0], waits[2]) <= 7.5 < waits[1] == 10
+
+
+async def test_renew_goes_on_after_the_lease_lapsed(monkeypatch, caplog):
+    # The lease expired and can't be read. It is still ours, or a peer had
+    # it and has released it.
+    fresh = _lease()
+    backend = _ScriptedBackend(
+        [None, None, fresh], reads=[None, None], expires_at=1.0
     )
     mgr = _manager(backend)
     _instant_sleep(monkeypatch)
-    token = await _acquired(mgr)
-    hold = mgr._holds[token]
-    await asyncio.wait_for(hold.renewer, 5)
-    assert backend.renews == []  # all three outcomes were consumed
-    assert hold.lost is True
+    hold = mgr._holds[await _acquired(mgr)]
+    await _wait_until(lambda: hold.lease is fresh)
+    assert caplog.text.count("lapsed, so another job may have it") == 1
+    assert hold.lost is False
+
+
+@pytest.mark.parametrize("outcome", [_lease(), None])
+async def test_a_late_answer_leaves_a_newer_lease_alone(monkeypatch, outcome):
+    # The hold gets the lease of another run while the store renews its own
+    # or, after a refusal, reads it.
+    newer, renewed = _lease(fence=2), []
+
+    class _Slow(_ScriptedBackend):
+        async def renew_lease(self, lease, ttl):
+            renewed.append(lease)
+            if outcome is not None:
+                hold.lease = newer
+            return await super().renew_lease(lease, ttl)
+
+        async def read_lease(self, name):
+            hold.lease = newer
+            return await super().read_lease(name)
+
+    mgr = _manager(_Slow([outcome], reads=["ours"]))
+    _instant_sleep(monkeypatch)
+    hold = mgr._holds[await _acquired(mgr)]
+    await _wait_until(lambda: len(renewed) == 2)
+    assert renewed[1] is newer
+    assert hold.lost is False
 
 
 async def test_renew_stops_when_hold_vanishes(monkeypatch):

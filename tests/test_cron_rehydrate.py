@@ -185,7 +185,7 @@ async def test_rehydrate_reconcile_inflight_error_continues(tmp_path):
 
 async def test_rehydrate_reconcile_inflight_cancelled_propagates(tmp_path):
     cron = await _rehydrate_state_cron(tmp_path)
-    cron.state_backend.list_records = _raise_cancelled5
+    cron.state_backend.newest_record_with = _raise_cancelled5
     with pytest.raises(asyncio.CancelledError):
         await cron._reconcile_inflight()
 
@@ -222,7 +222,7 @@ async def test_rehydrate_reconcile_inflight_reads_jobs_concurrently(tmp_path):
     opened = asyncio.Event()
     release = asyncio.Event()
 
-    async def _list(stream, **kw):
+    async def _newest(stream, field, value, *, strict):
         state["in_flight"] += 1
         state["high"] = max(state["high"], state["in_flight"])
         if state["high"] >= need:
@@ -238,9 +238,9 @@ async def test_rehydrate_reconcile_inflight_reads_jobs_concurrently(tmp_path):
             await release.wait()
         finally:
             state["in_flight"] -= 1
-        return []
+        return None
 
-    cron.state_backend.list_records = _list
+    cron.state_backend.newest_record_with = _newest
     pass_ = asyncio.ensure_future(cron._reconcile_inflight())
     try:
         # a sequential implementation never gets a second read in flight, so
@@ -1243,16 +1243,20 @@ async def _seed_two_overlapping_successes(cron):
     cron._record_run("j", _mem_run5("success", 4))
 
 
+@pytest.mark.parametrize("ran_since", [False, True])
 async def test_rehydrate_local_crash_outranks_the_runs_that_outlived_it(
-    tmp_path,
+    tmp_path, ran_since
 ):
     # THIS host's own interrupted run is the newest thing that happened here,
     # whatever finished around it.  The synthetic row is keyed on the run's
     # START, so folding it against the overlapping instances that finished
     # after that instant would report `success` for a job that just died, on
     # GET /jobs, the dashboard tile, every cronstable_job_last_run_* gauge
-    # and the /jobs/{name}/logs replay target.
+    # and the /jobs/{name}/logs replay target.  A run of this daemon is
+    # newer: its store can have been unreadable at the start.
     cron = await _rehydrate_state_cron(tmp_path)
+    if ran_since:
+        cron._sla_last_start["j"] = datetime.datetime.now(datetime.UTC)
     await _seed_two_overlapping_successes(cron)
     cron._reconcile_open_record(
         "j",
@@ -1263,7 +1267,9 @@ async def test_rehydrate_local_crash_outranks_the_runs_that_outlived_it(
         },
         "reconciled-crash",
     )
-    assert cron.last_run["j"].outcome == "unknown"
+    assert cron.last_run["j"].outcome == (
+        "success" if ran_since else "unknown"
+    )
     # the watermark is a separate question and stays monotonic: a run that
     # started before the newest completion must not rewind the retry
     # ladder's supersede reference.
@@ -1412,13 +1418,14 @@ async def test_rehydrate_rehydrate_retries_durable_lookup_cancelled(tmp_path):
 
 
 async def test_rehydrate_rehydrate_retries_reboot_marker_error(tmp_path):
-    # an @reboot pending whose boot-marker probe errors reads as not-covered:
-    # the stale ladder is settled (superseded-by-reboot), never re-armed.
+    # an @reboot pending whose boot-marker probe errors is re-armed: settling
+    # it would lose the retry of a boot run that the marker covers.
     cron = await _rehydrate_state_cron(tmp_path, _REBOOT_RETRY_REHYDRATE)
     await _rehydrate_seed_pending_retry(cron, attempt=1)
     cron._reboot_marker_covers = _raise_oserror5
     await cron._rehydrate_retries()
-    assert "j" not in cron.retry_state
+    assert cron.retry_state["j"].count == 1
+    await cron.cancel_job_retries("j")
 
 
 async def test_rehydrate_rehydrate_retries_reboot_marker_cancelled(tmp_path):

@@ -63,7 +63,7 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          python -m pip install packaging
+          python -m pip install --only-binary :all: --require-hashes -c ../requirements/ci/ci.txt packaging
           python ../.github/scripts/release_inputs.py
           cp release-inputs/resolved.json release-inputs/third-party/resolved.json
           mkdir -p release-inputs/refresh-tools
@@ -205,8 +205,10 @@ jobs:
           tar -cf image.tar -C layout .
           sha256sum image.tar > image.sha256
           . .github/scripts/retry.sh
-          retry 5 sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          retry 5 sudo apt-get -o Acquire::Retries=5 install -y skopeo
+          command -v skopeo >/dev/null || {
+            retry 5 sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
+            retry 5 sudo apt-get -o Acquire::Retries=5 install -y skopeo
+          }
           skopeo copy --all --preserve-digests oci-archive:image.tar:release oci:verified:release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -290,8 +292,10 @@ jobs:
         run: |
           set -euo pipefail
           . .github/scripts/retry.sh
-          retry 5 sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-          retry 5 sudo apt-get -o Acquire::Retries=5 install -y skopeo
+          command -v skopeo >/dev/null || {
+            retry 5 sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
+            retry 5 sudo apt-get -o Acquire::Retries=5 install -y skopeo
+          }
           python3 .github/scripts/docker_refresh.py tags > tags.txt
           images=("ghcr.io/${REPO,,}")
           if [ -n "$DOCKERHUB_USERNAME" ]; then

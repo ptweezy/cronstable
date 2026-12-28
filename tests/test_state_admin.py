@@ -106,18 +106,111 @@ def test_rate_limit_wiring(tmp_path):
     limited = _backend(tmp_path, maxOpsPerSecond=25)
     assert limited._rate_limit is not None
     assert limited._rate_limit.rate == 25.0
+    replaced = _backend(tmp_path)
+    replaced.share_rate_limit(limited)
+    assert replaced._rate_limit is limited._rate_limit
+
+
+async def test_leases_bypass_the_rate_limit(tmp_path):
+    # a renewal that waits behind other operations could lose its lease
+    backend = _backend(tmp_path, maxOpsPerSecond=1)
+    await backend.start()
+    backend._rate_limit = _TokenBucket(1e-9)
+    backend._rate_limit._tokens = 0.0
+    async with asyncio.timeout(5):
+        lease = await backend.acquire_lease("slot", "n1", ttl=60.0)
+        assert await backend.renew_lease(lease, ttl=60.0)
+        await backend.release_lease(lease)
 
 
 async def test_throttle_stats_counted(tmp_path):
     backend = _backend(tmp_path, maxOpsPerSecond=200)
     await backend.start()
-    # force the empty-bucket state (no refill credit): the next op waits
-    backend._rate_limit._tokens = 0.0
-    backend._rate_limit._last = None
-    await backend.list_records("runs/j")
+    for op in (
+        backend.list_records("runs/j"),
+        backend.append_record("runs/j", {"n": 1}),
+    ):
+        # force the empty-bucket state (no refill credit): the next op waits
+        backend._rate_limit._tokens = 0.0
+        backend._rate_limit._last = None
+        await op
     stats = backend.stats()
-    assert stats["throttle"]["count"] == 1
+    assert stats["throttle"]["count"] == 2
     assert stats["throttle"]["wait_seconds"] > 0.0
+
+
+async def test_a_yielding_operation_lets_three_others_go_first(monkeypatch):
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr("asyncio.sleep", lambda _delay: real_sleep(0))
+    bucket = _TokenBucket(1e-9)  # the test hands out the tokens
+    bucket._tokens = 0.0
+    order = []
+
+    async def operation(name, **kwargs):
+        await bucket.throttle(**kwargs)
+        order.append(name)
+
+    tasks = [
+        asyncio.create_task(operation("retry", yields=True)) for _ in range(3)
+    ]
+    tasks += [asyncio.create_task(operation("run")) for _ in range(5)]
+    for count in range(1, 9):
+        await real_sleep(0)
+        assert len(order) == count - 1
+        bucket._tokens = 1.0
+        while len(order) < count:
+            await real_sleep(0)
+    # the fourth token goes to one that has waited for three others
+    assert order == ["run"] * 3 + ["retry"] + ["run"] * 2 + ["retry"] * 2
+    await asyncio.gather(*tasks)
+
+
+@pytest.mark.parametrize("passed", [0, 9])
+async def test_a_yielding_operation_gets_its_turn_at_a_busy_limit(passed):
+    bucket = _TokenBucket(200)
+    bucket.burst = 4.0  # more could go at once after a stall
+    bucket._tokens = 0.0
+    bucket._passed = passed  # while none waited that yields
+    order = []
+
+    async def operation(yields):
+        await bucket.throttle(yields)
+        order.append(yields)
+
+    await asyncio.gather(*(operation(count == 39) for count in range(40)))
+    # Each tick of the clock of Windows lets three operations go.
+    assert order.index(True) < 20
+
+
+@pytest.mark.parametrize("yields", [False, True])
+async def test_a_cancelled_operation_holds_no_other_back(yields):
+    bucket = _TokenBucket(1e-9)
+    bucket._tokens = 0.0
+    bucket._passed = 3 * yields  # it's the turn of one that yields
+    task = asyncio.create_task(bucket.throttle(yields))
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    bucket._tokens = 1.0
+    async with asyncio.timeout(5):
+        assert await bucket.throttle(not yields) == 0.0
+
+
+async def test_records_of_retries_and_runs_in_progress_yield(tmp_path):
+    backend = _backend(tmp_path, maxOpsPerSecond=200)
+    await backend.start()
+    yielded = []
+
+    async def throttle(yields=False):
+        yielded.append(yields)
+        return 0.0
+
+    backend._rate_limit.throttle = throttle
+    for stream in ("retries/j", "inflight/j", "runs/j"):
+        await backend.append_record(stream, {"n": 1})
+    assert yielded == [True, True, False]
+    await backend.list_records("retries/j")  # a start waits for this one
+    assert yielded[3:] == [False]
 
 
 # --- store version stamp ----------------------------------------------------

@@ -2346,7 +2346,7 @@ components:
         pushToken:
           type: string
           description: Redacted to its trailing characters.
-        createdAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time, nullable: true }
         createdBy: { type: string, nullable: true }
       required: [id, name, platform, publicKey]
       additionalProperties: true
@@ -4164,7 +4164,9 @@ components:
           additionalProperties: true
         throttle:
           type: object
-          description: Operations that `maxOpsPerSecond` delayed. Lease operations bypass it.
+          description: >-
+            Operations that `maxOpsPerSecond` delayed. Operations on leases and
+            on the boot markers of `@reboot` jobs bypass it.
           properties:
             count: { type: integer }
             wait_seconds:

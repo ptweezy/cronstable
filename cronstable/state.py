@@ -100,6 +100,16 @@ RECORD_MIGRATIONS: dict[
 # version stamp and the manifest anchor stream itself.
 PROTECTED_STREAMS = frozenset({"meta", "manifests"})
 
+# @reboot dedupe markers (host + boot + job digest); a redefined job or
+# unreadable marker re-runs (at-least-once).
+REBOOT_STREAM_PREFIX = "reboot/"
+# Durable retry-ladder stream, newest record wins: "pending" (ABSOLUTE
+# notBefore + config digest) re-arms at boot, "settled" resolves it.
+RETRY_STREAM_PREFIX = "retries/"
+# In-flight run stream, newest wins: "open" at first live instance, "closed"
+# at last; a crash leaves "open" so takeover surfaces the interrupted run.
+INFLIGHT_STREAM_PREFIX = "inflight/"
+
 # Age (seconds) past which an orphaned write-temp file is swept by GC; no
 # legitimate in-flight write lives near this long, so older is crash debris.
 TMP_MAX_AGE = 86400.0
@@ -758,6 +768,27 @@ class Lease:
         }
 
 
+class RenewalPace:
+    """The waits of a holder between its tries to renew a lease.
+
+    A third of the TTL leaves headroom for renew latency. The expiry comes
+    near only after failed tries. The next one then comes sooner, because
+    another node can take the lease once it has expired. But a wait is at
+    least as long as the last try took, up to a third of the TTL, so that the
+    tries don't overload a slow store.
+    """
+
+    def __init__(self) -> None:
+        self._began = time.monotonic()
+
+    async def wait(self, lease: Lease, ttl: float) -> None:
+        """Sleep until the next try."""
+        took = time.monotonic() - self._began
+        soon = max(took, abs(lease.expires_at - _now()) / 2)
+        await asyncio.sleep(max(1.0, min(ttl / 3, soon)))
+        self._began = time.monotonic()
+
+
 class _TokenBucket:
     """Async token bucket bounding store operations per second.
 
@@ -772,28 +803,48 @@ class _TokenBucket:
         self.burst = max(1.0, rate)
         self._tokens = self.burst
         self._last: float | None = None
+        self._waiting = [0, 0]  # operations that don't yield, and that do
+        self._passed = 0  # how many went since one that yields
 
-    async def throttle(self) -> float:
+    async def throttle(self, yields: bool = False) -> float:
         """Take one token, sleeping until one is available.
+
+        An operation that ``yields`` lets the others go first, but only three
+        in a row, so that it doesn't wait forever.
 
         Returns the seconds slept (0.0 when a token was free), so the caller
         can account throttling separately from store latency.
         """
         loop = asyncio.get_running_loop()
         waited = 0.0
-        while True:
-            now = loop.time()
-            if self._last is not None:
-                self._tokens = min(
-                    self.burst, self._tokens + (now - self._last) * self.rate
-                )
-            self._last = now
-            if self._tokens >= 1.0:
-                self._tokens -= 1.0
-                return waited
-            need = (1.0 - self._tokens) / self.rate
-            waited += need
-            await asyncio.sleep(need)
+        self._waiting[yields] += 1
+        try:
+            while True:
+                now = loop.time()
+                if self._last is not None:
+                    self._tokens = min(
+                        self.burst,
+                        self._tokens + (now - self._last) * self.rate,
+                    )
+                self._last = now
+                # After three others, it's the turn of one that yields.
+                left = max(0, 3 - self._passed)
+                needed = 1.0
+                if yields and left:
+                    needed += self._waiting[False]
+                elif not yields and not left:
+                    needed += min(1, self._waiting[True])
+                if self._tokens >= needed:
+                    self._tokens -= 1.0
+                    self._passed = 0 if yields else self._passed + 1
+                    return waited
+                # at most a second, because the limit can end (lift_rate_limit)
+                need = min(needed - self._tokens, left + 1.0) / self.rate
+                need = min(1.0, need)
+                waited += need
+                await asyncio.sleep(need)
+        finally:
+            self._waiting[yields] -= 1
 
 
 class StateBackend(abc.ABC):
@@ -819,6 +870,19 @@ class StateBackend(abc.ABC):
     @abc.abstractmethod
     async def stop(self) -> None:
         """Release any resources (best-effort; the store itself persists)."""
+
+    def lift_rate_limit(self) -> None:
+        """End ``maxOpsPerSecond``, for the last operations before the exit."""
+        return None
+
+    def share_rate_limit(self, backend: "StateBackend") -> None:
+        """Use ``maxOpsPerSecond`` of ``backend``, which replaces this one."""
+        return None
+
+    def is_busy(self, op: str, stream: str) -> bool:
+        """Whether an ``op`` ("append" or "list") on ``stream`` goes on, maybe
+        one that hangs and whose caller has given up."""
+        return False
 
     # --- durable immutable records ---------------------------------------
 
@@ -1120,7 +1184,10 @@ class StateBackend(abc.ABC):
 
     @abc.abstractmethod
     async def renew_lease(self, lease: Lease, ttl: float) -> Lease | None:
-        """Extend a still-held lease; ``None`` if it was taken over."""
+        """Extend a still-held lease, else ``None``.
+
+        ``None`` also stands for a store that couldn't read or write it.
+        """
 
     @abc.abstractmethod
     async def release_lease(self, lease: Lease) -> None:
@@ -1345,9 +1412,10 @@ class FilesystemStateBackend(StateBackend):
         # so bulk traffic can never starve a lease renew below its TTL.
         self._call_slots: asyncio.Semaphore | None = None
         self._lease_slots: asyncio.Semaphore | None = None
-        # Optional request-rate control (state.maxOpsPerSecond): every op
-        # takes a token before its worker thread is spawned, so a billing-
-        # sensitive mount sees a bounded request rate. 0/absent -> off.
+        # Optional request-rate control (state.maxOpsPerSecond): an op takes
+        # a token before its worker thread is spawned (_call names the
+        # exceptions), so a billing-sensitive mount sees a bounded request
+        # rate. 0/absent -> off.
         rate = float(config.get("maxOpsPerSecond") or 0)
         self._rate_limit = _TokenBucket(rate) if rate > 0 else None
         # Self-observability accumulators (see stats()).  Updated from the
@@ -1369,6 +1437,9 @@ class FilesystemStateBackend(StateBackend):
         self._inflight_lease = 0
         self._inflight_peak_bulk = 0
         self._inflight_peak_lease = 0
+        # Each append and read that has a worker thread, as its operation and
+        # its stream (see is_busy).
+        self._busy: list[tuple[str, str]] = []
         # Per-stream countdown gating the prune an append can carry (see
         # append_record's ``prune_keep``).  Written from worker threads,
         # hence the lock.  Keyed by the stream's on-disk TOKEN, not its
@@ -1507,13 +1578,28 @@ class FilesystemStateBackend(StateBackend):
         """
         loop = asyncio.get_running_loop()
         is_lease = op.startswith("lease-")
-        if self._rate_limit is not None and not is_lease:
+        stream = args[0] if args and op in ("append", "list") else ""
+        if (
+            self._rate_limit is not None
+            and not is_lease
+            and not stream.startswith(REBOOT_STREAM_PREFIX)
+        ):
             # take the rate token before a worker slot, so a throttled op
             # queues as a cheap pending coroutine, not a held thread slot.
             # Lease operations bypass the bucket: a renew queued behind a
             # bulk burst could overshoot its TTL, expiring a live holder's
-            # lease and double-running the job it exists to fence.
-            waited = await self._rate_limit.throttle()
+            # lease and double-running the job it exists to fence. So do
+            # boot markers: a start that waits too long for one can run
+            # finished @reboot jobs again. The records of retries and of runs
+            # in progress let others go first: a start writes several for each
+            # supervised process, and what waits too long is dropped, such as
+            # a run record or a pooled run.
+            waited = await self._rate_limit.throttle(
+                yields=op == "append"
+                and stream.startswith(
+                    (RETRY_STREAM_PREFIX, INFLIGHT_STREAM_PREFIX)
+                )
+            )
             if waited > 0.0:
                 with self._stats_lock:
                     self._throttled_ops += 1
@@ -1537,11 +1623,18 @@ class FilesystemStateBackend(StateBackend):
         # hung-store case the cap exists for.
         await slots.acquire()
         self._enter_inflight(is_lease)
+        if stream:
+            self._busy.append((op, stream))
         future: asyncio.Future = loop.create_future()
 
-        def _resolve(result: Any, exc: BaseException | None) -> None:
+        def _free() -> None:
             slots.release()
             self._exit_inflight(is_lease)
+            if stream:
+                self._busy.remove((op, stream))
+
+        def _resolve(result: Any, exc: BaseException | None) -> None:
+            _free()
             if future.cancelled():
                 return  # the awaiter timed out / went away: nobody to tell
             if exc is not None:
@@ -1580,8 +1673,7 @@ class FilesystemStateBackend(StateBackend):
         try:
             _take_state_worker().submit(_runner)
         except BaseException:
-            slots.release()  # the op never ran; nobody else will free it
-            self._exit_inflight(is_lease)
+            _free()  # the op never ran; nobody else will free it
             raise
         return cast(_T, await future)
 
@@ -1728,6 +1820,18 @@ class FilesystemStateBackend(StateBackend):
         # Nothing to tear down: no background tasks, no long-lived open
         # handles.  Present for symmetry with the ABC.
         return None
+
+    def lift_rate_limit(self) -> None:
+        if self._rate_limit is not None:
+            self._rate_limit.rate = self._rate_limit.burst = 1e9
+
+    def share_rate_limit(self, backend: StateBackend) -> None:
+        if isinstance(backend, FilesystemStateBackend):
+            self.lift_rate_limit()  # for the operations that wait already
+            self._rate_limit = backend._rate_limit
+
+    def is_busy(self, op: str, stream: str) -> bool:
+        return (op, stream) in self._busy
 
     # --- record store ----------------------------------------------------
 
@@ -3760,7 +3864,7 @@ class FilesystemStateBackend(StateBackend):
         return await self._call("blob-get", self._get_blob_sync, digest)
 
     async def blob_exists(self, digest: str, size: int) -> bool:
-        def check():
+        def check() -> bool:
             try:
                 return os.stat(self._blob_path(digest)).st_size == size
             except FileNotFoundError:
@@ -3814,8 +3918,12 @@ class FilesystemStateBackend(StateBackend):
                 "{}, so file locks are host-local and cannot fence "
                 "other nodes".format(reason)
             )
+        # A file per thread: a probe that ends would delete a shared file
+        # under another, which could then lock two different files.
         probe = os.path.join(
-            self.base, TMP_DIR, "lock-probe-{}".format(self._instance)
+            self.base,
+            TMP_DIR,
+            "lock-probe-{}-{}".format(self._instance, threading.get_ident()),
         )
         fd1 = fd2 = -1
         try:

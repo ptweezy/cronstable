@@ -214,10 +214,6 @@ On a 32-bit userland with a 64-bit kernel, install the push extra as
 the 32-bit machine, so pip skips `cryptography`, which has no 32-bit wheel,
 rather than failing to build it from source.
 
-For Python 3.15 on glibc Linux, the `orjson` wheels in the `speedups` extra
-require glibc 2.39 or later, which Debian 13 and Ubuntu 24.04 provide. On an
-older glibc, pip builds `orjson` from source, which requires a Rust toolchain.
-
 ## Install using pipx
 
 [pipx](https://github.com/pypa/pipx) creates the virtualenv and installs
@@ -666,19 +662,12 @@ wheel. The `amd64`, `amd64v3`, and `arm64` builds for Linux (both libcs),
 macOS, and Windows include it. The other builds gzip web and cluster responses with
 the standard library's `zlib`, which produces the same format more slowly.
 
-The glibc `armv7` build ships without `orjson`, the JSON library in the
-`speedups` extra, and uses the standard library JSON encoder. The Python 3.15
-`orjson` wheel for ARMv7 requires glibc 2.39, newer than the 2.31 that this
-build targets, and the build installs no Rust toolchain to compile `orjson`
-from source.
-
 The `mips64le` build covers 64-bit little-endian MIPS on glibc hosts. It is
 built in an emulated Debian bookworm container, the last Debian suite that
 carries this port, pinned to a snapshot of that archive because bookworm's LTS
 phase publishes no further mips64el updates. Everything in it is compiled from
-source, because no MIPS wheels are published. `orjson` is the one piece that
-does not build there, so that binary uses the standard library JSON encoder.
-There is no musl MIPS build, because Alpine has no MIPS port.
+source, because no MIPS wheels are published. There is no musl MIPS build,
+because Alpine has no MIPS port.
 
 The `loong64` builds cover LoongArch for both libcs, compiled from source under
 emulation. They target the new-world ABI that upstream Debian and Alpine use.
@@ -699,18 +688,15 @@ macOS builds cover both Apple Silicon and Intel.
 The FreeBSD builds cover amd64 and arm64 and run on FreeBSD 14 and 15
 hosts, including appliance systems such as TrueNAS, pfSense and OPNsense.
 They are built in a FreeBSD 14 virtual machine. PyPI publishes no FreeBSD
-wheels, so the optional speedups are compiled from source; the arm64 build
-ships without `orjson` and uses the standard library JSON encoder.
+wheels, so uvloop is compiled from source.
 
 The OpenBSD, NetBSD and illumos builds are amd64, each built in a virtual
 machine of that system, since no runner offers one and PyInstaller cannot
 cross-compile. The OpenBSD binary is tied to OpenBSD 7.9: that system offers no
-cross-release ABI guarantee, so a new asset follows each release. It ships
-without `orjson`, because OpenBSD's Rust is older than that package's minimum,
-and uses the standard library JSON encoder. The illumos binary is built on
-OmniOS r151054 LTS and runs anywhere the illumos ABI does, including
-OpenIndiana and SmartOS zones; nothing is prebuilt for illumos, so it ships
-without `orjson` and without the push extra.
+cross-release ABI guarantee, so a new asset follows each release. The illumos
+binary is built on OmniOS r151054 LTS and runs anywhere the illumos ABI does,
+including OpenIndiana and SmartOS zones; nothing is prebuilt for illumos, so
+its compiled dependencies are built from source.
 
 The Windows binaries are self-contained `.exe` files for x64 (`amd64`),
 ARM64, and 32-bit x86 (`i686`). Like the other binaries they embed Python,

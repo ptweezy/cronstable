@@ -804,7 +804,9 @@ The settings panel (and the command palette) expose:
 - The opt-in **[browser run history](#browser-run-history)**, with its storage stats and **export** and **clear history** buttons.
 
 All preferences are remembered in the browser's `localStorage`, so the dashboard
-comes back the way you left it.
+comes back the way you left it. In a browser that blocks site storage, your
+settings and the access token last until you close or reload the page, and the
+startup check runs on every load.
 
 ### Pair a device
 
@@ -950,7 +952,7 @@ The dashboard is a thin client over the [HTTP control API](HTTP-API):
 - the [live logs panel](#live-logs) opens up to four of those SSE streams at once (one per tailed job) and re-attaches them as runs come and go;
 - the [DAG drawer](#dag-orchestration) fetches `GET /dags/{name}/runs`, the selected run's document and XCom list, and a running task's log SSE stream, and it refetches `GET /dags/{name}/runs` every 3 seconds while a [recovery](Workflow-Recovery) it started has runs that have not finished; its buttons call `POST /dags/{name}/trigger`, `POST /dags/{name}/backfill`, `POST /dags/{name}/recover`, `POST /dags/{name}/runs/{run_key}/recover`, and the approval decision endpoint;
 - the **Run** / **Stop** buttons call `POST /jobs/{name}/start` and `POST /jobs/{name}/cancel`;
-- the version in the header comes from `GET /version`, and the [job-set ID](Job-Set-ID) chip beside it from `GET /job-set-id` (each fetched once at load).
+- the version in the header comes from `GET /version`, and the [job-set ID](Job-Set-ID) chip beside it from `GET /job-set-id` (each fetched at load and again when the access token changes).
 
 By default, the daemon keeps run history (the most recent 50 runs per job)
 and captured output **in memory**, resetting both on restart. A

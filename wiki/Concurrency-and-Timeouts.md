@@ -250,10 +250,10 @@ request times out.
   queued behind bulk writes could overshoot its TTL and double-run the job
   the lease fences.
 - The slot is released when the job's **last** local instance finishes
-  (claims are refcounted, so overlapping instances share one lease). If the
-  release fails, a `state: failed to release the concurrency slot for <name>
-  (...); it frees by TTL` message is logged. TTL expiry is always the
-  fallback.
+  (claims are refcounted, so overlapping instances share one lease), and when
+  a shutdown cancels the launch that claims it. If the release fails, a
+  `state: failed to release the concurrency slot for <name> (...); it frees by
+  TTL` message is logged. TTL expiry is always the fallback.
 - The lease is held under a process-unique identity (log messages show the
   node's display name), so a restarted daemon can never adopt its
   predecessor's slot.

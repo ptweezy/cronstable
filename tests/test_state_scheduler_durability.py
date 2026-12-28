@@ -16,20 +16,29 @@ ordering/completion -- never durations (Windows CI has coarse timers).
 
 import asyncio
 import datetime
+import errno
 import json
 import os
+import signal
+import subprocess
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
 
 import cronstable.platform as platform_mod
-from cronstable.cron import Cron, PauseInfo
+from cronstable.config import parse_config_string
+from cronstable.cron import PEER_STREAM_KEEP, Cron, PauseInfo
 from cronstable.fingerprint import job_digest
 from cronstable.job import JobRetryState
 from cronstable.prometheus import PrometheusMetrics
 from tests._helpers import (
     _newest,
     _seed_orphan_open,
+    _wait_until,
     start_state,
 )
 from tests.test_state import (
@@ -185,9 +194,7 @@ async def test_retry_settled_on_success(stateful_cron):
     assert rec["reason"] == "succeeded"
 
 
-async def test_shutdown_cancel_does_not_settle(stateful_cron):
-    # settle=None (the graceful-shutdown path) leaves the pending record on
-    # top: surviving the restart is the point of durable retries.
+async def test_cancel_without_a_reason_does_not_settle(stateful_cron):
     cron = await stateful_cron(_RETRY_JOB)
     state = JobRetryState(1, 2, 60)
     state.next_delay()
@@ -195,6 +202,144 @@ async def test_shutdown_cancel_does_not_settle(stateful_cron):
     await cron.cancel_job_retries("j", settle=None)
     await _drain_state_writes(cron)
     assert await _newest(cron, "retries/j") is None
+
+
+@pytest.mark.parametrize(
+    "count, cancelled, stored, saved",
+    [
+        (0, False, True, 1),
+        (0, False, False, None),
+        (3, False, True, None),
+        (1, True, True, None),
+    ],
+    ids=["retries-left", "no-store", "used-up", "cancelled"],
+)
+async def test_failure_during_a_stop_saves_the_next_retry(
+    stateful_cron, monkeypatch, caplog, count, cancelled, stored, saved
+):
+    cron = await stateful_cron(_RETRY_JOB)
+    state = JobRetryState(1, 2, 60)
+    state.count, state.cancelled = count, cancelled
+    cron.retry_state["j"] = state
+    cron.signal_shutdown()
+    with caplog.at_level("INFO"), monkeypatch.context() as patch:
+        if not stored:
+            patch.setattr(cron, "state_backend", None)
+        await cron.handle_job_failure(
+            SimpleNamespace(config=cron.cron_jobs["j"], retry_state=state)
+        )
+    assert not cron.running_jobs
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "retries/j")
+    assert (rec and rec["attempt"]) == saved
+    assert ("(#1) after the next start" in caplog.text) == bool(saved)
+
+
+async def test_retry_armed_as_the_stop_begins_is_saved(stateful_cron):
+    cron = await stateful_cron(_RETRY_JOB)
+    state = cron.retry_state["j"] = JobRetryState(1, 2, 60)
+
+    async def report_failure():
+        cron.signal_shutdown()
+
+    await cron.handle_job_failure(
+        SimpleNamespace(
+            config=cron.cron_jobs["j"],
+            retry_state=state,
+            stdout="",
+            stderr="",
+            report_failure=report_failure,
+        )
+    )
+    await cron._stop_retries()  # in the same turn of the event loop
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "retries/j"))["attempt"] == 1
+
+
+@pytest.mark.parametrize(
+    "canceled, newest",
+    [(None, ("pending", 1)), ("before", None), ("meanwhile", ("settled", 0))],
+)
+async def test_supervised_retry_is_saved_before_the_report(
+    stateful_cron, canceled, newest
+):
+    # a SIGKILL can come while the report goes out
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    state = cron.retry_state["r"] = JobRetryState(1, 2, 60)
+    state.cancelled = canceled == "before"
+    saved = []
+
+    async def report():
+        if canceled == "meanwhile":  # by a start by hand
+            await cron.cancel_job_retries("r", settle="cancelled")
+        await _drain_state_writes(cron)
+        saved.append(await _newest(cron, "retries/r"))
+        cron.signal_shutdown()
+
+    await cron.handle_job_failure(
+        SimpleNamespace(
+            config=cron.cron_jobs["r"],
+            retry_state=state,
+            stdout="",
+            stderr="",
+            report_failure=report,
+            report_permanent_failure=report,
+        )
+    )
+    rec = saved[0]
+    assert (rec and (rec["kind"], rec["attempt"])) == newest
+
+
+@pytest.mark.parametrize(
+    "stopped, recording", [(True, False), (True, True), (False, False)]
+)
+async def test_retry_cut_at_its_launch(
+    monkeypatch, stateful_cron, stopped, recording
+):
+    cron = await stateful_cron(_RETRY_JOB)
+    launching, landed = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    append = cron.state_backend._append_sync
+
+    def slow_append(stream, record, *args, **kwargs):
+        if not recording or record.get("reason") != "launched":
+            return append(stream, record, *args, **kwargs)
+        loop.call_soon_threadsafe(launching.set)
+        time.sleep(0.1)  # the stop comes before the record lands
+        name = append(stream, record, *args, **kwargs)
+        loop.call_soon_threadsafe(landed.set)
+        return name
+
+    monkeypatch.setattr(cron.state_backend, "_append_sync", slow_append)
+
+    async def launch(job):
+        launching.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0.05)  # it hands its slot back
+
+    cron.maybe_launch_job = launch
+    state = cron.retry_state["j"] = JobRetryState(1, 2, 60)
+    state.count = 1
+    state.task = asyncio.create_task(cron.schedule_retry_job("j", 0, 1))
+    await launching.wait()
+    if not recording:
+        assert (await _newest(cron, "retries/j"))["reason"] == "launched"
+    if stopped:
+        cron.signal_shutdown()
+        await cron._stop_retries()
+    else:
+        await cron._begin_retry_sequence(cron.cron_jobs["j"])
+    # what the exit waits for
+    await asyncio.wait(cron._pending_state_writes)
+    await asyncio.wait({state.task})
+    if recording:
+        await landed.wait()
+    rec = await _newest(cron, "retries/j")
+    assert (rec["kind"], rec.get("reason"), rec["attempt"]) == (
+        ("pending", None, 1) if stopped else ("settled", "superseded", 1)
+    )
 
 
 async def test_settle_skipped_when_no_retry_was_scheduled(stateful_cron):
@@ -394,8 +539,20 @@ async def test_rearm_invalidated_when_disabled(stateful_cron):
     assert rec["reason"] == "disabled"
 
 
-async def test_rearm_invalidated_past_starting_deadline(stateful_cron):
-    cron = await stateful_cron(_RETRY_JOB_DEADLINE)
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("", ""),
+        # neither one supervises a process
+        ('"0 0 * * *"', '"@reboot"'),
+        ("maximumRetries: 3", "maximumRetries: -1"),
+    ],
+)
+async def test_rearm_invalidated_past_starting_deadline(
+    stateful_cron, old, new
+):
+    cron = await stateful_cron(_RETRY_JOB_DEADLINE.replace(old, new))
+    assert await cron._reboot_boot_gate(cron.cron_jobs["j"])  # the marker
     # two hours stale > startingDeadlineSeconds (1h)
     await _seed_pending(
         cron, "j", 1, _now_utc() - datetime.timedelta(seconds=7200)
@@ -406,6 +563,35 @@ async def test_rearm_invalidated_past_starting_deadline(stateful_cron):
     await _drain_state_writes(cron)
     rec = await _newest(cron, "retries/j")
     assert rec["reason"] == "deadline-passed"
+
+
+async def test_rearm_within_the_starting_deadline(stateful_cron):
+    cron = await stateful_cron(_RETRY_JOB_DEADLINE)
+    await _seed_pending(
+        cron, "j", 1, _now_utc() - datetime.timedelta(seconds=60)
+    )
+    calls, cron.maybe_launch_job = _count_launcher()
+    await cron._rehydrate_retries()
+    await cron.retry_state["j"].task
+    assert calls == ["j"]
+
+
+async def test_no_starting_deadline_for_a_supervised_process(stateful_cron):
+    cron = await stateful_cron(
+        _RETRY_JOB_DEADLINE.replace('"0 0 * * *"', '"@reboot"').replace(
+            "maximumRetries: 3", "maximumRetries: -1"
+        )
+    )
+    assert await cron._reboot_boot_gate(cron.cron_jobs["j"])  # the marker
+    # the daemon was down for two hours
+    await _seed_pending(
+        cron, "j", 1, _now_utc() - datetime.timedelta(seconds=7200)
+    )
+    calls, cron.maybe_launch_job = _count_launcher()
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    await cron.retry_state["j"].task
+    assert calls == ["j"]
 
 
 async def test_rearm_ignores_settled_top_and_garbage(stateful_cron):
@@ -473,6 +659,1271 @@ async def test_rearm_reboot_keepalive_continuity(monkeypatch, stateful_cron):
     await _drain_state_writes(cron)
     rec = await _newest(cron, "retries/r")
     assert rec["reason"] == "superseded-by-reboot"
+
+
+async def test_rearm_leaves_a_deferred_boot_run_alone(
+    monkeypatch, stateful_cron
+):
+    # leader election was added after the marker and the retry
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await cron._reboot_boot_gate(cron.cron_jobs["r"])
+    await _seed_pending(cron, "r", 3, _now_utc())
+    cron._elect_leader_configured = True
+    await cron._rehydrate_retries()
+    assert "r" not in cron.retry_state
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "retries/r")
+    assert rec["reason"] == "superseded-by-reboot"
+
+
+@pytest.mark.parametrize(
+    "at_rearm, at_gate",
+    [(True, OSError()), (OSError(), True), (OSError(), False)],
+)
+async def test_one_failed_read_of_the_boot_marker_starts_one_copy(
+    stateful_cron, at_rearm, at_gate
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    cron._reboot_marker_covers = AsyncMock(side_effect=[at_rearm, at_gate])
+    calls, cron.maybe_launch_job = _count_launcher()
+    await _seed_pending(cron, "r", 3, _now_utc())
+    await cron._rehydrate_retries()
+    await cron.retry_state["r"].task
+    await cron.cancel_job_retries("r")  # the retry has succeeded
+    await cron._spawn_reboot_jobs()
+    assert calls == ["r"]
+
+
+async def test_a_retry_that_is_armed_after_the_boot_gate_of_its_job(
+    stateful_cron,
+):
+    # the gate of the next job takes longer
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB
+        + '  - name: z\n    command: ls\n    schedule: "@reboot"\n'
+    )
+    await _seed_pending(cron, "r", 3, _now_utc())
+    calls, cron.maybe_launch_job = _count_launcher()
+
+    async def gate(job):
+        if job.name == "z":
+            await cron._rehydrate_retries()
+        return True
+
+    cron._reboot_boot_gate = gate
+    cron._reboot_marker_covers = AsyncMock(return_value=True)
+    await cron._spawn_reboot_jobs()
+    await cron.retry_state["r"].task
+    assert sorted(calls) == ["r", "z"]
+
+
+@pytest.mark.parametrize("error", [OSError("boom"), TimeoutError()])
+@pytest.mark.parametrize(
+    "end, broken, stream",
+    [
+        ("stop", ["list_records", "newest_record_with"], "retries/r"),
+        ("crash", ["list_records", "newest_record_with"], "inflight/r"),
+        ("crash", ["append_record"], "retries/r"),
+        ("container restart", ["append_record"], "retries/r"),
+    ],
+)
+async def test_a_job_that_the_start_cannot_read_is_read_later(
+    stateful_cron, end, broken, stream, error
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    assert await cron._reboot_boot_gate(cron.cron_jobs["r"])  # the marker
+    if end == "stop":
+        await _seed_pending(cron, "r", 1, _now_utc())
+    else:  # a new container has the same pids again
+        reused = {"pid": os.getpid()} if end == "container restart" else {}
+        await _seed_orphan_open(cron, "r", attempt=0, **reused)
+    failures = 2
+
+    def flaky(operation):
+        async def wrapped(name, *args, **kwargs):
+            nonlocal failures
+            if name == stream and failures:
+                failures -= 1
+                raise error
+            return await operation(name, *args, **kwargs)
+
+        return wrapped
+
+    for name in broken:
+        operation = getattr(cron.state_backend, name)
+        setattr(cron.state_backend, name, flaky(operation))
+    calls, cron.maybe_launch_job = _count_launcher()
+
+    async def reconcile_for_an_hour():
+        cron._retry_claim_next -= 3600
+
+    cron._dag.reconcile_on_boot = reconcile_for_an_hour
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    cron._state_periodic()
+    assert cron._retry_claim_task is None  # the boot launches come first
+    for unread_jobs in ({"r"}, set()):
+        assert "r" not in cron.retry_state
+        cron._retry_claim_next = 0.0
+        cron._state_periodic()
+        await cron._retry_claim_task
+        assert cron._unread_jobs.keys() == unread_jobs
+    await cron.retry_state["r"].task
+    assert calls == ["r"]
+
+
+async def test_a_crashed_run_stays_open_until_its_retry_is_saved(
+    monkeypatch, stateful_cron
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await _seed_orphan_open(cron, "r", attempt=0)
+    rec = await _newest(cron, "inflight/r")
+    append = cron.state_backend.append_record
+    answers = asyncio.Event()
+
+    async def slow(*args, **kwargs):
+        await answers.wait()
+        await append(*args, **kwargs)
+
+    cron.state_backend.append_record = slow
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr("cronstable.cron.STATE_OP_TIMEOUT", 0.01)
+            for _ in range(2):
+                job = cron.cron_jobs["r"]
+                verdict = await cron._reconcile_crashed_run("r", job, rec)
+                assert verdict == "unread"
+                assert len(cron._pending_state_writes) == 1  # not one per look
+    finally:
+        answers.set()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "inflight/r"))["kind"] == "open"
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "inflight/r"))["kind"] == "closed"
+    assert (await _newest(cron, "retries/r"))["attempt"] == 1
+
+
+async def test_a_crashed_run_whose_closed_record_is_lost(stateful_cron):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await _seed_orphan_open(cron, "r", attempt=0)
+    close, cron._persist_inflight_closed = (
+        cron._persist_inflight_closed,
+        AsyncMock(),
+    )
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    cron._persist_inflight_closed = close
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "inflight/r"))["kind"] == "closed"
+    rows = await cron.state_backend.list_records("runs/r")
+    assert [row["outcome"] for row in rows] == ["unknown"]
+
+
+@pytest.mark.parametrize(
+    "stream, topology",
+    [("retries/r", "auto"), ("retries/r", "shared"), ("inflight/r", "auto")],
+)
+async def test_a_read_that_hangs_is_not_repeated(
+    monkeypatch, stateful_cron, stream, topology
+):
+    # each one would keep a worker of the store
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state=f"  topology: {topology}\n"
+    )
+    job = cron.cron_jobs["r"]
+    assert await cron._reboot_boot_gate(job)  # the marker
+    if stream == "retries/r":
+        assert await cron._persist_retry_pending(job, 1, _now_utc())
+    else:
+        await _seed_orphan_open(cron, "r", attempt=0)
+    backend = cron.state_backend
+    answers = threading.Event()
+    reads = []
+
+    def hanging(operation):
+        def wrapped(name, *args):
+            if name == stream:
+                reads.append(name)
+                assert answers.wait(30)
+            return operation(name, *args)
+
+        return wrapped
+
+    for name in ("_list_sync", "_newest_record_with_sync"):
+        setattr(backend, name, hanging(getattr(backend, name)))
+    cron._unread_jobs = {"r": cron.cron_jobs["r"]}
+    with monkeypatch.context() as patch:
+        patch.setattr("cronstable.cron.STATE_OP_TIMEOUT", 0.01)
+        for _ in range(3):
+            await cron._read_unread_jobs()
+            assert "r" in cron._unread_jobs
+            # The read can begin after the time limit.
+            await _wait_until(lambda: reads)
+    assert reads == [stream]
+    answers.set()
+    await _wait_until(lambda: not backend._busy)
+    await cron._read_unread_jobs()
+    assert not cron._unread_jobs
+    cron.retry_state["r"].task.cancel()
+
+
+async def test_a_read_whose_thread_cannot_start_is_repeated(
+    monkeypatch, stateful_cron
+):
+    # for example, at a container's process limit
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    assert await cron._reboot_boot_gate(cron.cron_jobs["r"])  # the marker
+    await _seed_pending(cron, "r", 1, _now_utc())
+
+    def no_thread():
+        raise RuntimeError("can't start new thread")
+
+    cron._unread_jobs = {"r": cron.cron_jobs["r"]}
+    with monkeypatch.context() as patch:
+        patch.setattr("cronstable.state._take_state_worker", no_thread)
+        for step in cron._reconcile_one_inflight, cron._rearm_pending_retry:
+            assert await step("r", cron.cron_jobs["r"]) == "unread"
+        await cron._read_unread_jobs()
+    assert "r" in cron._unread_jobs
+    await cron._read_unread_jobs()
+    assert not cron._unread_jobs
+    cron.retry_state["r"].task.cancel()
+
+
+@pytest.mark.parametrize("topology", ["auto", "shared"])
+@pytest.mark.parametrize("stream", ["retries/r", "inflight/r"])
+async def test_a_record_that_cannot_be_opened_is_read_later(
+    monkeypatch, stateful_cron, stream, topology
+):
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state=f"  topology: {topology}\n"
+    )
+    job = cron.cron_jobs["r"]
+    assert await cron._reboot_boot_gate(job)  # the marker
+    if stream == "retries/r":
+        assert await cron._persist_retry_pending(job, 1, _now_utc())
+    else:
+        await _seed_orphan_open(cron, "r", attempt=0)
+    folder = cron.state_backend._stream_dir(stream)
+
+    def refuse(path, *args, **kwargs):
+        if os.path.dirname(path) == folder:
+            raise OSError(errno.EIO, "injected")
+        return open(path, *args, **kwargs)
+
+    cron._state_rehydrated = False
+    with monkeypatch.context() as patch:
+        patch.setattr("cronstable.state.open", refuse, raising=False)
+        await cron._rehydrate_from_state()
+    assert "r" not in cron.retry_state
+    await cron._read_unread_jobs()
+    cron.retry_state["r"].task.cancel()
+
+
+async def test_only_the_unread_jobs_are_read_later(stateful_cron):
+    cron = await stateful_cron(
+        _PAUSE_TWO_JOBS + _REBOOT_KEEPALIVE_JOB.replace("jobs:\n", "")
+    )
+    job, process = cron.cron_jobs["a-job"], cron.cron_jobs["r"]
+    cron._unread_jobs = {"a-job": job, "removed": job, "r": process}
+    cron._bounded_boot_scan = scan = AsyncMock()
+    await cron._read_unread_jobs()
+    # The processes come first. Each scan reads the open records, or then the
+    # saved retries.
+    assert [call.args[0] for call in scan.await_args_list] == [
+        [("r", process)],
+        [("r", process)],
+        [("a-job", job)],
+        [("a-job", job)],
+    ]
+    for call in scan.await_args_list:
+        assert call.kwargs == {"again": True}
+    assert not cron._unread_jobs
+
+
+async def test_a_run_since_the_start_ends_a_retry_that_is_read_later(
+    monkeypatch, stateful_cron
+):
+    # Another node has made the run, so only the ledger knows of it.
+    cron = await stateful_cron(_RETRY_JOB)
+    now = _now_utc()
+    cron._last_completed_at["j"] = now - datetime.timedelta(hours=1)
+    await _seed_pending(cron, "j", 1, now)
+    later = now + datetime.timedelta(minutes=1)
+    await _seed_run_record(cron, "j", later, "success")
+    cron._unread_jobs = {"j": cron.cron_jobs["j"]}
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            cron,
+            "durable_last_completed_at",
+            AsyncMock(side_effect=TimeoutError()),
+        )
+        await cron._read_unread_jobs()
+    assert "j" not in cron.retry_state
+    await cron._read_unread_jobs()
+    assert "j" not in cron.retry_state
+    assert not cron._unread_jobs
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "retries/j")
+    assert rec["reason"] == "superseded-by-run"
+
+
+@pytest.mark.parametrize(
+    "retries, later, starts",
+    [(-1, False, True), (-1, True, True), (3, False, True), (3, True, False)],
+)
+async def test_a_saved_retry_whose_ledger_cannot_be_read(
+    stateful_cron, retries, later, starts
+):
+    # Since the start, another node can have run a job, but not a process of
+    # this one.
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB.replace("Retries: -1", f"Retries: {retries}")
+    )
+    cron._reboot_marker_covers = AsyncMock(return_value=True)
+    await _seed_pending(cron, "r", 1, _now_utc())
+    cron.durable_last_completed_at = AsyncMock(side_effect=OSError("boom"))
+    if later:
+        cron._unread_jobs = dict(cron.cron_jobs)
+        await cron._read_unread_jobs()
+    else:
+        await cron._rehydrate_retries()
+    assert ("r" in cron.retry_state) == starts
+    assert ("r" in cron._unread_jobs) != starts
+
+
+def _process_run(job, **end):
+    return SimpleNamespace(
+        config=job,
+        started_at=_now_utc(),
+        proc=SimpleNamespace(pid=7),
+        **{"failed": False, "cancelled": False, **end},
+    )
+
+
+@pytest.mark.parametrize(
+    "case, kind",
+    [
+        ("", "settled"),
+        ("armed", "pending"),  # the saved retry is this run's
+        ("a later attempt", "pending"),
+        ("ended", "pending"),
+        ("three retries", "pending"),
+    ],
+)
+async def test_a_live_boot_run_ends_the_retry_that_the_start_did_not_read(
+    stateful_cron, case, kind
+):
+    retries = "3" if case == "three retries" else "-1"
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB.replace("Retries: -1", f"Retries: {retries}")
+    )
+    job = cron.cron_jobs["r"]
+    await _seed_pending(cron, "r", 1, _now_utc())
+    cron._unread_jobs = {"r": job}
+    state = cron._ladder_at(job, int(case == "a later attempt"))
+    if case == "armed":
+        state.armed_at = _now_utc()
+    cron.retry_state["r"] = state
+    if case != "ended":
+        cron.running_jobs["r"].append(_process_run(job))
+    await cron._read_unread_jobs()
+    cron.running_jobs.clear()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "retries/r"))["kind"] == kind
+
+
+@pytest.mark.parametrize(
+    "retries, look",
+    [
+        (-1, "still to come"),
+        (-1, "whose record is lost"),
+        (3, "still to come"),
+    ],
+)
+async def test_the_end_of_a_boot_run_ends_the_unread_retry(
+    monkeypatch, stateful_cron, retries, look
+):
+    # else a restart before the look brings a finished process back
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB.replace("Retries: -1", f"Retries: {retries}")
+    )
+    job = cron.cron_jobs["r"]
+    await _seed_pending(cron, "r", 1, _now_utc())
+    cron._unread_jobs = {"r": job}
+    cron.retry_state["r"] = cron._ladder_at(job, 0)
+    cron.running_jobs["r"].append(_process_run(job))
+    if look == "whose record is lost":
+        with monkeypatch.context() as patch:
+            refuse = AsyncMock(side_effect=OSError("refused"))
+            patch.setattr(cron.state_backend, "append_record", refuse)
+            await cron._read_unread_jobs()
+            await _drain_state_writes(cron)
+    cron.running_jobs.clear()
+    await cron.cancel_job_retries("r", settle="succeeded")
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "retries/r"))["reason"] == "succeeded"
+
+
+async def test_a_job_that_starts_while_its_saved_retry_is_read(stateful_cron):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await _seed_pending(cron, "r", 1, _now_utc())
+
+    async def covers(job):
+        cron.running_jobs["r"].append(object())
+        return True
+
+    cron._reboot_marker_covers = covers
+    await cron._rehydrate_retries()
+    cron.running_jobs.clear()
+    assert "r" not in cron.retry_state
+
+
+async def test_a_retry_that_is_armed_while_the_saved_one_is_read(
+    stateful_cron,
+):
+    # by a run that started and failed in that time
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await _seed_pending(cron, "r", 1, _now_utc())
+    newer = JobRetryState(1, 2, 60)
+
+    async def covers(job):
+        cron.retry_state["r"] = newer
+        return True
+
+    cron._reboot_marker_covers = covers
+    await cron._rehydrate_retries()
+    assert cron.retry_state["r"] is newer
+
+
+async def test_a_job_that_starts_while_its_open_record_is_read(stateful_cron):
+    # a closed record would hide the new run from the next daemon
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await _seed_orphan_open(cron, "r", attempt=0)
+    read = cron.state_backend.newest_record_with
+
+    async def starts_meanwhile(*args):
+        cron.running_jobs["r"].append(object())
+        return await read(*args)
+
+    cron.state_backend.newest_record_with = starts_meanwhile
+    await cron._reconcile_inflight()
+    cron.running_jobs.clear()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "inflight/r"))["kind"] == "open"
+
+
+@pytest.mark.parametrize("end", ["stop", "crash"])
+@pytest.mark.parametrize(
+    "when, old, new, starts",
+    [
+        ("before", "ls", "other", True),
+        ("during", "ls", "other", True),
+        ("during", "ls", "ls\n    enabled: false", False),
+        ("before", "@reboot", "0 5 * * *", False),
+        ("during", "@reboot", "0 5 * * *", False),
+        ("before", "maximumRetries: -1", "maximumRetries: 0", False),
+        ("during", "maximumRetries: -1", "maximumRetries: 0", False),
+    ],
+)
+async def test_a_job_that_is_edited_before_or_during_the_later_read(
+    stateful_cron, end, when, old, new, starts
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    job = cron.cron_jobs["r"]
+    assert await cron._reboot_boot_gate(job)  # the marker
+    if end == "stop":
+        await _seed_pending(cron, "r", 1, _now_utc())
+    else:
+        await _seed_orphan_open(cron, "r", attempt=0)
+    cron._unread_jobs = {"r": job}
+    config = parse_config_string(_REBOOT_KEEPALIVE_JOB.replace(old, new), "")
+    read = cron.state_backend.list_records
+
+    async def edited_meanwhile(*args, **kwargs):
+        cron.cron_jobs["r"] = config.jobs[0]
+        return await read(*args, **kwargs)
+
+    if when == "before":
+        cron.cron_jobs["r"] = config.jobs[0]
+    else:
+        cron.state_backend.list_records = edited_meanwhile
+    cron.maybe_launch_job = AsyncMock()
+    await cron._read_unread_jobs()
+    assert ("r" in cron.retry_state) == starts
+    if starts:
+        await cron.retry_state["r"].task
+        cron.maybe_launch_job.assert_awaited_once_with(config.jobs[0])
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "retries/r"))["kind"] == "settled"
+
+
+@pytest.mark.parametrize("end", ["stop", "crash"])
+@pytest.mark.parametrize("away", ["disabled", "removed"])
+async def test_a_process_whose_job_is_away_starts_when_it_is_back(
+    stateful_cron, end, away
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    job = cron.cron_jobs["r"]
+    assert await cron._reboot_boot_gate(job)  # the marker
+    if end == "stop":
+        await _seed_pending(cron, "r", 1, _now_utc())
+    else:
+        await _seed_orphan_open(cron, "r", attempt=0)
+    cron._unread_jobs = {"r": job}
+    if away == "removed":
+        cron.cron_jobs.clear()
+    else:
+        yaml = _REBOOT_KEEPALIVE_JOB.replace("ls", "ls\n    enabled: false")
+        cron.cron_jobs["r"] = parse_config_string(yaml, "").jobs[0]
+    await cron._read_unread_jobs()
+    assert not cron.retry_state
+    cron.cron_jobs["r"] = job
+    await cron._read_unread_jobs()
+    cron.retry_state["r"].task.cancel()
+    assert not cron._unread_jobs
+
+
+async def test_the_later_read_ends_the_retry_of_a_disabled_job(stateful_cron):
+    yaml = _REBOOT_KEEPALIVE_JOB.replace("Retries: -1", "Retries: 3")
+    cron = await stateful_cron(yaml)
+    await _seed_pending(cron, "r", 1, _now_utc())
+    cron._unread_jobs = dict(cron.cron_jobs)
+    yaml = yaml.replace("ls", "ls\n    enabled: false")
+    cron.cron_jobs["r"] = parse_config_string(yaml, "").jobs[0]
+    await cron._read_unread_jobs()
+    await _drain_state_writes(cron)
+    assert not cron._unread_jobs
+    assert (await _newest(cron, "retries/r"))["kind"] == "settled"
+
+
+async def test_a_reload_keeps_what_the_start_has_read(tmp_path):
+    config = tmp_path / "c.yaml"
+    config.write_text(_REBOOT_KEEPALIVE_JOB)
+    cron = Cron(str(config))
+    cron._restored_retries.add("r")
+    cron._reconciled_runs["r"] = "2026-07-01T10:00:00+00:00"
+    for name, kept in ("r", 1), ("other", 0):
+        config.write_text(
+            _REBOOT_KEEPALIVE_JOB.replace("name: r", f"name: {name}")
+            + '  - name: z\n    command: ls\n    schedule: "@reboot"\n'
+        )
+        cron.update_config()
+        assert "z" in cron.cron_jobs
+        assert len(cron._restored_retries) == kept
+        assert len(cron._reconciled_runs) == kept
+
+
+async def test_a_job_that_is_removed_during_the_later_read(
+    stateful_cron, caplog
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await _seed_pending(cron, "r", 1, _now_utc())
+    cron._unread_jobs = dict(cron.cron_jobs)
+    read = cron.state_backend.list_records
+
+    async def removed_meanwhile(*args, **kwargs):
+        cron.cron_jobs.clear()
+        return await read(*args, **kwargs)
+
+    cron.state_backend.list_records = removed_meanwhile
+    await cron._read_unread_jobs()
+    assert not cron.retry_state
+    assert "failed" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "ran, recorded, changes, saved, wait",
+    [
+        (3600, {"attempt": 4}, {}, 5, 0),
+        (0, {"attempt": 4}, {}, 5, 16),  # it can have ended the daemon
+        (-3600, {"attempt": 4}, {}, 5, 16),  # the clock was set back
+        (3600, {}, {}, 1, 0),  # a record of an older version
+        (3600, {"attempt": None}, {}, None, 0),  # a start by hand
+        (3600, {"attempt": 0}, {"schedule": "0 0 * * *"}, None, 0),
+        # a one-time job can have succeeded after the crash
+        (3600, {"attempt": 0}, {"maximumRetries": 3}, None, 0),
+        # its record closes even if its process group still runs
+        (3600, {"attempt": 0, "pid": 2**30}, {"maximumRetries": 3}, None, 0),
+        # the crashed daemon can hold the slot for one more lease
+        (3600, {"attempt": 0}, {"concurrencyScope": "cluster"}, 1, 30),
+    ],
+)
+async def test_interrupted_boot_run_counts_as_failed(
+    monkeypatch, stateful_cron, ran, recorded, changes, saved, wait
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    job = cron.cron_jobs["r"]
+    for name, value in changes.items():
+        if name in job.onFailure["retry"]:
+            monkeypatch.setitem(job.onFailure["retry"], name, value)
+        else:
+            monkeypatch.setattr(job, name, value)
+    monkeypatch.setattr(platform_mod, "process_group_exists", lambda _: True)
+    started = _now_utc() - datetime.timedelta(seconds=ran)
+    await _seed_orphan_open(
+        cron, "r", started_at=started.isoformat(), **recorded
+    )
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "retries/r")
+    assert (rec and rec["attempt"]) == saved
+    if rec:
+        due = datetime.datetime.fromisoformat(rec["notBefore"]) - _now_utc()
+        assert wait - 5 < due.total_seconds() <= wait
+    assert (await _newest(cron, "inflight/r"))["kind"] == "closed"
+
+
+@pytest.mark.skipif(platform_mod.IS_WINDOWS, reason="POSIX process groups")
+@pytest.mark.parametrize("recorded", [{"attempt": 0}, {}])  # {}: older version
+async def test_interrupted_boot_run_that_left_a_process(
+    stateful_cron, recorded
+):
+    # it can be a server that the command started
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    proc = subprocess.Popen(["sh", "-c", "sleep 60 &"], start_new_session=True)
+    proc.wait()
+    now = _now_utc().isoformat()
+    await _seed_orphan_open(
+        cron, "r", pid=proc.pid, started_at=now, **recorded
+    )
+    try:
+        await cron._reconcile_inflight()
+        # it holds the boot run without a marker, too, as after an edit
+        assert not await cron._reboot_boot_gate(cron.cron_jobs["r"])
+    finally:
+        os.killpg(proc.pid, signal.SIGKILL)
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "inflight/r"))["kind"] == "open"
+    assert await _newest(cron, "retries/r") is None
+    # the first start after its end
+    await _wait_until(
+        lambda: not platform_mod.process_group_exists(proc.pid), tries=6000
+    )
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "retries/r"))["attempt"] == 1
+
+
+@pytest.mark.parametrize(
+    "recorded, boot, rebooted",
+    [
+        ("boot-B", "boot-A", True),
+        (None, "boot-A", True),  # without both IDs, the boot time counts
+        ("boot-A", None, True),
+        (None, None, True),
+        ("boot-A", "boot-A", False),  # the clock was behind at the start
+    ],
+)
+async def test_interrupted_boot_run_before_a_reboot_of_the_computer(
+    monkeypatch, stateful_cron, recorded, boot, rebooted
+):
+    # its process group can only be a stranger's
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    now, pid = _now_utc(), 2**22 + 12345
+    await _seed_orphan_open(
+        cron, "r", pid=pid, started_at=now.isoformat(), bootId=recorded
+    )
+    booted = now.timestamp() + 3600
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: boot)
+    monkeypatch.setattr(platform_mod, "os_boot_time", lambda: booted)
+    monkeypatch.setattr(platform_mod, "process_group_exists", lambda _: True)
+    await cron._reconcile_inflight()
+    assert await cron._reboot_boot_gate(cron.cron_jobs["r"]) == rebooted
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "inflight/r")
+    assert (rec["kind"] == "closed") == rebooted
+
+
+@pytest.mark.parametrize(
+    "topology, age, saved",
+    [("single-node", 0, None), ("single-node", 60, 1), ("shared", 0, 1)],
+)
+async def test_interrupted_boot_run_that_is_on_record(
+    stateful_cron, topology, age, saved
+):
+    # the newest run can be an earlier one, or a peer's on a shared store
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state=f"  topology: {topology}\n"
+    )
+    now = _now_utc()
+    ended = now - datetime.timedelta(seconds=age)
+    cron.last_run["r"] = SimpleNamespace(started_at=ended, finished_at=ended)
+    await _seed_orphan_open(cron, "r", attempt=0, started_at=now.isoformat())
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "retries/r")
+    assert (rec and rec["attempt"]) == saved
+
+
+@pytest.mark.parametrize(
+    "ladder, state, pid, attempt",
+    [
+        (SimpleNamespace(count=2), {}, 7, 2),
+        (SimpleNamespace(count=2), {"cancelled": True}, 7, None),
+        (SimpleNamespace(count=2), {"left_process": True}, 7, None),
+        # the command failed, so what it left behind doesn't count
+        (SimpleNamespace(count=2), {"left_process": False}, None, 2),
+        (None, {}, 7, None),  # a start by hand
+    ],
+)
+async def test_open_record_names_the_attempt_that_a_retry_follows(
+    stateful_cron, ladder, state, pid, attempt
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    run = SimpleNamespace(
+        retry_state=ladder, proc=SimpleNamespace(pid=7), **state
+    )
+    await cron._persist_inflight_open(cron.cron_jobs["r"], run)
+    rec = await _newest(cron, "inflight/r")
+    assert (rec["pid"], rec["attempt"]) == (pid, attempt)
+
+
+@pytest.mark.parametrize("ended", [False, True])
+async def test_open_record_that_the_store_refused_is_written_again(
+    monkeypatch, stateful_cron, ended
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    append, refused = cron.state_backend.append_record, []
+
+    async def append_record(stream, record, **kwargs):
+        if stream == "inflight/r" and len(refused) < 2:
+            refused.append(stream)
+            raise PermissionError
+        await append(stream, record, **kwargs)
+
+    monkeypatch.setattr(cron.state_backend, "append_record", append_record)
+    run = cron._inflight_named["r"] = _process_run(cron.cron_jobs["r"])
+    await cron._persist_inflight_open(run.config, run)
+    if ended:
+        del cron._inflight_named["r"]
+    for _ in range(3):
+        cron._state_periodic()  # once a minute
+        await _drain_state_writes(cron)
+    rec = await _newest(cron, "inflight/r")
+    if ended:
+        assert rec is None
+    else:
+        assert (rec["pid"], rec["startedAt"]) == (
+            7,
+            run.started_at.isoformat(),
+        )
+    assert not cron._refused_inflight
+
+
+@pytest.mark.parametrize(
+    "end, store, kind",
+    [
+        ("finished", "slow", "closed"),
+        ("canceled", "slow", "closed"),
+        ("failed", "slow", "open"),  # its retry has a record of its own
+        ("finished", "refuses once", "closed"),
+        ("finished and started again", "refuses once", "open"),
+    ],
+)
+async def test_the_record_of_the_end_of_a_process(
+    monkeypatch, stateful_cron, end, store, kind
+):
+    # Without it, the next start would run the finished process again.
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await _seed_orphan_open(cron, "r", attempt=0)
+    append, calls = cron.state_backend.append_record, []
+
+    async def append_record(stream, record, **kwargs):
+        if stream == "inflight/r":
+            calls.append(stream)
+            if store == "slow":
+                await asyncio.sleep(0.1)
+            elif len(calls) == 1:
+                raise PermissionError
+        await append(stream, record, **kwargs)
+
+    monkeypatch.setattr(cron.state_backend, "append_record", append_record)
+    run = _process_run(
+        cron.cron_jobs["r"],
+        failed=end in ("failed", "canceled"),
+        cancelled=end == "canceled",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr("cronstable.cron.STATE_OP_TIMEOUT", 0.01)
+        cron._settle_inflight(run, True)
+        await _drain_state_writes(cron)
+    if end == "finished and started again":
+        cron._inflight_named["r"] = run
+    for _ in range(2):
+        cron._state_periodic()
+        await _drain_state_writes(cron)
+    assert (await _newest(cron, "inflight/r"))["kind"] == kind
+    assert len(calls) == (2 if store == "refuses once" else 1)
+
+
+@pytest.mark.parametrize(
+    "then, kinds",
+    [
+        ("waits", ["pending"]),
+        ("can't start", ["pending"]),
+        ("is saved again", ["pending"]),
+        ("starts", []),
+        ("ends", ["settled"]),
+        ("ends too early", ["settled"]),
+        ("ends without a store", []),
+        ("waits on a shared store", ["pending"]),
+        # Only a supervised process has records of its own for each host.
+        ("waits as peers may do", []),
+        ("ends while a peer may wait", []),
+    ],
+)
+async def test_retry_record_that_the_store_refused(
+    monkeypatch, stateful_cron, then, kinds
+):
+    # Without it, a stop before the retry leaves the process down, or the
+    # next start runs a finished one again.
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    append, down = cron.state_backend.append_record, True
+
+    async def append_record(stream, record, **kwargs):
+        if down and stream == "retries/r":
+            raise PermissionError
+        await append(stream, record, **kwargs)
+
+    monkeypatch.setattr(cron.state_backend, "append_record", append_record)
+    job, due = cron.cron_jobs["r"], _now_utc() + datetime.timedelta(hours=1)
+    cron.retry_state["r"] = cron._ladder_at(job, 3)
+    cron._persist_retry_pending(job, 3, due)
+    for _ in range(2):
+        await _drain_state_writes(cron)
+        cron._state_periodic()  # once a minute
+    await _drain_state_writes(cron)
+    if then == "can't start":
+        cron._state_on_unavailable = "fail-closed"
+        assert not await cron._retry_consume_ok("r", 3, quiet=True)
+    elif then == "starts":
+        assert await cron._retry_consume_ok("r", 3, quiet=True)
+    elif then in ("ends too early", "ends while a peer may wait"):
+        await cron.cancel_job_retries("r")
+        await _drain_state_writes(cron)
+    elif then == "ends without a store":
+        with monkeypatch.context() as patch:
+            patch.setattr(cron, "state_backend", None)
+            await cron.cancel_job_retries("r")
+    if "peer" in then or "shared" in then:
+        monkeypatch.setattr(
+            cron.state_backend, "supports_shared_locking", lambda: True
+        )
+    if "peer" in then:
+        job.schedule = "0 0 1 1 *"
+    down = False
+    if then == "is saved again":
+        due += datetime.timedelta(hours=1)
+        cron._persist_retry_pending(job, 3, due)
+    elif then == "ends":
+        await cron.cancel_job_retries("r")
+    for _ in range(2):
+        cron._state_periodic()
+        await _drain_state_writes(cron)
+    records = await cron.state_backend.list_records("retries/r")
+    assert [rec["kind"] for rec in records] == kinds
+    if kinds == ["pending"]:
+        assert records[0]["attempt"] == 3
+        assert records[0]["notBefore"] == due.isoformat()
+    assert not cron._refused_retries
+
+
+@pytest.mark.parametrize("starts", [True, False])
+async def test_retry_record_that_the_store_refuses_late(
+    monkeypatch, stateful_cron, starts
+):
+    # A network share, for example, can hang for minutes first.
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    append, calls = cron.state_backend.append_record, []
+    refuse = asyncio.Event()
+
+    async def append_record(stream, record, **kwargs):
+        if stream == "retries/r":
+            calls.append(record["kind"])
+            if len(calls) == 1:
+                await refuse.wait()
+                raise TimeoutError
+        await append(stream, record, **kwargs)
+
+    monkeypatch.setattr(cron.state_backend, "append_record", append_record)
+    job = cron.cron_jobs["r"]
+    cron.retry_state["r"] = cron._ladder_at(job, 3)
+    cron._persist_retry_pending(job, 3, _now_utc())
+    await _wait_until(lambda: calls)
+    if starts:
+        with monkeypatch.context() as patch:
+            patch.setattr("cronstable.cron.STATE_OP_TIMEOUT", 0.01)
+            assert await cron._retry_consume_ok("r", 3, quiet=True)
+        cron.running_jobs["r"].append(_process_run(job))
+    else:
+        cron._persist_retry_pending(job, 4, _now_utc())
+    refuse.set()
+    for _ in range(2):
+        await _drain_state_writes(cron)
+        cron._state_periodic()
+    await _drain_state_writes(cron)
+    # Nothing goes on top of the newer record.
+    assert calls == ["pending", "settled" if starts else "pending"]
+
+
+@pytest.mark.parametrize("late", ["start", "end"])
+async def test_record_that_lands_late_hides_no_newer_one(
+    monkeypatch, stateful_cron, late
+):
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    append, begun = cron.state_backend._append_sync, []
+    lands = threading.Event()
+
+    def append_sync(stream, *args):
+        if stream == "inflight/r":
+            begun.append(stream)
+            if len(begun) == 1:
+                assert lands.wait(30)
+        return append(stream, *args)
+
+    monkeypatch.setattr(cron.state_backend, "_append_sync", append_sync)
+    run = _process_run(cron.cron_jobs["r"], failed=late == "end")
+    with monkeypatch.context() as patch:
+        patch.setattr("cronstable.cron.STATE_OP_TIMEOUT", 0.01)
+        if late == "start":
+            await cron._persist_inflight_open(run.config, run)
+        else:
+            await cron._persist_inflight_closed("r")
+    await _wait_until(lambda: begun)
+    if late == "start":
+        cron._settle_inflight(run, True)
+    else:
+        cron._inflight_named["r"] = run
+        cron._renew_inflight(run)
+    try:
+        await _drain_state_writes(cron)
+        for _ in range(3):
+            await cron._repeat_refused_records()
+    finally:
+        lands.set()
+    # Each append that hangs keeps one of the store's few workers.
+    assert len(begun) == 2
+    await _wait_until(lambda: not cron.state_backend._busy)
+    await cron._repeat_refused_records()
+    rec = await _newest(cron, "inflight/r")
+    assert rec["kind"] == ("closed" if late == "start" else "open")
+    assert not cron._refused_inflight
+
+
+@pytest.mark.parametrize("retries, seconds", [(-1, 60), (3, 10)])
+async def test_time_limit_of_a_start_record(
+    monkeypatch, stateful_cron, retries, seconds
+):
+    # A crash without the record leaves a supervised process down.
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB.replace("Retries: -1", f"Retries: {retries}")
+    )
+    run = _process_run(cron.cron_jobs["r"])
+    wait_for = AsyncMock(side_effect=TimeoutError)
+    with monkeypatch.context() as patch:
+        patch.setattr(cron.state_backend, "append_record", Mock())
+        patch.setattr(asyncio, "wait_for", wait_for)
+        await cron._persist_inflight_open(run.config, run)
+    assert wait_for.await_args.kwargs == {"timeout": seconds}
+    assert "r" in cron._refused_inflight
+
+
+async def test_refused_records_are_written_one_at_a_time(
+    monkeypatch, stateful_cron
+):
+    # Running jobs need the store too, for example to keep a pool's slot.
+    second = _REBOOT_KEEPALIVE_JOB.replace("name: r", "name: s")
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB + second.removeprefix("\njobs:\n")
+    )
+    writing, seen = set(), []
+
+    async def append_record(stream, record, **kwargs):
+        if stream.startswith("inflight/"):
+            writing.add(stream)
+            seen.append(sorted(writing))
+            await asyncio.sleep(0.01)
+            writing.remove(stream)
+
+    monkeypatch.setattr(cron.state_backend, "append_record", append_record)
+    for name, job in cron.cron_jobs.items():
+        cron._inflight_named[name] = _process_run(job)
+        cron._refused_inflight[name] = False
+    for _ in range(2):
+        cron._state_periodic()
+        await asyncio.sleep(0)
+    await _drain_state_writes(cron)
+    assert seen == [["inflight/r"], ["inflight/s"]]
+
+
+async def test_two_passes_write_the_refused_records(
+    monkeypatch, stateful_cron
+):
+    # that of a stop can start beside that of the minute
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    append, second = cron.state_backend.append_record, asyncio.Event()
+
+    async def append_record(stream, *args, **kwargs):
+        if stream == "inflight/a":
+            await second.wait()
+        await append(stream, *args, **kwargs)
+        second.set()
+
+    monkeypatch.setattr(cron.state_backend, "append_record", append_record)
+    cron._refused_inflight = {"a": True, "b": True}
+    await asyncio.gather(*(cron._repeat_refused_records() for _ in "12"))
+    for stream in "inflight/a", "inflight/b":
+        assert (await _newest(cron, stream))["kind"] == "closed"
+
+
+async def test_record_that_hangs_holds_up_no_other_refused_one(
+    monkeypatch, stateful_cron
+):
+    second = _REBOOT_KEEPALIVE_JOB.replace("name: r", "name: s")
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB + second.removeprefix("\njobs:\n")
+    )
+    answer, written = asyncio.Event(), []
+
+    async def append_record(stream, record, **kwargs):
+        if stream == "inflight/r":
+            await answer.wait()
+        written.append(stream)
+
+    monkeypatch.setattr(cron.state_backend, "append_record", append_record)
+    cron._refused_inflight = {"r": True, "s": False}  # r has ended for good
+    cron._inflight_named["s"] = _process_run(cron.cron_jobs["s"])
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr("cronstable.cron.STATE_OP_TIMEOUT", 0.01)
+            await asyncio.wait_for(cron._repeat_refused_records(), 10)
+        assert written == ["inflight/s"]
+    finally:
+        answer.set()
+    await _drain_state_writes(cron)
+    assert written == ["inflight/s", "inflight/r"]
+
+
+async def test_canceled_boot_run_gets_no_retry_after_a_crash(stateful_cron):
+    # the crash can come while the process is still ending
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    attempts = []
+
+    async def cancel():
+        await _drain_state_writes(cron)
+        attempts.append((await _newest(cron, "inflight/r"))["attempt"])
+
+    run = SimpleNamespace(
+        config=cron.cron_jobs["r"],
+        started_at=_now_utc(),
+        ended=False,
+        retry_state=SimpleNamespace(count=2),
+        cancel=cancel,
+    )
+    cron.running_jobs["r"].append(run)
+    cron._inflight_named["r"] = run
+    await cron.cancel_job_by_name("r")
+    assert attempts == [None]
+
+
+async def test_interrupted_boot_run_that_this_daemon_ran_again(stateful_cron):
+    # it ran the job before the store came up
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    cron._sla_last_start["r"] = _now_utc()
+    await _seed_orphan_open(cron, "r", attempt=0)
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    assert await _newest(cron, "retries/r") is None
+
+
+async def test_run_that_started_without_the_store_gets_a_record(
+    stateful_cron,
+):
+    # else an earlier daemon's record tells the next one to start a copy
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await _seed_orphan_open(cron, "r", attempt=0)
+    cron.running_jobs["r"].append(
+        SimpleNamespace(
+            config=cron.cron_jobs["r"],
+            started_at=_now_utc(),
+            retry_state=SimpleNamespace(count=0),
+            proc=SimpleNamespace(pid=7),
+        )
+    )
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    rec = await _newest(cron, "inflight/r")
+    assert (rec["kind"], rec["pid"]) == ("open", 7)
+
+
+@pytest.mark.parametrize(
+    "recorded, armed",
+    [
+        ({"attempt": 1}, False),
+        ({"attempt": None}, False),  # canceled, or no retry was waiting
+        ({"attempt": None, "suppliedParams": True}, True),
+        ({"suppliedParams": True}, True),  # older versions record no attempt
+    ],
+)
+@pytest.mark.parametrize("retries", [-1, 3])
+async def test_rearm_beside_a_surviving_process(
+    monkeypatch, stateful_cron, retries, recorded, armed
+):
+    # it stands in for the retry, unless someone started it with values
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB.replace("Retries: -1", f"Retries: {retries}")
+    )
+    await _seed_pending(cron, "r", 1, _now_utc() + datetime.timedelta(hours=1))
+    await _seed_orphan_open(
+        cron,
+        "r",
+        pid=os.getppid(),
+        started_at=_now_utc().isoformat(),
+        **recorded,
+    )
+    assert await cron._reboot_boot_gate(cron.cron_jobs["r"])  # the marker
+    await cron._reconcile_inflight()
+    await cron._rehydrate_retries()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "retries/r"))["kind"] == "pending"
+    assert ("r" in cron.retry_state) == armed
+
+
+@pytest.mark.parametrize("killed", [False, True])
+async def test_rearm_beside_busy_peers(monkeypatch, stateful_cron, killed):
+    # each host supervises its own copy, and this one starts again last
+    monkeypatch.setattr("cronstable.state._PRUNE_EVERY_APPENDS", 1)
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state="  topology: shared\n"
+    )
+    job, host = cron.cron_jobs["r"], cron._state_host
+    run = SimpleNamespace(retry_state=SimpleNamespace(count=2))
+    await cron.state_backend.append_record(
+        "reboot/r",
+        {"host": host, "bootId": "boot-A", "jobDigest": job_digest(job)},
+    )
+    if killed:
+        long_ago = _now_utc() - datetime.timedelta(hours=1)
+        await cron._persist_inflight_open(job, run, started_at=long_ago)
+    else:
+        await cron._persist_retry_pending(job, 3, _now_utc())
+    for write in (
+        lambda: cron._persist_inflight_open(job, run),
+        lambda: cron._persist_inflight_closed("r"),
+        lambda: cron._persist_retry_pending(job, 7, _now_utc()),
+        lambda: cron._retry_consume_ok("r", 7, quiet=True),
+    ):
+        for i in range(40):
+            cron._state_host = f"peer{i}"
+            await write()
+    await _seed_run_record(cron, "r", _now_utc(), "failure")
+    cron._state_host, cron._proc_token = host, "next daemon"
+    calls, cron.maybe_launch_job = _count_launcher()
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    state = cron.retry_state["r"]
+    assert state.count == 3
+    await state.task
+    assert calls == ["r"]
+
+
+@pytest.mark.parametrize("killed", [False, True])
+async def test_rearm_beside_a_peer_that_fails_again_and_again(
+    monkeypatch, stateful_cron, killed
+):
+    # its records don't push out the one that this host needs
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state="  topology: shared\n"
+    )
+    job, host = cron.cron_jobs["r"], cron._state_host
+    run = SimpleNamespace(retry_state=SimpleNamespace(count=2))
+    await cron._reboot_boot_gate(job)
+    if killed:
+        await cron._persist_inflight_open(job, run)
+    else:
+        await cron._persist_retry_pending(job, 3, _now_utc())
+    cron._state_host = "peer"
+    for _ in range(PEER_STREAM_KEEP // 2 + 20):
+        if killed:
+            await cron._persist_inflight_open(job, run)
+            await cron._persist_inflight_closed("r")
+        else:
+            await cron._persist_retry_pending(job, 7, _now_utc())
+            await cron._retry_consume_ok("r", 7, quiet=True)
+    real_list = cron.state_backend.list_records
+
+    async def list_records(stream, *args, **kwargs):
+        assert stream != "retries/r"  # too much to read on a slow store
+        return await real_list(stream, *args, **kwargs)
+
+    monkeypatch.setattr(cron.state_backend, "list_records", list_records)
+    cron._state_host, cron._proc_token = host, "next daemon"
+    cron.maybe_launch_job = _count_launcher()[1]
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    assert cron.retry_state["r"].count == 3
+
+
+async def test_retry_of_an_interrupted_run_on_a_slow_store(
+    monkeypatch, stateful_cron
+):
+    # it is on record before the pass that reads the retries
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    await cron._reboot_boot_gate(cron.cron_jobs["r"])
+    await _seed_orphan_open(cron, "r", attempt=0)
+    append = cron.state_backend.append_record
+
+    async def slow(stream, *args, **kwargs):
+        if stream == "retries/r":
+            await asyncio.sleep(0.2)
+        return await append(stream, *args, **kwargs)
+
+    monkeypatch.setattr(cron.state_backend, "append_record", slow)
+    cron.maybe_launch_job = _count_launcher()[1]
+    cron._state_rehydrated = False
+    await cron._rehydrate_from_state()
+    assert "r" in cron.retry_state
+
+
+async def test_rearm_of_a_scheduled_job_that_a_peer_has_settled(
+    stateful_cron,
+):
+    # its retry can move between hosts, so the newest record of all counts
+    cron = await stateful_cron(_RETRY_JOB, extra_state="  topology: shared\n")
+    await cron._persist_retry_pending(cron.cron_jobs["j"], 1, _now_utc())
+    cron._state_host, host = "peer", cron._state_host
+    cron._persist_retry_settled("j", "succeeded", 1)
+    await _drain_state_writes(cron)
+    cron._state_host = host
+    await cron._rehydrate_retries()
+    assert "j" not in cron.retry_state
+
+
+@pytest.mark.parametrize("ran_here", [False, True])
+async def test_a_newer_run_beside_peers(stateful_cron, ran_here):
+    # it can be a peer's, unless this daemon ran the job too
+    cron = await stateful_cron(
+        _REBOOT_KEEPALIVE_JOB, extra_state="  topology: shared\n"
+    )
+    job, armed = cron.cron_jobs["r"], _now_utc()
+    cron._last_completed_at["r"] = armed + datetime.timedelta(seconds=1)
+    if ran_here:
+        cron._sla_last_start["r"] = armed
+    rec = {
+        "attempt": 1,
+        "notBefore": armed.isoformat(),
+        "jobDigest": job_digest(job),
+    }
+    retry = cron._validate_pending_retry("r", job, rec)
+    assert (retry is None) == ran_here
 
 
 async def test_rearm_superseded_by_newer_run(stateful_cron):
@@ -1158,11 +2609,11 @@ async def test_reboot_gate_skips_when_previous_run_still_alive(
     monkeypatch.setattr(platform_mod, "os_boot_time", lambda: None)
     cron = await stateful_cron(_REBOOT_JOB)
     await _seed_orphan_open(
-        cron, "r", pid=os.getpid(), started_at=_now_utc().isoformat()
+        cron, "r", pid=os.getppid(), started_at=_now_utc().isoformat()
     )
     await cron._reconcile_inflight()
     pid, _started = cron._boot_survivors["r"]
-    assert pid == os.getpid()
+    assert pid == os.getppid()
     calls, fake = _count_launcher()
     cron.maybe_launch_job = fake  # type: ignore[method-assign]
     await cron._spawn_reboot_jobs()
@@ -1212,8 +2663,72 @@ async def test_reconcile_closes_record_whose_pid_was_recycled(stateful_cron):
     assert rec["kind"] == "closed"
 
 
-async def test_recycled_pid_at_the_gate_releases_the_survivor(
+@pytest.mark.parametrize(
+    "keep_order, started, boot, kind, saved",
+    [
+        # a restarted container hands out the same pids within seconds
+        (True, 101, "boot-A", "closed", 1),
+        (True, None, "boot-A", "closed", 1),  # to the daemon itself
+        # after a change of the clock, this can still be the recorded run
+        (True, 99, "boot-A", "closed", None),
+        (False, 101, "boot-A", "closed", None),
+        (True, -1, "boot-A", "open", None),
+        # another process has the pid since a reboot
+        (True, -1, "boot-B", "closed", 1),
+        (True, -1, None, "open", None),  # the boot ID can't be read now
+    ],
+)
+async def test_reconcile_a_record_whose_pid_is_in_use(
+    monkeypatch, stateful_cron, keep_order, started, boot, kind, saved
+):
+    # the daemon starts 100 seconds after the recorded run
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    cron._process_start = _now_utc() + datetime.timedelta(seconds=100)
+    now, pid = _now_utc(), os.getppid() if started else os.getpid()
+    starts = {
+        pid: now.timestamp() + (started or 0),
+        os.getpid(): now.timestamp() + 100,
+    }
+    monkeypatch.setattr(platform_mod, "START_TIMES_KEEP_ORDER", keep_order)
+    monkeypatch.setattr(platform_mod, "process_start_time", starts.get)
+    monkeypatch.setattr(platform_mod, "os_boot_id", lambda: boot)
+    await _seed_orphan_open(
+        cron,
+        "r",
+        pid=pid,
+        started_at=now.isoformat(),
+        attempt=0,
+        bootId="boot-A",
+    )
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    assert ("r" in cron._boot_survivors) == (kind == "open")
+    assert (await _newest(cron, "inflight/r"))["kind"] == kind
+    rec = await _newest(cron, "retries/r")
+    assert (rec and rec["attempt"]) == saved
+
+
+async def test_reconcile_a_run_of_a_second_daemon_on_this_host(
     monkeypatch, stateful_cron
+):
+    # the later read can find a run that started after this daemon
+    cron = await stateful_cron(_REBOOT_KEEPALIVE_JOB)
+    now, pid = _now_utc(), os.getppid()
+    starts = {pid: now.timestamp(), os.getpid(): now.timestamp() - 100}
+    monkeypatch.setattr(platform_mod, "START_TIMES_KEEP_ORDER", True)
+    monkeypatch.setattr(platform_mod, "process_start_time", starts.get)
+    await _seed_orphan_open(
+        cron, "r", pid=pid, started_at=now.isoformat(), attempt=0
+    )
+    await cron._reconcile_inflight()
+    await _drain_state_writes(cron)
+    assert "r" in cron._boot_survivors
+    assert (await _newest(cron, "inflight/r"))["kind"] == "open"
+
+
+@pytest.mark.parametrize("started", [12345.0, 0.0])  # 0.0: a process group
+async def test_recycled_pid_at_the_gate_releases_the_survivor(
+    monkeypatch, stateful_cron, started
 ):
     # identity, not bare existence, is re-checked at consult time: a
     # survivor whose pid now carries a different process start time (the
@@ -1222,7 +2737,8 @@ async def test_recycled_pid_at_the_gate_releases_the_survivor(
     monkeypatch.setattr(platform_mod, "os_boot_id", lambda: "boot-A")
     cron = await stateful_cron(_REBOOT_JOB)
     # a live pid recorded with a deliberately wrong start time = recycled
-    cron._boot_survivors["r"] = (os.getpid(), 12345.0)
+    monkeypatch.setattr(platform_mod, "process_group_exists", lambda _: True)
+    cron._boot_survivors["r"] = (os.getpid(), started)
     calls, fake = _count_launcher()
     cron.maybe_launch_job = fake  # type: ignore[method-assign]
     await cron._spawn_reboot_jobs()
@@ -3145,6 +4661,23 @@ async def test_pause_whose_durable_append_fails_is_not_reverted(stateful_cron):
     assert rec["kind"] == "paused"
     assert rec["by"] == "parker"
     assert cron._pause_pending_writes == {}
+
+
+async def test_a_held_pause_does_not_undo_a_later_resume(stateful_cron):
+    # Another node resumes the job while this one has no store.
+    cron = await stateful_cron(_PAUSE_JOB)
+    backend, cron.state_backend = cron.state_backend, None
+    await cron.pause_job_by_name("p", duration=3600)
+    later = _now_utc() + datetime.timedelta(seconds=1)
+    await backend.append_record(
+        "paused/p", {**_peer_resume_record(), "at": later.isoformat()}
+    )
+    cron.state_backend = backend
+    cron._pause_periodic()
+    await _drain_state_writes(cron)
+    assert (await _newest(cron, "paused/p"))["kind"] == "resumed"
+    await cron._refresh_pauses_from_store()
+    assert cron._pause_active("p") is None
 
 
 async def test_buffered_pause_does_not_outlive_a_resume_taken_stateless(

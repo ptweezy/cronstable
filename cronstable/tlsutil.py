@@ -296,14 +296,14 @@ def file_signature(path: str) -> tuple[int, int] | None:
     """
     try:
         st = os.stat(path)
-    except OSError:
+    except (OSError, ValueError):
         return None
     return (st.st_mtime_ns, st.st_size)
 
 
 def tls_file_signature(
     tls: Mapping[str, Any], keys: Sequence[str]
-) -> dict[str, tuple[int, int] | None]:
+) -> dict[str, tuple[str, tuple[int, int] | None] | None]:
     """A cheap on-disk fingerprint of the ``keys`` named in ``tls``.
 
     An SSL context is built once and loads the certificate and key into
@@ -316,15 +316,18 @@ def tls_file_signature(
     An absent or ``None`` entry (an optional ``clientCa``) records ``None``
     rather than raising, so an optional-material block is safe to pass whole.
     """
-    out: dict[str, tuple[int, int] | None] = {}
+    out: dict[str, tuple[str, tuple[int, int] | None] | None] = {}
     for key in keys:
         path = tls.get(key)
-        out[key] = file_signature(path) if path else None
+        # with the path, because another file can have the same size and time
+        out[key] = (path, file_signature(path)) if path else None
     return out
 
 
 def contexts_loadable(*builders: Callable[[], ssl.SSLContext]) -> bool:
-    """True if every builder runs without :exc:`OSError` / :exc:`ssl.SSLError`.
+    """True if every builder runs without :exc:`OSError`, which includes
+    :exc:`ssl.SSLError`, and without the :exc:`ValueError` for a path that a
+    system call can't take.
 
     A side-effect-free dry run: the contexts are built and discarded.  Used
     before tearing a running listener down for new material, because a
@@ -336,7 +339,7 @@ def contexts_loadable(*builders: Callable[[], ssl.SSLContext]) -> bool:
     for build in builders:
         try:
             build()
-        except (OSError, ssl.SSLError):
+        except (OSError, ValueError):
             return False
     return True
 

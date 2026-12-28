@@ -324,7 +324,7 @@ class RunLimits:
         self._stats: dict[str, Any] = {}
         self._final: LimitsRecord | None = None
         self._attach_task: asyncio.Future | None = None
-        self._finish_task: asyncio.Future | None = None
+        self._finish_task: asyncio.Future[LimitsRecord] | None = None
         if refused:
             self._final = self._build()
 

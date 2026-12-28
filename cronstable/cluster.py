@@ -42,7 +42,7 @@ from typing import (
 import aiohttp
 from aiohttp import web
 
-from cronstable import _gzip, _json, tlsutil
+from cronstable import _gzip, _json, netutil, tlsutil
 from cronstable.config import ClusterConfig
 from cronstable.fingerprint import SCHEME_VERSION
 from cronstable.leadership import LeadershipBackend
@@ -1371,8 +1371,13 @@ class ClusterManager(LeadershipBackend):
             # (see MAX_ADVERTISED_CANDIDATE_NAMES).
             "quorate_vouched": self._capped_vouched(),
             # per-job run summaries for the poller's fleet view.
-            # Observability only, never an election input; capped.
-            "job_summaries": job_summaries,
+            # Observability only, never an election input; capped, and
+            # filtered like advertised_ran_jobs().
+            "job_summaries": {
+                name: summary
+                for name, summary in job_summaries.items()
+                if name.isprintable()
+            },
             "job_summaries_truncated": summaries_truncated,
         }
         # node stats deliberately do not ride this body: they travel as the
@@ -1410,14 +1415,10 @@ class ClusterManager(LeadershipBackend):
     def _encode_peer_body(payload: dict[str, Any]) -> bytes:
         """Serialise a /peer payload to the bytes we will send.
 
-        orjson-accelerated with a stdlib fallback. The ETag hashes a
-        canonical projection of the payload (see :meth:`_peer_etag`), not
-        these bytes, so the encoder choice cannot affect 304 matching.
+        The ETag hashes a canonical projection of the payload (see
+        :meth:`_peer_etag`), not these bytes.
         """
-        try:
-            return _json.dumps_bytes(payload)
-        except _json.UnsupportedValue:
-            return json.dumps(payload).encode("utf-8")
+        return _json.response_bytes(payload)
 
     @staticmethod
     def _peer_etag(
@@ -1625,7 +1626,7 @@ class ClusterManager(LeadershipBackend):
                 web.post("/reboot-ran", self._handle_reboot_ran),
             ]
         )
-        runner = web.AppRunner(app)
+        runner = web.AppRunner(app, shutdown_timeout=netutil.SHUTDOWN_TIMEOUT)
         await runner.setup()
         try:
             host, port = _split_host_port(self.config["listen"])
@@ -2001,9 +2002,9 @@ class ClusterManager(LeadershipBackend):
         try:
             data = _json.loads(raw)
         except (ValueError, RecursionError):
-            # unparseable JSON or a deeply-nested document (RecursionError
-            # is not a ValueError): a failed observation; letting it escape
-            # would skip record_failure and freeze the peer's stale view.
+            # unparseable JSON or a deeply nested document: a failed
+            # observation; letting it escape would skip record_failure and
+            # freeze the peer's stale view.
             self.view.record_failure(
                 host, "invalid JSON in /peer response", untrusted=False
             )
@@ -2199,14 +2200,17 @@ class ClusterManager(LeadershipBackend):
                 and peer.ran_reboot_jobs
             ):
                 jobs |= peer.ran_reboot_jobs
-        return jobs
+        # A peer ignores an unprintable name, and refuses the whole message
+        # over one with a lone surrogate, which a YAML escape can give.
+        return {job for job in jobs if job.isprintable()}
 
     def reboot_ran(self, job_name: str) -> bool:
         """Whether ``job_name`` already ran in the cluster (this config).
 
         The same question :meth:`advertised_ran_jobs` answers, under
         identical gates, as a membership test that stops at the first hit
-        instead of materialising the whole union.
+        instead of materialising the whole union.  It answers for an
+        unprintable name too, which that method leaves out.
         """
         my_id = self.get_job_set_id()
         ran_id = self._ran_jobs_job_set_id

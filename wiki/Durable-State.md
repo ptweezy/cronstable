@@ -118,7 +118,7 @@ serve otherwise) takes these sub-keys:
 | `maxArtifactBytes` | `67108864` | Cap on one artifact payload in bytes; a larger put is refused. |
 | `lockTtlSeconds` | `30` | TTL of a [job mutex/semaphore](#mutex-and-semaphore) lease, renewed by the daemon at a third of the TTL. Must be `>= 5`, for the same reason as `slotTtlSeconds`. |
 | `allowNonLoopbackBind` | `false` | Explicit opt-in required for `listen` to bind a non-loopback host. If you enable it on a plaintext `http://` address, the daemon logs a warning at startup: per-run bearer tokens and staged job secrets then cross the network in the clear. Give the endpoint an `https://` address with the `tls` rows that follow, or terminate TLS in front of it. |
-| `tls.cert` | *(none)* | Certificate (chain) an `https://` `listen` serves; required together with `tls.key`. The TLS context is built once at startup, so replacing these files takes effect on the next daemon restart. Client certificates are not required here: the per-run bearer token already authenticates the caller. See [listener TLS](Listener-TLS). |
+| `tls.cert` | *(none)* | Certificate (chain) an `https://` `listen` serves; required together with `tls.key`. When these files change, the next reload pass restarts the listener. Client certificates are not required here: the per-run bearer token already authenticates the caller. See [listener TLS](Listener-TLS). |
 | `tls.key` | *(none)* | Private key for `tls.cert`. |
 | `tls.ca` | *(none)* | Trust anchor handed to every job as `CRONSTABLE_STATE_CACERT`, so the [job-facing CLI](CLI-Reference#job-facing-state-commands) can verify a certificate no public root signed. It verifies the endpoint. It does not authenticate jobs, and a job has no way to turn verification off. |
 
@@ -135,7 +135,7 @@ history; its memory then resets on restart (see
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `onMissed` | `skip` | What to do about runs missed during daemon downtime, system sleep, or a long stall: `skip` (classic cron), `run-once` (coalesce into one launch), `run-all` (replay each missed slot, bounded). See [missed-run catch-up](#missed-run-catch-up). |
-| `startingDeadlineSeconds` | *(none)* | Bound on the catch-up window: missed slots older than this are dropped (must be `> 0` when set). Also bounds how stale a [pending retry](#restart-surviving-retries) may be and still re-arm. |
+| `startingDeadlineSeconds` | *(none)* | Bound on the catch-up window: missed slots older than this are dropped (must be `> 0` when set). Also bounds how stale a [pending retry](#restart-surviving-retries) may be and still re-arm, except for an `@reboot` job with `maximumRetries: -1`. |
 | `catchupJitterSeconds` | `0` | Deterministic per-job spread of boot backfills, so a fleet restart does not fire everything at once (must be `>= 0`). |
 | `onlyIfLastSucceeded` | `false` | Depends-on-past gate: skip scheduled fires while the job's most recent real outcome is a failure. See [depends-on-past](#depends-on-past-onlyiflastsucceeded). |
 | `archiveOutput` | `false` | Persist the job's captured output to the store, one archived record per finished run. See [output archival](#output-archival-and-secret-redaction). |
@@ -236,10 +236,11 @@ with no built-in rename:
 
 * **Writes never stall scheduling.** Durable writes are fire-and-forget
   background tasks; a failed write is dropped with a warning and counted
-  (`cronstable_state_dropped_writes_total`). The few *reads* on scheduling paths
-  (the depends-on-past gate, the catch-up watermark, rehydration) are bounded
-  by a 10-second timeout, past which the caller falls back. An unresponsive
-  NFS server degrades the stateful features, never job launches.
+  (`cronstable_state_dropped_writes_total`). The daemon writes the record of a
+  run in progress or of a retry again later. The few *reads* on scheduling
+  paths (the depends-on-past gate, the catch-up watermark, rehydration) are
+  bounded by a 10-second timeout, past which the caller falls back. An
+  unresponsive NFS server degrades the stateful features, never job launches.
 
 The layout under `<path>/<deploymentId>/`:
 
@@ -401,6 +402,16 @@ How the evaluation works:
   by occurrence, **in the job's own time zone frame, DST-safe**. A missed
   slot is what the live scheduler would have fired, not a naive interval
   division.
+* **A run after the start.** A `run-all` job counts from the last finished
+  run that began before this daemon first ran the job, so its own run, such as
+  a retry that was due in the meantime, hides none of the missed ones. If
+  leader election gives the job to one node, another node's runs of slots after
+  the start hide none either, and a node that takes the job over repeats no
+  backfill that another node has completed since the start. Under `run-once`, a
+  run after the start is the one late run.
+* **A run that waits in a [pool](Resource-Pools).** A scheduled run that is
+  still queued at the start runs from the queue, so its slot isn't missed. Its
+  `queueTimeout` starts again. Under `run-once`, it is the one late run.
 * **Startup needs a previous run or an open checkpoint.** A job with no
   record under this store has no reference point at startup, so it schedules
   forward. Within a running daemon, the next-fire index supplies that
@@ -424,12 +435,19 @@ How the evaluation works:
   instead of silently forfeiting the owed runs. A backfill that a pause or
   a change of ownership stopped part-way leaves its checkpoint open, and
   the next restart of the node that owns the job resumes it the same way.
+  A graceful shutdown waits for a running backfill run. If that run is the
+  last one owed and succeeds, the checkpoint closes, and the next start
+  doesn't repeat it. A run in a pool closes it even if the run fails. If a
+  slot falls due while the shutdown waits, the checkpoint stays open from that
+  slot on, unless leader election gives the slot to the next leader or another
+  daemon on the same store has closed the checkpoint.
   An evaluation that owes nothing closes any checkpoint still open,
   including the pin a pause leaves (see
   [Pausing Jobs](Pausing-Jobs#what-a-pause-does)), so a later restart does
   not resume it. The trade is at-least-once: a crash between the last
   backfill launch and the `close` record replays, and the boot that resumes
-  a cycle recounts it from its watermark.
+  a cycle recounts it from its watermark. If the backfill run of a `run-once`
+  job in a pool has ended, that boot counts from the job's last run instead.
   Scheduled [DAGs](Orchestration-and-DAGs) keep the same discipline in their
   own `catchup-dag/<dag>` streams.
 * **Backfilled runs do not retry.** Each backfilled launch
@@ -472,22 +490,36 @@ instead of a silent gap:
 
 * **Open and closed records.** When a run starts and the job has no live
   instance on the node, an `open` record that names the run (host, a
-  per-process token, pid, start instant, job digest) lands in the job's
-  `inflight/<job>` stream. While a run of the job on the node is still to be
-  recorded, the node's newest record is an `open` record that names one of
-  those runs. When the daemon records the run that the record names and
+  per-process token, pid, OS boot, start, job digest, retry attempt) lands in
+  the job's `inflight/<job>` stream. While a run of the job on the node is
+  still to be recorded, the node's newest record is an `open` record that names
+  one of those runs. When the daemon records the run that the record names and
   other runs of the job remain, it writes another `open` record for one of
   them, a run that is still live ahead of one that has ended, with that
   run's pid and the instant it started. A `closed` record follows the last
   run. After a crash, the reconciled row therefore names a run that has no
-  row of its own. This is on for every job whenever `state` is configured,
-  with no per-job option. On a request-billed mount the cost is up to two
-  extra fire-and-forget writes (plus a prune) per run: at most one `open`
-  record when a run starts, and at most one record when a run is recorded.
+  row of its own. If the write of an `open` record fails or takes too long,
+  the daemon repeats it about once a minute while the run lasts. The limit is
+  10 seconds, or a minute for a [supervised](#restart-surviving-retries)
+  process, which a crash without the record leaves down. The daemon also repeats
+  a failed `closed` record of such a process if the process gets no retry, so
+  that a later start doesn't run it again. It repeats these writes one after the
+  other, because running jobs need the store too. This is on for every job
+  whenever `state` is configured, with no per-job option. On a request-billed
+  mount the cost is a few extra fire-and-forget writes (plus prunes) per run: at
+  most one `open` record when a run starts, and at most one record when a run is
+  recorded. Each request to cancel a run adds an `open`
+  record without a retry attempt. A [supervised](#restart-surviving-retries)
+  command that ends while a process that it started keeps the output open can
+  add one too.
 * **Same-host reconciliation at rehydration.** Once per backend start (after
   the ledger warm, before the retry re-arm), an `open` record from *this
   host* whose writing process is gone is closed (reason `reconciled-crash`)
-  and a synthetic ledger row appended. Three guards keep live runs safe:
+  and a synthetic ledger row appended. If the daemon can't read a job's records
+  then, it does this for the job later, in passes about once a minute. If you
+  disable the job of a [supervised](#restart-surviving-retries) process in the
+  meantime, the process starts once you enable the job again. Three guards keep
+  live runs safe:
 
   * a record written by this very process is skipped (a `state`-section
     reload rebuilds the backend under live runs);
@@ -498,11 +530,43 @@ instead of a silent gap:
   The pid guard checks identity, not bare existence. It compares the start
   time of the process that holds the recorded pid with the record's
   `startedAt` plus 60 seconds: a process that started later is a recycled
-  pid, not that run, and the record is closed like any other crash. An
-  `open` record written when a run starts carries the instant it is written
-  as `startedAt`. One written when the daemon records the run that the
-  previous record named carries the instant the run that it names started.
+  pid, not that run, and the record is closed like any other crash. A clock
+  that was set forward gives the same picture, so no retry follows. On Linux,
+  a pid is recycled for certain if the machine has rebooted since the run
+  started, or if the process started after the daemon: start times keep their
+  order when the clock changes, and a restarted container hands out the same
+  pids again. An `open` record written when a run starts
+  carries the instant it is written as `startedAt`. One written when the
+  daemon records the run that the previous record named carries the instant
+  the run that it names started.
 
+* **An interrupted run of a supervised process is retried.** The
+  [boot marker](#reboot-once-per-os-boot) keeps an `@reboot` job from
+  starting twice during one OS boot. For a job with
+  [`maximumRetries: -1`](Failure-Detection-and-Retries#restart-a-long-running-process),
+  same-host reconciliation therefore counts the interrupted run as a failed
+  attempt and saves the next retry. The delay of the retry counts from the start
+  of the run: a process that ran for longer starts at once, and one that takes
+  the daemon down each time backs off. With `concurrencyScope: cluster`, the
+  retry waits for at least `slotTtlSeconds`, until the slot of the crashed
+  daemon is free. The run of a [pooled](Resource-Pools) job starts again from
+  its queue entry instead, unless its queue deadline has passed.
+
+  A process that the command started can outlive the command and the daemon,
+  such as a server that a start script leaves behind. While a process of the
+  command's process group runs, the daemon logs a warning, starts nothing, and
+  leaves the record open for its next start. If the crashed daemon saw the
+  command fail, the retry follows in any case. No retry follows a command that
+  succeeded and left a process that holds the output open outside its process
+  group, or any such process on Windows, because the daemon can't find that
+  process again. If the daemon crashes before it notices such a process, which
+  can take about 10 seconds, or if the group's last process ends or leaves it
+  more than a minute after the end of the command, a retry can start a second
+  copy.
+
+  No retry follows a manual start that carries no retry state, or a canceled
+  run. The interrupted run of an `@reboot` job without `maximumRetries: -1`
+  isn't repeated either, because it can have finished after the crash.
 * **Cross-host reconciliation on a slot takeover.** For a
   [`concurrencyScope: cluster`](Clustering-and-Leader-Election) job, the node
   that wins the job's slot lease fresh also closes a foreign holder's
@@ -611,8 +675,12 @@ daemon restarts. With `state` configured, retry state is persisted
 option:
 
 * **Arming persists a `pending` record** (stream `retries/<job>`) carrying
-  the attempt number, the **absolute** `notBefore` deadline, and the job's
-  per-job config digest.
+  the attempt number, the **absolute** `notBefore` deadline, the job's
+  per-job config digest, and the end of the failed run. If a stop on a slow
+  store loses that run's own record, catch-up goes by this one. For an
+  `@reboot` job with `maximumRetries: -1`, the daemon saves the record before
+  the failure report goes out, too, so a crash during the report doesn't lose
+  the retry.
 * **Record-before-run:** immediately before a retry launches, the record is
   settled (`launched`), so a crash right after the launch does not replay it.
   A pending retry is also settled when the job succeeds, a fresh scheduled run
@@ -624,7 +692,11 @@ option:
   sequence, and its success or cancellation settles nothing (see the
   [retry lifecycle](Failure-Detection-and-Retries#retry-lifecycle)).
 * **A graceful shutdown deliberately does *not* settle.** The pending record
-  is exactly what the next boot re-arms.
+  is exactly what the next boot re-arms. A run that fails during the shutdown
+  saves its next retry as a pending record too. A retry whose launch the
+  shutdown cancels is saved again, except one that waits under `Replace` for
+  another node to give up the cluster-wide slot. If the retry's process is
+  already starting, the shutdown waits for that run instead.
 
 On boot, a pending record **resumes the retry sequence at its saved position**:
 the task sleeps only the *remaining* time to `notBefore` (zero if the
@@ -642,16 +714,23 @@ A pending record is **settled instead of re-armed** when:
 * the job was **removed or disabled**;
 * the retry **budget is exhausted** under the current config;
 * the record is **older than the job's `startingDeadlineSeconds`** (when
-  set), the same "not worth replaying" bound catch-up honors;
+  set), the same "not worth replaying" bound catch-up honors. A supervised
+  process, described later in this section, has no such bound;
 * for an `@reboot` job, the machine **actually rebooted**: the fresh boot run
   supersedes the previous retry sequence.
 
 If a saved retry's validity is ambiguous, cronstable settles it rather than
-risk launching a duplicate. Persistence has its own failure window: the initial
-`pending` record is written asynchronously, so a crash before the write
-completes can prevent that retry from being restored. Rejected writes increment
-`cronstable_state_dropped_writes_total{kind="retry"}`. A failed `launched` write
-follows [`onStoreUnavailable`](#when-the-store-is-unavailable-onstoreunavailable):
+risk launching a duplicate. The exception is an `@reboot` job whose
+[boot marker](#reboot-once-per-os-boot) can't be read: its retry is re-armed
+and takes the place of the boot run. Persistence has its own failure window:
+the initial `pending` record is written asynchronously, so a crash before the
+write completes can prevent that retry from being restored. Rejected writes
+increment `cronstable_state_dropped_writes_total{kind="retry"}`. While the retry
+waits, the daemon repeats a rejected `pending` record about once a minute and
+when it stops. On a shared store, it does so only for an `@reboot` job, because
+the record could hide a newer one of another node. A failed `launched` write
+follows
+[`onStoreUnavailable`](#when-the-store-is-unavailable-onstoreunavailable):
 `degrade` permits the launch despite the risk of replay after a restart, while
 `fail-closed` defers it.
 
@@ -663,7 +742,24 @@ retry was lost with the old process). With a store, when the
 [boot marker](#reboot-once-per-os-boot) shows the boot run already happened
 during *this* OS boot, the pending retry is re-armed instead of superseded,
 so the supervised process keeps getting restarted across cronstable's own
-restarts.
+restarts. That includes a process that ends together with the daemon: one that
+fails during a graceful shutdown, and one that a crash or a `SIGKILL`
+[interrupts](#in-flight-runs-and-crash-reconciliation). On a shared store, each
+host restarts its own copy of the process. The host name tells the copies apart,
+so each running daemon needs its own, and a new container starts after the old
+one of the same name has stopped. Under
+[leader election](Clustering-and-Leader-Election#reboot-jobs-under-leader-election),
+the job needs `clusterPolicy: EveryNode`: the boot run of a `Leader` or
+`PreferLeader` job has no boot marker, so its process can stay down after a
+restart. On a shared store, a job with a [`pool`](Resource-Pools) needs
+`clusterPolicy: EveryNode`, too. Otherwise, another host can take its run from
+the queue and start a second copy there. A container that runs a job with a pool
+needs a fixed host name. If a new container has a new name, the queue and the
+boot run can start one copy each. With `clusterPolicy: EveryNode`, the
+interrupted run waits for the old name instead, and the work behind it in the
+pool waits too, until the run's `queueTimeout` ends. A process that exits with
+`0` has succeeded and stays down (see
+[restart a long-running process](Failure-Detection-and-Retries#restart-a-long-running-process)).
 
 **Cross-node retry resume.** A shared store also lets another node resume
 pending retries after a failure or ownership change. Resume is active only
@@ -767,13 +863,22 @@ and every `@reboot` job runs again. With `state` configured, a standalone
   may predate this build, or the boot instant may be unknowable), because the
   one-shot is still running. The remembered pid is pinned to its process
   start time, so a pid the OS recycled never counts as the survivor. The skip
-  leaves the marker stream exactly as it was, so if the survivor dies before
-  the next daemon start, the marker alone decides then, erring at-least-once.
+  leaves the marker stream exactly as it was, and the daemon doesn't watch the
+  survivor. If it dies, the next daemon start decides. A supervised process
+  starts again as a
+  [retry of the interrupted run](#in-flight-runs-and-crash-reconciliation).
+  Any other job runs again only when no marker covers this boot. The queue of a
+  [pool](Resource-Pools) checks for no survivor: it starts an interrupted run
+  again about 30 seconds after the crash, unless its queue deadline has passed.
+  After a restart of the computer, a supervised process starts once on its host:
+  on Linux, the boot run starts it at once, and on other systems, the queue
+  does.
 * **Store trouble follows the policy.** When the marker cannot be read or
   written, the daemon runs the job anyway under the default `degrade`
   (at-least-once, exactly the stateless behavior). Under
   `onStoreUnavailable: fail-closed`, an unverifiable marker skips the boot
-  run.
+  run. Under both policies, a [pending retry](#restart-surviving-retries) that
+  is re-armed takes the place of the boot run.
 
 Cluster mode is unaffected: `Leader`/`PreferLeader` `@reboot` deferral and
 dedupe under `electLeader` keep working through the gossip/lease `reboot_ran`
@@ -931,13 +1036,14 @@ their state to the collector.
 
 On a request-billed shared mount, a busy store (many jobs, tight schedules,
 archived output) has a literal price. `state.maxOpsPerSecond` puts a token
-bucket over **every backend operation except lease operations** (burst = one
-second's tokens). Operations past the rate queue rather than fail. The delay
-is invisible to job scheduling: writes are already background tasks, and
-bounded reads still honor their timeout. [Workflow](Orchestration-and-DAGs)
-scheduling waits for its store operations, as described later in this
-section. The throttling is observable as
-`cronstable_state_throttled_ops_total` /
+bucket over **every backend operation except those on leases and boot
+markers** (burst = one second's tokens). Operations past the rate wait. Most of
+them have a time limit, so a cap that is too low loses some, as described later
+in this section. Except after a restart or an edit of `state:`, for retries, and
+while jobs enter a pool, the delay is invisible to job scheduling: writes are
+already background tasks, and bounded reads still honor their timeout.
+[Workflow](Orchestration-and-DAGs) scheduling waits for its store operations.
+The throttling is observable as `cronstable_state_throttled_ops_total` /
 `cronstable_state_throttle_wait_seconds_total`.
 `0` (the default) disables the limiter, the right choice for a local
 directory.
@@ -946,7 +1052,45 @@ Lease operations bypass the bucket deliberately: a lease renew queued behind
 a burst of bulk writes could overshoot its TTL, expiring a live holder's
 lease and double-running the very job the lease exists to fence. The
 coordination traffic is a handful of small operations per running slot-gated
-job, so exempting it costs little.
+job, so exempting it costs little. The
+[boot markers](#reboot-once-per-os-boot) of `@reboot` jobs bypass it too,
+because a start that can't read one within 10 seconds can run a finished job
+again. At a stop, the limit ends after the current scheduling pass, because the
+last records have to be in the store before the exit.
+
+The records of retries and of runs in progress let up to three other operations
+go first, because a start writes several of these records for each
+[supervised process](#restart-surviving-retries). Otherwise, they could keep the
+records of other jobs out of the store. A crash loses the records that still
+wait, so a supervised process that started or failed shortly before the crash
+can stay down, and one that had just finished can run again.
+
+After a restart, a low cap can delay a supervised process by a few minutes. The
+starting daemon reads the saved retry of each job. After a crash, it also saves
+a retry for each process that the crash ended. If one of these operations takes
+longer than 10 seconds, including the wait for the cap, the daemon logs a
+warning such as `retry re-arm timed out reading <job>` and comes back to the
+jobs that are left about once a minute. At `maxOpsPerSecond: 1`, about 10 jobs
+can be enough for that. A store that takes that long to answer has the same
+effect without a cap.
+
+The daemon drops a run record that it can't write within 10 seconds, including
+the wait for the cap, and logs `failed to persist run record for <job>`. At
+`maxOpsPerSecond: 1`, several jobs that end at the same time can cause that,
+and so can a restart with about 10 supervised processes. A job with
+[`onMissed`](#missed-run-catch-up) can then repeat the run after the next
+restart.
+
+A low cap can drop or end runs of jobs in a [pool](Resource-Pools), because
+each operation on a pool gets 5 seconds, including the wait for the cap. A
+scheduled run that can't enter the queue in that time is dropped with a
+warning. Jobs that are due later wait until all runs that are due together have
+entered their pools, so a job without a pool can start several seconds late
+too. The daemon also renews the claim of each running job about once a second.
+If a renewal takes longer than those 5 seconds, the daemon counts the claim as
+lost and cancels the process. Set the cap to at least five times the number of
+jobs that start at the same time, in a pool or not. Count each pooled job that
+runs at that time too.
 
 A low cap slows workflow
 [run retention](Orchestration-and-DAGs#retention-and-gc). A retention batch
@@ -973,12 +1117,15 @@ A low cap also delays scheduled workflow runs. A node's workflow service
 pass waits for its store operations, including the retention pass, and the
 node creates no scheduled run while a pass is in flight. At
 `maxOpsPerSecond: 1`, a retention pass takes about 2 seconds for each run it
-deletes, at two rate-limited operations for each run. A fire that a pass
-delays by 10 seconds or more resumes at the current slot: the daemon logs
-`its next fire fell <N>s behind`, creates the run only if the current time
-still matches the schedule, and leaves the slots in between to the
-workflow's [`onMissed`](#missed-run-catch-up) policy, which skips them by
-default.
+deletes, at two rate-limited operations for each run. If you raise the cap
+during a pass, the new cap applies to the rest of that pass. An edit of
+`state:` delays the scheduled runs of workflows and jobs, because the daemon
+first reads the records of each job, with two or three rate-limited operations
+for each job. A workflow's fire that is delayed by 10 seconds or more resumes
+at the current slot: the daemon logs `its next fire fell <N>s behind`, creates
+the run only if the current time still matches the schedule, and leaves the
+slots in between to the workflow's [`onMissed`](#missed-run-catch-up) policy,
+which skips them by default.
 
 ## Job-facing state
 
@@ -1016,6 +1163,21 @@ strings; an unknown scheduled time is the empty string):
 The commands read these; you rarely touch them directly. Set
 `state.jobApi.enabled: false` to keep the durable scheduler features while
 injecting nothing and running no endpoint.
+
+An edit of `state:` that keeps the store (the same `path` and `deploymentId`)
+doesn't interrupt running jobs: their commands, secrets, and locks keep
+working. Workflow runs continue, and those that fall due meanwhile start as soon
+as the edit is applied. If that takes 10 seconds or more, see
+[Rate limiting](#rate-limiting-maxopspersecond). To replace the certificate, see
+[Certificate rotation](Listener-TLS#certificate-rotation). If the edit changes
+`jobApi.listen` or sets `jobApi.enabled: false`, the jobs that started earlier
+lose their access, and the daemon holds their locks until their runs end. An
+edit that changes the store or removes `state:` also ends the access of running
+jobs. Their locks stay in the previous store and expire there, so another job
+can take the same lock while the first one still runs. Workflow runs in
+progress stay in the previous store, too, and don't continue in the new one. If
+the new store is available, a workflow run that is due at the moment of the edit
+starts there, unless this node or another one might already have started it.
 
 A [workflow](Orchestration-and-DAGs) task also sees the `CRONSTABLE_DAG_*`
 variables that identify its run, and one `CRONSTABLE_PARAM_<NAME>` variable
@@ -1126,9 +1288,10 @@ Without `--wait`, a taken lock returns immediately (exit `3`).
 For manual control, `cronstable lock acquire NAME` prints a hold token and
 `cronstable lock release TOKEN` frees it. The acquire reply also carries the
 lease's monotonic **fence** token, for a job that needs true fencing on top
-of the lock. The limit: like every distributed lock this is at-least-once. A
-holder that loses its lease to a store outage keeps running, and the fence is
-how a careful job fences its own writes.
+of the lock. The limit: like every distributed lock this is at-least-once. When
+a store outage or a sleep of the holder's computer outlasts the TTL, a job on
+another node can take the lock. The holder keeps running, and the fence is how
+a careful job fences its own writes.
 
 ### Artifact store
 
@@ -1314,16 +1477,16 @@ families (see [metrics with Prometheus](Metrics-with-Prometheus)):
 * `cronstable_state_throttled_ops_total` /
   `cronstable_state_throttle_wait_seconds_total`: the
   [`maxOpsPerSecond`](#rate-limiting-maxopspersecond) limiter (emitted once
-  nonzero; lease operations never show up here, because they
-  [bypass the bucket](#rate-limiting-maxopspersecond); a queued renew
-  could overshoot its TTL and double-run the job the lease fences);
+  nonzero; operations on leases and boot markers never show up here, because
+  they [bypass the bucket](#rate-limiting-maxopspersecond));
 * `cronstable_state_dropped_writes_total{kind}`: durable writes that failed
   and were dropped (`kind`: `run-record`, `checkpoint`, `retry`,
   `reboot-marker`, `inflight`, `counters`, `manifest`, `pause`, and
-  `overflow` for a write shed because 8192 writes are already pending).
-  **This is the one to
-  alert on**: a rising rate means the durable features are silently
-  degrading.
+  `overflow` for a write shed because 8192 writes are already pending). The
+  daemon repeats some [`inflight`](#in-flight-runs-and-crash-reconciliation)
+  and [`retry`](#restart-surviving-retries) writes, and each failed try counts.
+  **This is the one to alert on**: a rising rate means the durable features are
+  silently degrading.
 
 When a backend read fails at scrape time, the daemon omits the state families
 from that scrape (the job and daemon families still serve) rather than failing

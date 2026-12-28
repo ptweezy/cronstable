@@ -32,7 +32,7 @@ tasks accept the same pool options. Approval gates do not occupy slots.
 | `pool` | Unset | Pool that admits this job or task. |
 | `poolSlots` | `1` | Capacity consumed by one running instance. Must fit the pool. |
 | `queuePriority` | `0` | Higher integers run first. |
-| `queueTimeout` | `3600` | Maximum wait in seconds; a finite positive number. |
+| `queueTimeout` | `3600` | Maximum wait in seconds; a finite positive number. The wait of a scheduled run whose job has `onMissed: run-once` or `run-all` starts again when the daemon starts. |
 
 Within a priority, admission follows enqueue time, then queue ID. The head
 waits until all its slots are available. Lower-priority work also waits behind
@@ -42,7 +42,10 @@ need independent progress.
 `EveryNode` jobs and manual starts remain assigned to the daemon that queued
 them. Other daemons cannot claim these entries, even with spare capacity.
 They remain waiting if that node is unavailable, until it returns or their
-queue deadline expires. Leader-owned work can move to another eligible daemon.
+queue deadline expires. If a node fails while it runs such an entry, the entry
+returns to the queue and waits in the same way. All work behind it waits too,
+on every node. To end that wait, cancel the entry. Leader-owned work can move
+to another eligible daemon.
 
 `concurrencyPolicy` still applies when work reaches the front. `Forbid` keeps
 the entry waiting for the previous instance. A DAG task waiting for capacity
@@ -60,7 +63,9 @@ cancellation also invalidates queued retries in the state store. A manual start
 that supplies [run parameter](Commands-and-Environment#params) values is the
 exception: its success or cancellation leaves queued retries in place. Catch-up
 waits for each of its own queued runs to finish before admitting the next or
-closing its checkpoint; shutdown leaves unfinished work resumable.
+closing its checkpoint; shutdown leaves unfinished work resumable. A scheduled
+run that waits in the queue during a restart runs from there, and catch-up
+[leaves its slot out](Durable-State#missed-run-catch-up).
 
 Pool state cannot be read or written when the store raises an I/O error, a
 pool operation exceeds its 5-second bound, a pool document cannot be read
@@ -74,6 +79,15 @@ settlement it could not write. The next enqueue, retry check, or queue
 service pass that reaches the pool applies that settlement. A failed run and
 a due retry in that state are covered under
 [retry lifecycle](Failure-Detection-and-Retries#retry-lifecycle).
+
+If a pool rejects or drops the `@reboot` run of a job with
+[`maximumRetries: -1`](Failure-Detection-and-Retries#restart-a-long-running-process),
+the run becomes the job's first retry, so its process starts once the pool
+admits it. If the run waits longer than its `queueTimeout`, the process stays
+down until the computer restarts. To supervise the process again before that,
+change a setting of the job, such as `maximumDelay`, and restart cronstable. If
+you start the job by hand instead, cronstable doesn't restart the process when
+it ends.
 
 The dashboard's **Resource pools** card shows capacity, priorities, deadlines,
 and cancellation controls. `GET /pools` exposes the same data.
@@ -95,10 +109,10 @@ a crash or loss of coordination.
 The lease also bounds a completion that the daemon cannot write to the
 store. While retrying the write on subsequent passes, the daemon stops
 renewing the claim's lease. A write that succeeds before the lease expires
-records the completion. Once the lease expires (30 seconds after its last
-renewal), the entry returns to the queue with no completion recorded, and a
-finished job can be admitted and run again unless its queue deadline has
-already passed.
+records the completion. A daemon that is stopping makes one more attempt before
+it exits. Once the lease expires (30 seconds after its last renewal), the entry
+returns to the queue with no completion recorded, and a finished job can be
+admitted and run again unless its queue deadline has already passed.
 
 Changing capacity lets existing work drain at the stored capacity before
 admission switches to the configured capacity. New enqueue requests fail

@@ -33,6 +33,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Optional
 
+import aiohttp
 import pytest
 from aiohttp import web
 
@@ -55,7 +56,7 @@ from cronstable.job import (
     RunningJob,
     report_config_enabled,
 )
-from tests._helpers import _xwing_findable, requires_xwing
+from tests._helpers import _wait_until, _xwing_findable, requires_xwing
 from tests.conftest import _cron as _shared_cron
 
 try:
@@ -237,17 +238,52 @@ class _FloorCapRelayServer(_RelayServer):
         return web.json_response({"v": 1, "outcome": "forwarded"}, status=202)
 
 
-class _UndecodableRelayServer(_RelayServer):
-    """A relay whose error body is not the utf-8 its header claims."""
+class _LinkingRelayServer(_FloorCapRelayServer):
+    """A relay that sets a cookie and keeps every connection open."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cookies: list[dict[str, str]] = []
+        self.connections: list[Any] = []
 
     async def _handle(self, request: web.Request) -> web.Response:
-        self.requests.append(await request.json())
+        self.cookies.append(dict(request.cookies))
+        self.connections.append(request.transport)
+        response = await super()._handle(request)
+        response.set_cookie("seen", "1")
+        return response
+
+
+class _RedirectRelayServer(_RelayServer):
+    """A relay that redirects every POST to ``location``."""
+
+    def __init__(self, status: int, location: str) -> None:
+        super().__init__(status)
+        self.location = location
+
+    async def _handle(self, request: web.Request) -> web.Response:
         return web.Response(
-            body=b"\xff\xfe\xfd",
-            status=500,
-            content_type="text/plain",
-            charset="utf-8",
+            status=self.status, headers={"Location": self.location}
         )
+
+
+class _EndlessErrorRelayServer(_RelayServer):
+    """A relay whose error page starts, isn't UTF-8, and never ends."""
+
+    def __init__(self) -> None:
+        super().__init__(500)
+        self._over = asyncio.Event()
+
+    async def __aexit__(self, *exc) -> None:
+        self._over.set()
+        await super().__aexit__(*exc)
+
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(status=self.status)
+        await response.prepare(request)
+        await response.write(b"\xff\n" + b"x" * 4096)
+        await self._over.wait()
+        return response
 
 
 def _service(store, relay_url="http://127.0.0.1:1/unused") -> push.PushService:
@@ -747,8 +783,8 @@ def test_flap_id_drops_dag_run_fields():
 
 def test_approval_gates_have_no_flap_id():
     # Each gate is a one-shot request for a decision that the daemon
-    # notifies once, so no gate may count toward another's suppression.
-    # The collapse id still names each run's gate.
+    # notifies once per start, so no gate may count toward another's
+    # suppression.  The collapse id still names each run's gate.
     def gate(run_key, run_id, taskkey):
         return _event_payload(
             "approval_waiting",
@@ -945,6 +981,33 @@ def test_absent_suite_reads_as_x25519():
     assert push.public_device({"id": "d", "publicKey": None})["suite"] == (
         push.SUITE_X25519
     )
+
+
+@requires_pynacl
+@pytest.mark.parametrize("kind", ["file", "state"])
+async def test_a_record_without_an_id_is_named_by_its_key(
+    tmp_path, caplog, kind
+):
+    _, public_b64 = _device_keypair()
+    record = _pair_body(public_b64)
+    if kind == "file":
+        path = tmp_path / "devices.json"
+        path.write_text(json.dumps({"devices": [record]}), encoding="utf-8")
+        store: Any = push.FileDeviceStore(str(path))
+    else:
+        backend = _FakeStateBackend()
+        backend.docs[(push.PUSH_DOC_NAMESPACE, "x")] = record
+        store = push.StateDeviceStore(lambda: backend)
+    await _service(store).refresh()
+    (line,) = [m for m in caplog.messages if "damaged device record" in m]
+    assert str(push.key_fingerprint(public_b64)) in line
+
+
+def test_an_incomplete_record_is_listed_with_its_required_fields():
+    # docs/openapi.yaml: these are text, and createdAt is a date or null
+    row = push.public_device({"id": "d1"})
+    assert (row["name"], row["platform"], row["publicKey"]) == ("", "", "")
+    assert row["createdAt"] is None
 
 
 def test_public_device_flags_a_suite_this_node_cannot_seal(monkeypatch):
@@ -1989,9 +2052,43 @@ async def test_collapse_id_comes_from_the_persistent_salt(tmp_path):
             (tmp_path / "devices.json").read_text(encoding="utf-8")
         )
         opened = _open_sealed(private, first["ciphertext"])
-        assert first["collapseId"] == push.collapse_id(
-            opened, doc["collapseSalt"]
+        salt = push.device_salt(doc["collapseSalt"], "tok-abcdef")
+        assert first["collapseId"] == push.collapse_id(opened, salt)
+
+
+@requires_pynacl
+async def test_send_report_ids_differ_per_device(tmp_path):
+    # Ids that matched across devices would tell the relay which devices
+    # share an installation.  A second service over the registry, such as
+    # the same node after a restart, posts the same ids to each device.
+    _, public_b64 = _device_keypair()
+    async with _RelayServer() as relay:
+        service, _ = await _paired_service(tmp_path, relay.url, public_b64)
+        await _pair_extra(service, 0)
+        twin = _service(
+            push.FileDeviceStore(str(tmp_path / "devices.json")), relay.url
         )
+        for sender in (service, twin):
+            await sender.send_report(_FakeJobCtx(), False, {"enabled": True})
+    ids: dict[str, set[str]] = {}
+    for body in relay.requests:
+        ids.setdefault(body["device"], set()).update(
+            (body["collapseId"], body["flapId"])
+        )
+    first, second = ids.values()
+    assert len(first) == len(second) == 2
+    assert first.isdisjoint(second)
+
+
+def test_device_salt_follows_the_push_token():
+    salt = push.device_salt("secret", "ab12")
+    assert salt == push.device_salt("secret", "AB12")
+    assert salt != push.device_salt("secret", "ab13")
+    assert salt != push.device_salt("other", "ab12")
+    # A damaged record gets an id too.
+    for token in (None, 7, "\ud800"):
+        own = push.device_salt("secret", token)
+        assert len(push.collapse_id({"kind": "failure"}, own)) == 32
 
 
 @requires_pynacl
@@ -2021,7 +2118,8 @@ async def test_send_report_posts_a_flap_id_shared_across_runs(tmp_path):
     assert recovered["flapId"] != first["flapId"]
     doc = json.loads((tmp_path / "devices.json").read_text(encoding="utf-8"))
     opened = _open_sealed(private, first["ciphertext"])
-    assert first["flapId"] == push.flap_id(opened, doc["collapseSalt"])
+    salt = push.device_salt(doc["collapseSalt"], "tok-abcdef")
+    assert first["flapId"] == push.flap_id(opened, salt)
 
 
 @requires_pynacl
@@ -2057,7 +2155,7 @@ async def test_send_report_keys_flap_ids_on_the_node_name(tmp_path):
             )
     from_a, from_b, standalone, unnamed = relay.requests
     doc = json.loads((tmp_path / "devices.json").read_text(encoding="utf-8"))
-    salt = doc["collapseSalt"]
+    salt = push.device_salt(doc["collapseSalt"], "tok-abcdef")
     opened = [_open_sealed(private, r["ciphertext"]) for r in relay.requests]
     assert {o["host"] for o in opened} == {"cronstable"}
     assert len({r["collapseId"] for r in relay.requests}) == 1
@@ -2087,8 +2185,8 @@ async def test_send_test_carries_no_flap_id(tmp_path):
 
 @requires_pynacl
 async def test_send_report_posts_no_flap_id_for_an_approval_gate(tmp_path):
-    # The daemon notifies each gate once, so a gate the relay suppressed
-    # would wait unannounced.  Other events keep their flap id.
+    # The daemon notifies each gate once per start, so a gate the relay
+    # suppressed would wait unannounced.  Other events keep their flap id.
     _, public_b64 = _device_keypair()
 
     def event(name, **fields):
@@ -2169,6 +2267,109 @@ async def test_send_refits_to_a_relay_enforcing_the_floor_cap(
         r for r in caplog.records if "caps ciphertexts" in r.message
     ]
     assert len(warnings) == 1
+
+
+@requires_pynacl
+async def test_requests_to_the_relay_share_only_a_name_lookup(
+    tmp_path, monkeypatch
+):
+    # A shared cookie or connection would link two devices.  The re-fitted
+    # post is a second request on an alert's session.
+    loop = asyncio.get_running_loop()
+    lookup = loop.getaddrinfo
+    names = []
+
+    async def getaddrinfo(host, *args, **kwargs):
+        names.append(host)
+        return await lookup(host, *args, **kwargs)
+
+    # with aiodns installed, the default resolver doesn't ask the loop
+    monkeypatch.setattr(
+        "aiohttp.connector.DefaultResolver", aiohttp.ThreadedResolver
+    )
+    _, public_b64 = _device_keypair()
+    async with _LinkingRelayServer() as relay:
+        # aiohttp's default cookie jar ignores a host that is an IP address.
+        url = relay.url.replace("127.0.0.1", "localhost")
+        service, _ = await _paired_service(tmp_path, url, public_b64)
+        monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+        await asyncio.gather(
+            *(
+                service._send_payload(
+                    _alert_over_the_floor(), priority="time-sensitive"
+                )
+                for _ in range(2)
+            )
+        )
+    assert relay.cookies == [{}] * 4
+    assert len({id(connection) for connection in relay.connections}) == 4
+    assert names == ["localhost"]
+
+
+@requires_pynacl
+@pytest.mark.parametrize("status", [301, 307])
+async def test_a_redirect_from_the_relay_is_a_failed_delivery(
+    tmp_path, status
+):
+    # A client that follows a 301 turns the POST into a GET, which loses the
+    # alert.  One that follows a 307 posts wherever the relay says.
+    _, public_b64 = _device_keypair()
+    async with _RelayServer() as target:
+        async with _RedirectRelayServer(status, target.url) as relay:
+            service, _ = await _paired_service(tmp_path, relay.url, public_b64)
+            (outcome,) = await service._send_payload(
+                _alert_over_the_floor(), priority="time-sensitive"
+            )
+    assert target.requests == []
+    assert outcome["status"] == status
+    assert "push.relay.url" in outcome["error"]
+
+
+@requires_pynacl
+async def test_only_the_start_of_an_error_page_is_read(tmp_path):
+    # The relay picks the size of the page, and a small compressed one can
+    # unpack to more than the daemon's memory.
+    _, public_b64 = _device_keypair()
+    async with _EndlessErrorRelayServer() as relay:
+        service, _ = await _paired_service(tmp_path, relay.url, public_b64)
+        (outcome,) = await service._send_payload(
+            _alert_over_the_floor(), priority="time-sensitive"
+        )
+    # Quoted, so that the text can't start a log line of its own.
+    page = "\ufffd\n" + "x" * 510
+    assert outcome["error"] == "relay HTTP 500: {!r}".format(page)
+
+
+@requires_pynacl
+@pytest.mark.parametrize(
+    "reply, reason",
+    [
+        # aiohttp puts all the headers that arrived into its error...
+        (b"HTTP/1.1 500 x\r\nX-A: words\r\n", "Server disconnected"),
+        # ...and quotes a line that it can't parse.
+        (b"words " * 200 + b"\r\n\r\n", "400, message="),
+        (b"", "TimeoutError"),
+    ],
+    ids=["cut-off", "not-http", "silence"],
+)
+async def test_a_failed_request_gives_a_short_reason(tmp_path, reply, reason):
+    async def answer(reader, writer):
+        await reader.readuntil(b"}")  # the end of the request
+        writer.write(reply)
+        if not reply:
+            await reader.read()  # until the daemon gives up
+        writer.close()
+
+    _, public_b64 = _device_keypair()
+    async with await asyncio.start_server(answer, "127.0.0.1", 0) as relay:
+        url = "http://127.0.0.1:{}/".format(relay.sockets[0].getsockname()[1])
+        service, _ = await _paired_service(tmp_path, url, public_b64)
+        service.relay_timeout = 5.0 if reply else 0.2
+        (outcome,) = await service._send_payload(
+            _alert_over_the_floor(), priority="time-sensitive"
+        )
+    assert outcome["error"].startswith("relay unreachable: " + reason)
+    assert len(outcome["error"]) <= 512
 
 
 @requires_pynacl
@@ -2272,6 +2473,106 @@ async def test_one_bad_registry_key_does_not_break_the_fanout(
     ]
     assert len(failures) == 1
     assert "sealing failed" in failures[0]
+
+
+@requires_pynacl
+@pytest.mark.parametrize(
+    "field",
+    [
+        "id",
+        "name",
+        "platform",
+        "pushToken",
+        "publicKey",
+        "suite",
+        "createdAt",
+        "createdBy",
+    ],
+)
+async def test_a_damaged_record_costs_no_other_device_its_alerts(
+    tmp_path, caplog, field
+):
+    # A value of the wrong type in one record: the healthy device is still
+    # listed and paged, and the damaged one can be revoked.
+    _, public_b64 = _device_keypair()
+    damaged, healthy = (
+        _pair_body(public_b64)
+        | {"id": device_id, "pushToken": "tok-" + device_id}
+        for device_id in ("damaged", "healthy")
+    )
+    damaged[field] = ["leak"]
+    path = tmp_path / "devices.json"
+    path.write_text(
+        json.dumps({"version": 1, "devices": [damaged, healthy]}),
+        encoding="utf-8",
+    )
+    cron = _cron()
+    async with _RelayServer() as relay:
+        await cron.start_stop_push(
+            {
+                "relay": {"url": relay.url, "timeout": 5.0},
+                "devicesFile": str(path),
+            }
+        )
+        try:
+            service = push.get_service()
+            assert service is not None
+            await service.send_report(_FakeJobCtx(), False, {"enabled": True})
+            response = await cron._web_push_devices(_Req())
+            if field != "id":
+                await cron._web_push_revoke(_Req(match={"id": "damaged"}))
+        finally:
+            await cron.start_stop_push(None)
+    # The damaged device misses its alert only without a token or a key. An
+    # empty token still reaches the relay, which refuses it.
+    paged = {"tok-healthy"}
+    if field not in ("id", "pushToken", "publicKey"):
+        paged.add("tok-damaged")
+    assert {r["device"] for r in relay.requests} - {""} == paged
+    listed = json.loads(response.body)["devices"]
+    ids = ["healthy"] if field == "id" else ["damaged", "healthy"]
+    assert [d["id"] for d in listed] == ids
+    # null, because an empty text is no date
+    assert [d["createdAt"] for d in listed] == [None] * len(ids)
+    # said once over the two reads of the registry, and without the value
+    logged = [
+        r.getMessage()
+        for r in caplog.records
+        if "damaged device record" in r.getMessage()
+    ]
+    assert len(logged) == 1
+    assert "({} must be text)".format(field) in logged[0]
+    named = push.key_fingerprint(public_b64) if field == "id" else "damaged"
+    assert named is not None and named in logged[0]
+    assert "leak" not in caplog.text + json.dumps(listed)
+
+
+@requires_pynacl
+@pytest.mark.parametrize("kind", ["file", "state"])
+async def test_a_number_for_an_id_still_names_the_device(tmp_path, kind):
+    # Only the ID's type is wrong, so the phone is paged, listed with the
+    # ID as text, re-paired in place, and revoked.
+    _, public_b64 = _device_keypair()
+    record = _pair_body(public_b64) | {"id": 4820193746501928}
+    if kind == "file":
+        path = tmp_path / "devices.json"
+        path.write_text(
+            json.dumps({"version": 1, "devices": [record]}), encoding="utf-8"
+        )
+        store: Any = push.FileDeviceStore(str(path))
+    else:
+        backend = _FakeStateBackend()
+        backend.docs[(push.PUSH_DOC_NAMESPACE, str(record["id"]))] = record
+        store = push.StateDeviceStore(lambda: backend)
+    async with _RelayServer() as relay:
+        service = _service(store, relay.url)
+        await service.send_report(_FakeJobCtx(), False, {"enabled": True})
+    assert [r["device"] for r in relay.requests] == [record["pushToken"]]
+    assert [d["id"] for d in service.devices_payload()] == ["4820193746501928"]
+    fields = push.validate_pairing(_pair_body(public_b64))
+    assert (await service.pair(fields, None))[1] is False
+    assert await service.revoke("4820193746501928") is True
+    assert await store.load() == []
 
 
 @requires_pynacl
@@ -2467,16 +2768,24 @@ async def test_relay_fanout_is_concurrent(tmp_path):
 
 
 @requires_pynacl
-async def test_unexpected_error_stays_one_device_s_problem(tmp_path, caplog):
+async def test_unexpected_error_stays_one_device_s_problem(
+    tmp_path, caplog, monkeypatch
+):
     # Concurrency must not weaken the per-device isolation this module
     # promises. A leg that raises something the send path does not model
-    # (here the relay's error body is not the utf-8 it claims, so reading
-    # it raises UnicodeDecodeError) has to become that device's outcome;
-    # under gather an escapee would cancel the siblings still in flight.
+    # has to become that device's outcome; under gather an escapee would
+    # cancel the siblings still in flight.
     _, public_b64 = _device_keypair()
-    async with _UndecodableRelayServer() as relay:
+    async with _RelayServer() as relay:
         service, _ = await _paired_service(tmp_path, relay.url, public_b64)
         await _pair_extra(service, 0)
+        post = service._post_envelope
+
+        async def post_then_raise(*args):
+            await post(*args)
+            raise RuntimeError("unmodeled")
+
+        monkeypatch.setattr(service, "_post_envelope", post_then_raise)
         await service.send_report(_FakeJobCtx(), False, {"enabled": True})
         assert len(relay.requests) == 2  # neither device was cancelled
     failures = [
@@ -2485,7 +2794,7 @@ async def test_unexpected_error_stays_one_device_s_problem(tmp_path, caplog):
         if "delivery to device" in r.getMessage()
     ]
     assert len(failures) == 2
-    assert all("unexpected UnicodeDecodeError" in m for m in failures)
+    assert all("unexpected RuntimeError" in m for m in failures)
 
 
 @requires_pynacl
@@ -3574,7 +3883,7 @@ async def test_start_stop_push_reads_the_node_name_at_send_time(tmp_path):
             await cron.start_stop_push(None)
     standalone, on_a, on_b = relay.requests
     doc = json.loads((tmp_path / "devices.json").read_text(encoding="utf-8"))
-    salt = doc["collapseSalt"]
+    salt = push.device_salt(doc["collapseSalt"], "tok-abcdef")
     opened = _open_sealed(private, standalone["ciphertext"])
     assert opened["host"] == "cronstable"
     assert standalone["flapId"] == push.flap_id(opened, salt)
@@ -3640,6 +3949,186 @@ async def test_start_stop_push_state_store_tracks_backend(tmp_path):
     await service.store.upsert({"id": "d1", "name": "phone"})
     assert [d["id"] for d in await service.store.load()] == ["d1"]
     await cron.start_stop_push(None)
+
+
+@requires_pynacl
+@pytest.mark.parametrize("store_was_down", [False, True])
+async def test_an_alert_raised_while_the_daemon_starts_is_sent(
+    tmp_path, monkeypatch, store_was_down
+):
+    # Opening the store picks up the workflow runs that an earlier process
+    # left, which can raise alerts.  Push starts in between: after the
+    # store opens, because the registry is in it, and before those runs.
+    private, public_b64 = _device_keypair()
+    cfg = tmp_path / "c.yaml"
+    async with _RelayServer() as relay:
+        cfg.write_text(
+            "state:\n  path: {}\n"
+            "push:\n  relay:\n    url: {}\n"
+            "notify:\n  report:\n    push:\n      enabled: true\n"
+            "dags:\n  - name: deploy\n    tasks:\n"
+            "      - id: approve\n        type: approval\n".format(
+                tmp_path / "state", relay.url
+            ),
+            encoding="utf-8",
+        )
+        earlier = Cron(str(cfg))
+        loaded = await earlier.reload_config()
+        await earlier.start_stop_state(loaded.state_config)
+        await push.StateDeviceStore(lambda: earlier.state_backend).upsert(
+            _pair_body(public_b64) | {"id": "d1"}
+        )
+        await earlier._dag._create_doc(
+            earlier.cron_dags["deploy"], "run-1", None, "manual"
+        )
+        await earlier.start_stop_state(None)
+
+        cron = Cron(str(cfg))
+        if store_was_down:
+            # an earlier pass started push and could read no registry
+            await cron.start_stop_push(loaded.push_config)
+        push_was_up = []
+        rehydrate = cron._rehydrate_from_state
+
+        async def _rehydrate():
+            # an overdue retry can fail before the runs are picked up
+            push_was_up.append(push.get_service() is not None)
+            await rehydrate()
+
+        monkeypatch.setattr(cron, "_rehydrate_from_state", _rehydrate)
+        task = asyncio.create_task(cron.run())
+        try:
+            await _wait_until(lambda: relay.requests, tries=1000)
+        finally:
+            cron.signal_shutdown()
+            await asyncio.wait_for(task, timeout=30)
+            await cron.start_stop_push(None)
+    assert push_was_up == [True]
+    (request,) = relay.requests
+    opened = _open_sealed(private, request["ciphertext"])
+    assert (opened["event"], opened["run_key"]) == (
+        "approval_waiting",
+        "run-1",
+    )
+
+
+@requires_pynacl
+async def test_push_starts_on_a_daemon_without_a_state_section(tmp_path):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "push:\n  relay:\n    url: http://127.0.0.1:1/unused\n"
+        "  devicesFile: {}\n".format(tmp_path / "devices.json"),
+        encoding="utf-8",
+    )
+    cron = Cron(str(cfg))
+    task = asyncio.create_task(cron.run())
+    try:
+        await _wait_until(lambda: push.get_service() is not None, tries=1000)
+    finally:
+        cron.signal_shutdown()
+        await asyncio.wait_for(task, timeout=30)
+        await cron.start_stop_push(None)
+
+
+@requires_pynacl
+@pytest.mark.parametrize("timeout", [5.0, 6.0])
+async def test_a_reload_keeps_the_last_known_devices(tmp_path, timeout):
+    # An edit of `state:` opens the store again, and an edit of `push:`
+    # builds a new service. If the registry can't be read then, an alert
+    # still goes to the devices known before it, under the same relay id.
+    _, public_b64 = _device_keypair()
+    devices = tmp_path / "devices.json"
+    state: Any = {
+        "path": str(tmp_path / "state"),
+        "jobApi": {"enabled": False},
+    }
+    cron = _cron()
+    async with _RelayServer() as relay:
+        push_config = {
+            "relay": {"url": relay.url, "timeout": 5.0},
+            "devicesFile": str(devices),
+        }
+
+        async def alert():
+            service = push.get_service()
+            assert service is not None
+            await service.send_report(_FakeJobCtx(), False, {"enabled": True})
+
+        await cron.start_stop_state(state, push_config)
+        try:
+            service = push.get_service()
+            assert service is not None
+            await service.pair(
+                push.validate_pairing(_pair_body(public_b64)), None
+            )
+            await alert()
+            known = json.loads(devices.read_text(encoding="utf-8"))
+            devices.write_text("{", encoding="utf-8")
+            push_config["relay"]["timeout"] = timeout
+            await cron.start_stop_state(
+                state | {"maxRunsPerJob": 7}, push_config
+            )
+            await alert()
+            # the registry's own salt wins once it can be read
+            devices.write_text(
+                json.dumps(known | {"collapseSalt": "s"}), encoding="utf-8"
+            )
+            await cron.start_stop_state(state, push_config)
+            await alert()
+        finally:
+            await cron.start_stop_state(None)
+            await cron.start_stop_push(None)
+    before, after, reread = relay.requests
+    assert after["collapseId"] == before["collapseId"]
+    assert reread["collapseId"] == push.collapse_id(
+        push.build_payload(_FakeJobCtx(), False, True),
+        push.device_salt("s", "tok-abcdef"),
+    )
+
+
+@requires_pynacl
+async def test_a_reload_notices_devices_changed_during_it(
+    tmp_path, monkeypatch
+):
+    # After an edit of `push:`, the new service reads the registry while the
+    # old one still pairs and removes devices.
+    cron = _cron()
+    load = push.FileDeviceStore.load
+    was_read, changed = asyncio.Event(), asyncio.Event()
+
+    async def slow_load(store):
+        devices = await load(store)
+        if store is not old.store:
+            was_read.set()
+            await changed.wait()
+        return devices
+
+    def body(token):
+        _, public_b64 = _device_keypair()
+        return _pair_body(public_b64) | {"pushToken": token}
+
+    async with _RelayServer() as relay:
+        push_config = {
+            "relay": {"url": relay.url, "timeout": 5.0},
+            "devicesFile": str(tmp_path / "devices.json"),
+        }
+        await cron.start_stop_push(push_config)
+        old = cron._push_service
+        assert old is not None
+        removed, _ = await old.pair(body("removed"), None)
+        monkeypatch.setattr(push.FileDeviceStore, "load", slow_load)
+        push_config["relay"]["timeout"] = 6.0
+        edit = asyncio.create_task(cron.start_stop_push(push_config))
+        await was_read.wait()
+        await old.pair(body("paired"), None)
+        await old.revoke(removed["id"])
+        changed.set()
+        await edit
+        new = push.get_service()
+        assert new is not None and new is not old
+        await new.send_report(_FakeJobCtx(), False, {"enabled": True})
+        await cron.start_stop_push(None)
+    assert [request["device"] for request in relay.requests] == ["paired"]
 
 
 # ----------------------------------------------------- bonjour runtime
@@ -3959,3 +4448,59 @@ async def test_notify_fanout_reaches_push(stub_service):
     handed_ctx, success, push_config = stub_service.calls[0]
     assert handed_ctx is ctx
     assert push_config["enabled"] is True
+
+
+@requires_pynacl
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_moved_store_outruns_a_read_of_the_old_one(
+    tmp_path, monkeypatch, fails
+):
+    # An alert can still be reading the old store, such as one on a mount
+    # that hangs, when `state.path` moves.  The next alert reads the new
+    # store at once, and the late result changes nothing.
+    _, public_b64 = _device_keypair()
+    old, new = (
+        {"path": str(tmp_path / name), "jobApi": {"enabled": False}}
+        for name in ("old", "new")
+    )
+    started, ended = asyncio.Event(), asyncio.Event()
+
+    async def slow(_namespace):
+        started.set()
+        await ended.wait()
+        if fails:
+            raise OSError("stale file handle")
+        return []
+
+    async def alert():
+        service = push.get_service()
+        assert service is not None
+        await service.send_report(_FakeJobCtx(), False, {"enabled": True})
+
+    cron: Any = _cron()
+    async with _RelayServer() as relay:
+        push_config = {
+            "relay": {"url": relay.url, "timeout": 5.0},
+            "devicesFile": None,
+        }
+        try:
+            await cron.start_stop_state(new)
+            await push.StateDeviceStore(lambda: cron.state_backend).upsert(
+                _pair_body(public_b64) | {"id": "d1"}
+            )
+            await cron.start_stop_state(old, push_config)
+            cron.state_backend.list_documents = slow
+            cron._push_service._mirror_fresh_until = 0.0
+            reading = asyncio.create_task(alert())
+            await started.wait()
+            # start() waits for the registry, which would stall the scheduler
+            monkeypatch.setattr(push.PushService, "start", None)
+            await cron.start_stop_state(new, push_config)
+            await alert()
+            ended.set()
+            await reading
+            await alert()
+        finally:
+            await cron.start_stop_state(None)
+            await cron.start_stop_push(None)
+    assert len(relay.requests) == 2

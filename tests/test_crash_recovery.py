@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from cronstable import dagrun, state
+from cronstable import dagrun, platform, state
 from tests._crash_helpers import (
     HOLD_JOB,
     NEVER,
@@ -160,6 +160,85 @@ def test_kill_mid_reboot_run_does_not_fire_it_again(daemon):
     assert len(daemon.records("reboot/boot")) == 1
 
 
+def test_keep_alive_runs_again_after_a_kill_and_a_stop(daemon):
+    hold = daemon.script("hold.py", HOLD_JOB)
+    daemon.configure(
+        "jobs:\n"
+        + _job(
+            "svc",
+            command_yaml(hold, "svc"),
+            'schedule: "@reboot"\n',
+            extra=(
+                "    onFailure:\n      retry:\n        maximumRetries: -1\n"
+            ),
+        )
+    )
+
+    def launched(times):
+        return len(daemon.job_pids("svc")) == times and _open_inflight(
+            daemon, "svc"
+        )
+
+    daemon.start()
+    daemon.wait("launching the job", lambda: launched(1))
+    daemon.kill()
+    _kill_job(daemon, "svc")
+
+    daemon.start()
+    daemon.wait("launching it after the kill", lambda: launched(2))
+    # now the job ends while the daemon waits for it
+    daemon.request("/shutdown", method="POST")
+    kill_pid(daemon.job_pids("svc")[-1])
+    daemon.process.wait(timeout=WAIT)
+
+    daemon.start()
+    daemon.wait("launching it after the stop", lambda: launched(3))
+    opened = [
+        r for r in daemon.records("inflight/svc") if r["kind"] == "open"
+    ]
+    assert [r["attempt"] for r in opened] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("own_session", [False, True])
+def test_a_server_that_the_command_left_behind_gets_no_second_copy(
+    daemon, own_session
+):
+    hold = daemon.script("hold.py", HOLD_JOB)
+    leave = daemon.script(
+        "leave.py",
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, *sys.argv[1:]], "
+        f"stderr=sys.stderr, start_new_session={own_session})\n",
+    )
+    daemon.configure(
+        "jobs:\n"
+        + _job(
+            "svc",
+            command_yaml(leave, hold, "svc"),
+            'schedule: "@reboot"\n',
+            extra=(
+                "    onFailure:\n      retry:\n        maximumRetries: -1\n"
+                "        initialDelay: 0\n"  # a second copy starts at once
+            ),
+        ).replace("captureStderr: false", "captureStderr: true")
+    )
+    daemon.start()
+    daemon.wait("starting the server", lambda: daemon.job_pids("svc"))
+    # its hold on stderr keeps the run going; unless the next daemon can find
+    # it in the process group, the record says that no retry follows
+    attempts = [0, None] if own_session or platform.IS_WINDOWS else [0]
+    daemon.wait(
+        "recording the run",
+        lambda: (
+            [r["attempt"] for r in daemon.records("inflight/svc")] == attempts
+        ),
+    )
+    daemon.kill()
+    daemon.start()
+    daemon.stop()
+    assert len(daemon.job_pids("svc")) == 1
+
+
 # --- 2. the job child that outlived its daemon ------------------------------
 
 
@@ -285,6 +364,15 @@ def test_kill_with_retry_pending_rearms_the_same_deadline(daemon):
         lambda: (
             [r["kind"] for r in daemon.records("retries/retry")] == ["pending"]
         ),
+    )
+    # two separate writes, which the kill below must not lose
+    daemon.wait(
+        "persisting the failed run",
+        lambda: len(daemon.records("runs/retry")) == 1,
+    )
+    daemon.wait(
+        "closing the in-flight record",
+        lambda: not _open_inflight(daemon, "retry"),
     )
     (durable,) = daemon.records("retries/retry")
     daemon.kill()

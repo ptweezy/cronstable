@@ -1285,9 +1285,9 @@ async def test_whoami_says_whether_badges_are_served_and_public():
 async def test_a_restart_answers_with_the_new_apps_badge_settings(
     start_web_app, monkeypatch, old, new, headers, answer
 ):
-    # A reload hands new connections to the new app while the old one
-    # drains, and latches web_config only after that. The badge headers
-    # and /whoami must match the routes and gate of the app that serves.
+    # A reload hands new connections to the new app before it latches
+    # web_config. The badge headers and /whoami must match the routes and
+    # gate of the app that serves.
     import aiohttp
 
     cron = Cron(None, config_yaml=_JOBS)
@@ -1295,9 +1295,9 @@ async def test_a_restart_answers_with_the_new_apps_badge_settings(
     base = await start_web_app(cron, config)
     retiring = cron.web_runner
     seen = {}
-    cleanup = web.AppRunner.cleanup
+    retire = cron._retire_web_runner
 
-    async def read_while_draining(runner):
+    async def read_while_restarting(runner):
         if runner is retiring:
             assert cron.web_config["badges"] == old
             async with aiohttp.ClientSession() as session:
@@ -1307,9 +1307,9 @@ async def test_a_restart_answers_with_the_new_apps_badge_settings(
                     seen["headers"] = _security_headers(resp)
                 async with session.get(base + "/whoami") as resp:
                     seen["answer"] = (await resp.json())["badges"]
-        await cleanup(runner)
+        await retire(runner)
 
-    monkeypatch.setattr(web.AppRunner, "cleanup", read_while_draining)
+    monkeypatch.setattr(cron, "_retire_web_runner", read_while_restarting)
     await cron.start_stop_web_app(dict(config, badges=new))
     assert cron.web_runner is not retiring
     if headers is None:

@@ -22,7 +22,7 @@ def copy_build_inputs(root):
     for name in (
         "pyproject.toml",
         "docker/images.toml",
-        "docker/templates/Dockerfile",
+        "docker/templates/Dockerfile.tmpl",
         ".github/docker-matrix.json",
         *(row["dockerfile"] for row in matrix),
     ):
@@ -58,22 +58,6 @@ def test_checked_in_build_files_are_current(generator):
     assert not stale, (
         f"Run python scripts/generate_build_files.py; stale files: {stale}"
     )
-
-
-def test_free_threaded_dependencies_omit_only_orjson(generator):
-    files = generator.generated_files()
-    project = generator.tomllib.loads((ROOT / "pyproject.toml").read_text())
-    regular = set(project["project"]["optional-dependencies"]["dev"])
-    free_threaded = {
-        line
-        for line in files["requirements/dev-freethreaded.txt"].splitlines()
-        if line and not line.startswith("#")
-    }
-    assert regular - free_threaded == {
-        line for line in regular if line.startswith("orjson>=")
-    }
-    assert not free_threaded - regular
-    assert any(line.startswith("orjson>=") for line in regular)
 
 
 @pytest.mark.parametrize("extra", ["push", "dev"])
@@ -114,23 +98,29 @@ def test_push_dependencies_resolve_without_vulnerable_legacy_crypto(
             assert vulnerable not in spec
 
 
-def test_dependency_bump_reaches_min_pins_binary_and_every_image(
+def test_dependency_bump_reaches_min_pins_and_the_binary_floor(
     generator, tmp_path
 ):
-    matrix = copy_build_inputs(tmp_path)
+    copy_build_inputs(tmp_path)
     project = tmp_path / "pyproject.toml"
     data = generator.tomllib.loads(project.read_text())["project"]
-    original = generator.extra_floors(data)["orjson"]
-    project.write_text(project.read_text().replace(original, "orjson>=99.0"))
+    original = generator.extra_floors(data)["isal"]
+    project.write_text(project.read_text().replace(original, "isal>=99.0"))
     files = generator.generated_files(tmp_path)
-    assert "orjson==99.0;" in files["requirements/min.txt"]
-    assert not any(
-        line.startswith("orjson")
-        for line in files["requirements/dev-freethreaded.txt"].splitlines()
-    )
-    assert files["pyinstaller/requirements/orjson.txt"] == "orjson>=99.0\n"
-    for row in matrix:
-        assert 'install_orjson.sh "orjson>=99.0"' in files[row["dockerfile"]]
+    assert "isal==99.0;" in files["requirements/min.txt"]
+    assert files["pyinstaller/requirements/isal.txt"] == "isal>=99.0\n"
+
+
+def test_binary_lanes_share_the_uvloop_cap_and_no_other(generator):
+    # cryptography's cap belongs to the pip extra alone.
+    extras = {
+        "speedups": ["uvloop>=0.19.0, <0.24; sys_platform != 'win32'"],
+        "push": ["cryptography>=50.0.2,<51; sys_platform == 'linux'"],
+    }
+    assert generator.extra_floors({"optional-dependencies": extras}) == {
+        "uvloop": "uvloop>=0.19.0,<0.24",
+        "cryptography": "cryptography>=50.0.2",
+    }
 
 
 def test_check_reports_stale_files_without_writing(
@@ -336,40 +326,44 @@ def test_main_rejects_an_unusable_pin_request(generator, arguments):
     assert exit_info.value.code == 2
 
 
-@pytest.fixture
-def installer(tmp_path, monkeypatch):
-    if os.name == "nt" or shutil.which("sh") is None:
-        pytest.skip("POSIX build installer")
-    for script in ("install_extra.sh", "install_orjson.sh"):
-        shutil.copyfile(ROOT / "pyinstaller" / script, tmp_path / script)
-    requirements = tmp_path / "requirements"
-    requirements.mkdir()
-    # A distinctive floor proves the shell reads the supplied file.
-    for name in ("cryptography", "orjson", "isal"):
-        (requirements / f"{name}.txt").write_text(f"{name}>=42.0\n")
-    log = tmp_path / "calls.jsonl"
-    stub = (
-        f"#!{sys.executable}\n"
-        + """import json, os, sys
+# Stands in for pip, uv and python: logs its call, then exits as the test
+# asks. A probe is a python or probe-stub call, and an install is a call
+# whose first or second argument is `install`.
+TOOL_STUB = (
+    f"#!{sys.executable}\n"
+    + """import json, os, sys
 from pathlib import Path
 kind = Path(sys.argv[0]).name
 with open(os.environ["CRONSTABLE_INSTALL_LOG"], "a") as out:
     out.write(json.dumps([kind, *sys.argv[1:]]) + "\\n")
-if kind == "probe-stub":
+if kind in ("probe-stub", "python"):
     raise SystemExit(int(os.environ.get("PROBE_STATUS", "0")))
-if sys.argv[1] == "install":
+if "install" in sys.argv[1:3]:
     raise SystemExit(int(os.environ.get("INSTALL_STATUS", "0")))
 """
-    )
+)
+
+
+@pytest.fixture
+def installer(tmp_path, monkeypatch):
+    if os.name == "nt" or shutil.which("sh") is None:
+        pytest.skip("POSIX build installer")
+    script = "install_extra.sh"
+    shutil.copyfile(ROOT / "pyinstaller" / script, tmp_path / script)
+    requirements = tmp_path / "requirements"
+    requirements.mkdir()
+    # A distinctive floor proves the shell reads the supplied file.
+    for name in ("cryptography", "isal"):
+        (requirements / f"{name}.txt").write_text(f"{name}>=42.0\n")
+    log = tmp_path / "calls.jsonl"
     for name in ("pip-stub", "probe-stub"):
         path = tmp_path / name
-        path.write_text(stub)
+        path.write_text(TOOL_STUB)
         path.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("PIP", "pip-stub")
     monkeypatch.setenv("PY", "probe-stub")
     monkeypatch.delenv("PIPUNINST", raising=False)
-    monkeypatch.delenv("RUST_SETUP", raising=False)
     monkeypatch.setenv("CRONSTABLE_INSTALL_LOG", str(log))
 
     def run(script, *args):
@@ -437,8 +431,81 @@ def test_wheel_policy_is_soft_and_never_builds_the_sdist(
     assert any(call[1] == "uninstall" for call in calls) == uninstall
 
 
-def test_binary_orjson_uses_generated_floor(installer):
-    result, calls = installer("install_orjson.sh")
+def local_build_commands():
+    """The command of each RUN instruction in pyinstaller/Dockerfile."""
+    text = (ROOT / "pyinstaller/Dockerfile").read_text()
+    lines = re.sub(r"\\\n\s*", "", text).splitlines()
+    return [line[4:] for line in lines if line.startswith("RUN ")]
+
+
+@pytest.mark.parametrize(
+    "install_status,probe_status,note",
+    [
+        (0, 0, None),
+        (1, 0, "uvloop unavailable; using asyncio"),
+        (0, 1, "uvloop: verification failed; uninstalling, using asyncio"),
+    ],
+)
+def test_local_binary_build_verifies_uvloop_before_it_freezes(
+    tmp_path, install_status, probe_status, note
+):
+    if os.name == "nt" or shutil.which("sh") is None:
+        pytest.skip("POSIX build installer")
+    commands = local_build_commands()
+    (command,) = (c for c in commands if "uvloop" in c)
+    # "@" is the generated requirement, as on the CI lanes, so the local
+    # build bundles no release that the speedups extra excludes.
+    install = 'uvloop "@" wheel "using asyncio"'
+    assert command.endswith("sh pyinstaller/install_extra.sh " + install)
+    # The project comes first, because the probe imports cronstable. The
+    # freeze comes last, because the spec bundles uvloop only when the
+    # build environment still holds it.
+    order = [
+        commands.index("uv pip install ."),
+        commands.index(command),
+        commands.index("pyinstaller pyinstaller/cronstable.spec"),
+    ]
+    assert order == sorted(order)
+    # Run the Dockerfile's own command, substituting only uv and python.
+    build = tmp_path / "pyinstaller"
+    (build / "requirements").mkdir(parents=True)
+    shutil.copyfile(
+        ROOT / "pyinstaller/install_extra.sh", build / "install_extra.sh"
+    )
+    (build / "requirements/uvloop.txt").write_text("uvloop>=0.1,<0.2\n")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("uv", "python"):
+        (tools / name).write_text(TOOL_STUB)
+        (tools / name).chmod(0o755)
+    log = tmp_path / "calls.jsonl"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("PIP", "PIPUNINST", "PY")
+    }
+    env.update(
+        PATH=str(tools) + os.pathsep + os.environ["PATH"],
+        CRONSTABLE_INSTALL_LOG=str(log),
+        INSTALL_STATUS=str(install_status),
+        PROBE_STATUS=str(probe_status),
+    )
+    result = subprocess.run(
+        ["sh", "-c", command],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert result.returncode == 0, result.stderr
-    assert calls[0] == ["pip-stub", "install", "orjson>=42.0"]
-    assert calls[1][-1] == "orjson"
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    # A wheel between the generated floor and cap, then the probe, and no
+    # source build.
+    wheel = ["--only-binary", "uvloop", "uvloop>=0.1,<0.2"]
+    assert calls[:2] == [
+        ["uv", "pip", "install", *wheel],
+        ["python", "pyinstaller/verify_extra.py", "uvloop"],
+    ]
+    uninstall = [["uv", "pip", "uninstall", "uvloop"]] if probe_status else []
+    assert calls[2:] == uninstall
+    assert result.stdout.splitlines() == ([note] if note else [])

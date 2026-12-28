@@ -309,8 +309,9 @@ let a downstream task run after a skipped gate.
 You can be paged when a gate begins waiting: configure the
 [`notify:` block](Reporting#daemon-event-notifications-notify) with the
 `approval_waiting` event. The daemon then fires a reporter (webhook, mail, …)
-the first time each gate parks awaiting a decision. A whole DAG run reaching
-`failed` similarly fires the `dag_failure` event.
+when a gate parks awaiting a decision. It fires again for a gate that still
+waits after a restart, or when another node takes over the run. A whole DAG
+run reaching `failed` similarly fires the `dag_failure` event.
 
 ## Conditional branching
 
@@ -878,6 +879,17 @@ whatever logical date they carry. [Retention](#retention-and-gc) always keeps
 the run that holds it. A DAG with no scheduled or catch-up run has no
 reference point, so it schedules forward.
 
+A date that falls due while the starting daemon reads its configuration and
+state isn't lost, even under `skip` or without a reference point. Its run
+starts late, unless `startingDeadlineSeconds` has passed. If several dates fall
+due in that time, only the last one runs, except under `run-all`.
+
+With [leader election](Clustering-and-Leader-Election), a DAG under `skip` or
+without a reference point gets such a late run only if its `clusterPolicy` is
+`EveryNode`, or if the nodes share the store and the node may run the DAG as
+soon as it has started. In a store of its own, a node can't see whether another
+node has run the date.
+
 `catchupJitterSeconds` spreads the replays, with the same checkpointed
 at-least-once resume the job engine has. The owed watermark goes into a
 `catchup-dag/<dag>` stream (the twin of the job's `catchup/<job>`) before the
@@ -931,8 +943,8 @@ claimed in the store without a running process. On its next pass, the owner
 sees that the claim has no in-memory launch entry, releases the task back to
 `pending` (or returns a sensor to its idle state between pokes), and
 immediately re-claims it without incrementing the attempt count. The same
-release happens when the owner cancels a launch before the subprocess starts
-(such as during a `state` reload while the task waits at the spawn gate), or
+release happens when the daemon stops before it starts a claimed task, when
+you undo an edit of `state:` that moved the store before the task started, or
 when a task with [`resourceLimits`](Resource-Limits) is canceled while
 joining its cgroup or Job Object after cronstable kills the process. In all
 of these cases, a pooled task returns its pool slot. The owner removes a run
@@ -942,7 +954,8 @@ collected by any node.
 If a node crashes, its lease lapses and a peer adopts the run, reconciling from
 the durable state:
 
-- a task recorded `running` whose process is gone (a dead pid, or a foreign
+- a task recorded `running` whose process is gone (a dead pid, a pid that
+  belongs to the daemon, one of its threads, or one of its jobs, or a foreign
   owner proven dead by the lease lapse) is retried if attempts remain, else
   failed;
 - a sensor mid-poke is re-poked;
@@ -954,6 +967,11 @@ seam. Like every cronstable coordination primitive it is **at-least-once**, not
 exactly-once: a task whose process outlives a crashed daemon may run again on
 resume. A task that must be exactly-once should guard its side effect with an
 [idempotency key](Durable-State#idempotency-keys).
+
+A restarted daemon continues its interrupted runs in the background, so jobs
+and the web page start without waiting for them. If the configuration has
+[pools](Resource-Pools), the next tasks of these runs go first, so scheduled
+runs, retries, and sensors can start late.
 
 ### Run engine levels
 

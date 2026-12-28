@@ -10,6 +10,8 @@ Tests check these behaviors:
 * Hidden tabs poll less often and refresh immediately when visible again.
 * Poll interval settings update the timer and persist across reloads.
 * Polls reuse a pending request instead of starting overlapping requests.
+* The node resources card and a job's Resources tab read again after a
+  failed read.
 """
 
 import pytest
@@ -356,6 +358,58 @@ def test_slow_secondary_polls_are_joined_not_overlapped(browser, tmp_path):
             for route in parked[1:]:
                 route.fallback()
             page.faults.clear(r"/cluster")
+
+
+@pytest.mark.parametrize(
+    "path,chart",
+    [
+        (r"/node/history", "#nodeCardBody svg"),
+        (r"/jobs/busy/resources", "#resCharts svg"),
+    ],
+)
+def test_a_live_panel_reads_again_after_a_failed_read(
+    browser, tmp_path, path, chart
+):
+    busy = e2e.job("busy", "sleep 60", monitorResources=True)
+    with e2e.Daemon(tmp_path, jobs=[busy]) as daemon:
+        daemon.api("POST", "/jobs/busy/start")
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            prefs={"nodeCard": True},
+            before_goto=lambda page: page.faults.status(path, 503, times=1),
+        ) as page:
+            page.click('#rows [data-logs="busy"]')
+            page.click('#dTabs button[data-tab="resources"]')
+            page.wait_for_selector(chart)
+
+
+@pytest.mark.parametrize(
+    "tab,path,content",
+    [
+        ("resources", r"/jobs/done/resources", "#resCharts svg"),
+        ("history", r"/jobs/done/runs", "#historyPane .stats"),
+    ],
+)
+def test_a_read_that_fails_late_leaves_newer_data(
+    browser, tmp_path, tab, path, content
+):
+    done = e2e.job("done", "sleep 1", monitorResources={"interval": 0.1})
+    with e2e.Daemon(tmp_path, jobs=[done]) as daemon:
+        daemon.run_and_wait("done")
+        with e2e.open_page(browser, daemon.url) as page:
+            parked = page.faults.hang(path)
+            page.click('#rows [data-logs="done"]')
+            page.click('#dTabs button[data-tab="' + tab + '"]')
+            e2e.wait_until(lambda: len(parked) == 1, page)
+            page.click('#dTabs button[data-tab="logs"]')
+            page.click('#dTabs button[data-tab="' + tab + '"]')
+            e2e.wait_until(lambda: len(parked) == 2, page)
+            parked[1].fallback()
+            page.wait_for_selector(content)
+            parked[0].fulfill(status=503)
+            page.wait_for_timeout(300)
+            assert page.is_visible(content)
 
 
 def test_slow_main_poll_is_never_overlapped(browser, tmp_path):

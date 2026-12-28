@@ -1987,6 +1987,30 @@ async def test_log_tail_does_not_duplicate_a_finished_run(
         await h.stop()
 
 
+async def test_log_tail_shows_a_run_once_after_a_cut_stream(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(tui, "TAIL_RETRY_MS", 20)
+    app = _bare_app(tmp_path)
+    attempts = []
+
+    async def stream(path):
+        # an edit of web: ends the first stream without an end event
+        attempts.append(path)
+        yield "line", {"stream": "stdout", "line": "one"}
+        if len(attempts) > 1:
+            yield "line", {"stream": "stdout", "line": "two"}
+            yield "end", {}
+
+    app.api.stream = stream
+    tail = tui.LogTail(app.api, "/jobs/x/logs", "x", app.mark)
+    tail.start()
+    await _wait_for(lambda: tail.ended == "")
+    tail.stop()
+    texts = [line for _, line, _ in tail.lines]
+    assert texts == ["one", "two", "end of run output"]
+
+
 async def test_race_skip_lets_the_skip_key_win():
     loop = asyncio.get_running_loop()
 

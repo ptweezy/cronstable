@@ -3105,39 +3105,42 @@ async def test_launching_runs_starts_no_listener(dag_cron, monkeypatch):
 # --- a denied semaphore acquire probes each permit once --------------------
 #
 # A semaphore permit is one lease.  An acquire tries the permits in order
-# and stops at the first one it wins, so a saturated semaphore costs exactly
-# ``permits`` lease attempts per pass.  A waiting acquire repeats the pass
+# and stops at the first one it wins, so a semaphore that another node
+# saturates costs exactly ``permits`` lease attempts per pass, and the permits
+# that this node's own runs hold cost none.  A waiting acquire repeats the pass
 # on a timer, so an extra attempt per permit multiplies by every waiter.
 
 
 async def test_denied_semaphore_acquire_probes_each_permit_once(fs_backend):
     from cronstable.jobapi import JobStateAPI, RunContext
 
-    api = JobStateAPI(
-        lambda: fs_backend, base_holder="h#proc", config={"lockTtlSeconds": 30}
-    )
-
-    def register(token):
-        ctx = RunContext(
-            token=token,
-            run_id="rid-" + token,
-            job_name="job-" + token,
-            attempt=0,
-            scheduled_at=None,
-            host="h",
-            default_scope="job-" + token,
+    def node(name):
+        api = JobStateAPI(
+            lambda: fs_backend,
+            base_holder=name + "#proc",
+            config={"lockTtlSeconds": 30},
         )
-        api.register_run(ctx)
-        return ctx
+        api.register_run(
+            RunContext(
+                token=name,
+                run_id="rid-" + name,
+                job_name="job-" + name,
+                attempt=0,
+                scheduled_at=None,
+                host=name,
+                default_scope="job-" + name,
+            )
+        )
+        return api
 
-    holder = register("holder")
-    waiter = register("waiter")
+    peer = node("holder")
+    api = node("waiter")
     permits = 5
     try:
         holds = []
         for _ in range(permits):
-            got = await api.locks.acquire(
-                holder.token, "global", "sem", permits=permits
+            got = await peer.locks.acquire(
+                "holder", "global", "sem", permits=permits
             )
             assert got["acquired"]
             holds.append(got)
@@ -3152,7 +3155,7 @@ async def test_denied_semaphore_acquire_probes_each_permit_once(fs_backend):
         fs_backend.acquire_lease = counting_acquire  # type: ignore[method-assign]
 
         denied = await api.locks.acquire(
-            waiter.token, "global", "sem", permits=permits
+            "waiter", "global", "sem", permits=permits
         )
         assert denied == {"acquired": False}
         assert len(attempts) == permits, (
@@ -3163,15 +3166,23 @@ async def test_denied_semaphore_acquire_probes_each_permit_once(fs_backend):
 
         # the healthy direction: the pass stops at the first free permit
         freed = holds[2]
-        assert await api.locks.release(holder.token, freed["token"])
+        assert await peer.locks.release("holder", freed["token"])
         del attempts[:]
         won = await api.locks.acquire(
-            waiter.token, "global", "sem", permits=permits
+            "waiter", "global", "sem", permits=permits
         )
         assert won["acquired"] and won["slot"] == freed["slot"]
         assert len(attempts) == freed["slot"] + 1
+
+        # no attempt for the permit that this node holds now
+        del attempts[:]
+        assert await api.locks.acquire(
+            "waiter", "global", "sem", permits=permits
+        ) == {"acquired": False}
+        assert len(attempts) == permits - 1
     finally:
         await api.stop()
+        await peer.stop()
 
 
 # --- an MCP response pays no portability walk ------------------------------
@@ -3187,20 +3198,13 @@ def test_mcp_response_encodes_without_a_portability_walk(monkeypatch):
     from cronstable import _json, mcp
 
     walks = []
+    real = _json.ensure_portable
 
-    def counting(name):
-        real = getattr(_json, name)
+    def walk(*args, **kwargs):
+        walks.append(args)
+        return real(*args, **kwargs)
 
-        def walk(*args, **kwargs):
-            walks.append(name)
-            return real(*args, **kwargs)
-
-        return walk
-
-    # the orjson flavour pre-walks with _ensure_finite, the stdlib flavour
-    # with ensure_portable
-    for name in ("ensure_portable", "_ensure_finite"):
-        monkeypatch.setattr(_json, name, counting(name))
+    monkeypatch.setattr(_json, "ensure_portable", walk)
     payload = {
         "rows": [
             {"name": "job%d" % i, "history": [{"ok": True, "secs": 1.5}]}

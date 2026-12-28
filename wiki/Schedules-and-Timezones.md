@@ -108,7 +108,7 @@ The `second` field takes the same syntax as any other (`*`, `*/5`, `0,30`, `10-2
 
 ## Form 2: `@reboot`
 
-The `@reboot` nickname is not parsed into a `CronTab`: `_parse_schedule` stores the string `"@reboot"` as the job's schedule. The nickname is case-insensitive, and whitespace around it is ignored, so `"@REBOOT"` and `" @reboot "` are this same schedule. A `@reboot` job runs **only once, at daemon startup**, and never on a recurring schedule. With a `state` section it runs once per host boot: restarting the daemon without rebooting the host does not rerun it. See [durable state](Durable-State).
+The `@reboot` nickname is not parsed into a `CronTab`: `_parse_schedule` stores the string `"@reboot"` as the job's schedule. The nickname is case-insensitive, and whitespace around it is ignored, so `"@REBOOT"` and `" @reboot "` are this same schedule. A `@reboot` job runs **only once, at daemon startup**, and never on a recurring schedule. With a `state` section it runs once per host boot: restarting the daemon without rebooting the host does not rerun it, except for a retry that is due. With `maximumRetries: -1`, a run that a crash of the daemon interrupted is retried too. See [durable state](Durable-State#in-flight-runs-and-crash-reconciliation).
 
 ```yaml
 jobs:
@@ -119,7 +119,7 @@ jobs:
 
 Behavior comes from `Cron.job_should_run` (`cronstable/cron.py`). On the first scheduler pass the `startup` flag is `True` and a `@reboot` job returns `True`. On every subsequent pass `startup` is `False`, so `@reboot` jobs return `False`. Conversely, `CronTab`-scheduled jobs return `False` during the startup pass and are only evaluated on later passes. There is no recurring `@reboot`. With a `state` section, a durable boot marker also skips the startup run when this host boot already had one.
 
-To keep a long-running process alive, `README.md` recommends a `@reboot` schedule combined with `onFailure.retry.maximumRetries: -1` (retry forever), so cronstable relaunches the process whenever it exits or fails.
+To keep a long-running process alive, `README.md` recommends a `@reboot` schedule combined with `onFailure.retry.maximumRetries: -1` (retry forever), so cronstable relaunches the process whenever it exits with a failure.
 
 `"@reboot"` is the only `@`-keyword recognized by cronstable itself. `_parse_schedule` does *not* intercept other shorthands. The cron engine accepts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly` (their classic five-field expansions). `@midnight` is a synonym of `@daily`: both run at 00:00 every day, and a job has the same [job-set ID](Job-Set-ID) with either one.
 

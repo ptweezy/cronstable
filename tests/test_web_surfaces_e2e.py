@@ -732,6 +732,29 @@ def test_activity_heatmap_from_real_runs(browser, tmp_path):
             assert "0 / 2" in stats.replace("\n", " ")
 
 
+def test_a_heatmap_left_open_fills_with_the_first_jobs(browser, tmp_path):
+    # the rows don't wait for the runs, also for a job that has the name of a
+    # member of every plain object
+    parked = []
+    with e2e.Daemon(
+        tmp_path, jobs=[e2e.job("constructor", "exit 0")]
+    ) as daemon:
+        daemon.run_and_wait("constructor")
+        with e2e.open_page(
+            browser,
+            daemon.url,
+            prefs={"heat": True},
+            before_goto=lambda page: parked.append(
+                page.faults.hang(r"/activity")
+            ),
+        ) as page:
+            page.wait_for_selector("#heatBody .heat-name")
+            page.faults.clear(r"/activity")
+            parked[0][0].fallback()
+            # the wait ends before the heatmap's one-minute timer fires
+            page.wait_for_selector("#heatBody .heat-cell.act")
+
+
 # --------------------------------------------------------------------------
 # cluster card, swimlane, lease view
 # --------------------------------------------------------------------------

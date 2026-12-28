@@ -525,16 +525,29 @@ _VERSUS_FRESH = """
 () => {
   const rows = document.getElementById('rows');
   const st = window.__perf.state();
-  const live = rows.innerHTML;
-  const liveNames = [...rows.children].map((tr) =>
-    tr.getAttribute('data-job'));
-  const mapNames = [...st.rowNodes.keys()].sort();
-  const mapped = [...st.rowNodes.entries()].every(([name, tr]) =>
-    tr.parentNode === rows && tr.getAttribute('data-job') === name);
-  const stamps = new Map([...rows.children].map((tr) =>
-    [tr.getAttribute('data-job'), tr.__stamp]));
-  window.__perf.renderRows();
-  const fresh = rows.innerHTML;
+  const wall = Date.now, monotonic = performance.now;
+  const at = Date.now(), elapsed = performance.now();
+  let live, fresh, liveNames, mapNames, mapped, stamps;
+  try {
+    // Labels such as "2s ago" advance once a second. Hold the clocks and
+    // refresh the labels, so both renders show the same instant.
+    Date.now = () => at;
+    performance.now = () => elapsed;
+    window.__perf.tick();
+    live = rows.innerHTML;
+    liveNames = [...rows.children].map((tr) =>
+      tr.getAttribute('data-job'));
+    mapNames = [...st.rowNodes.keys()].sort();
+    mapped = [...st.rowNodes.entries()].every(([name, tr]) =>
+      tr.parentNode === rows && tr.getAttribute('data-job') === name);
+    stamps = new Map([...rows.children].map((tr) =>
+      [tr.getAttribute('data-job'), tr.__stamp]));
+    window.__perf.renderRows();
+    fresh = rows.innerHTML;
+  } finally {
+    Date.now = wall;
+    performance.now = monotonic;
+  }
   // the rebuild made new nodes: carry the stamps over so identity checks
   // in later steps still compare against the pre-rebuild generation
   for (const tr of rows.children)
@@ -585,7 +598,10 @@ def _step(page, names, kept=(), rebuilt=()):
 def test_next_at_reconciles_across_a_minute_boundary(browser, tmp_path):
     with e2e.Daemon(tmp_path) as daemon:
         with e2e.open_page(
-            browser, daemon.url + "?perf=1", prefs={"pollMs": 0}
+            browser,
+            daemon.url + "?perf=1",
+            prefs={"pollMs": 0},
+            timezone_id="UTC",
         ) as page:
             result = page.evaluate(
                 """() => {
@@ -598,11 +614,13 @@ def test_next_at_reconciles_across_a_minute_boundary(browser, tmp_path):
                     state.fetchedAt = 1000;
                     const job = state.jobs[0];
                     job.running = false;
-                    job.scheduled_in = 3599.99;
+                    // The job fires at 12:55:00, then at 13:00:00. The
+                    // browser's clock is 2 s behind the daemon's.
+                    job.scheduled_in = 3298;
                     perf.renderRows();
                     const before = document.querySelector('.col-nextat span')
                       .getAttribute('title');
-                    job.scheduled_in = 3600.01;
+                    job.scheduled_in = 3598;
                     perf.renderRowsDiff();
                     const after = document.querySelector('.col-nextat span')
                       .getAttribute('title');
@@ -616,16 +634,25 @@ def test_next_at_reconciles_across_a_minute_boundary(browser, tmp_path):
                     perf.renderRows();
                     const later = document.querySelector('.col-nextat span')
                       .getAttribute('title');
-                    return {before, after, later, same: live === fresh};
+                    // a job that fires at 12:59:59, from a response that
+                    // was 900 ms old when it arrived
+                    job.schedule = '59 59 * * * * *';
+                    job.scheduled_in = 3599.9;
+                    perf.renderRows();
+                    const sec59 = document.querySelector('.col-nextat span')
+                      .getAttribute('title');
+                    return {before, after, later, sec59, same: live === fresh};
                   } finally {
                     Date.now = now;
                     performance.now = monotonic;
                   }
                 }"""
             )
-            assert result["before"] != result["after"]
+            assert result["before"] == "2026-03-07 12:55 browser time"
+            assert result["after"] == "2026-03-07 13:00 browser time"
             assert result["same"]
             assert result["later"] == result["after"]
+            assert result["sec59"] == "2026-03-07 12:59 browser time"
 
 
 def test_reconcile_matches_a_fresh_render_through_every_change(

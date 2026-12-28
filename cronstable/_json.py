@@ -1,159 +1,76 @@
-"""JSON serialization with optional orjson acceleration.
+"""JSON for the data cronstable stores, sends to peers, and serves.
 
-orjson parses and serializes JSON and returns UTF-8 bytes directly, avoiding
-a separate encoding step. It is part of the ``speedups`` extra because
-wheels are unavailable for some supported architectures. If orjson is not
-installed, this module uses the standard library's ``json`` module. Both
-paths enforce the same value constraints.
+The standard library does the parsing and encoding, so JSON from a job, a
+peer, or an HTTP client never reaches a third-party native parser.  orjson
+isn't an option, even as an optional extra: four of its published
+vulnerabilities, heap overflows among them, have no fixed release as of
+3.13.0.
 
-Use these helpers for data read back through :func:`loads`, such as durable
-records, leases, documents, and peer messages. orjson writes non-ASCII
-characters as UTF-8 instead of ASCII escapes, so its serialized bytes can
-differ from ``json.dumps(...).encode("utf-8")``.
+These helpers add the portable-value contract: what one node writes, every
+node reads back unchanged.  A fleet can include a node on 1.2.77 or
+earlier, which uses orjson where it is installed, so the contract holds to
+the values that both parsers agree on.
 
-When exact bytes determine a hash, content address, or cross-node
-comparison, use the standard library's ``json`` module directly. This
-includes job-set fingerprints in :mod:`cronstable.fingerprint` and peer
-ETags in :mod:`cronstable.cluster`. Their output must not depend on whether
-orjson is installed.
+:func:`dumps_bytes` writes non-ASCII characters as UTF-8.  When exact bytes
+determine a hash, content address, or cross-node comparison, use the
+standard library's ``json`` module directly, as :mod:`cronstable.fingerprint`
+and the peer ETags in :mod:`cronstable.cluster` do.
 """
 
 import json as _stdlib
 import math
 import re
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import Any, NoReturn
 
-try:
-    import orjson
-except ImportError:  # pragma: no cover - exercised on the no-orjson baseline
-    orjson = None  # type: ignore[assignment]
-
-
-# The portable-value contract shared by BOTH backends.  orjson and the stdlib
-# are not interchangeable at the edges: orjson accepts only integers in the
-# signed-64..unsigned-64 window (it raises on anything wider) and SILENTLY
-# rewrites a non-finite float to ``null``; the stdlib accepts arbitrary-width
-# ints and writes ``NaN`` / ``Infinity`` tokens that orjson then refuses to
-# parse.  So a value outside this window is serialized DIFFERENTLY -- or
-# unreadably -- depending on whether a given host installed the optional orjson
-# extra.  On a mixed fleet sharing one store that is silent corruption: a node
-# without orjson writes ``{"value":Infinity}`` that every orjson node's
-# ``loads`` then rejects (a wedged cursor / a watermark read back as unset ->
-# reprocessed backlog), or an orjson node coerces ``nan`` to ``null`` a stdlib
-# node reads back as ``None``.  :func:`dumps_bytes` rejects such values
-# UNIFORMLY, on every backend, so the durable store stays backend-independent:
-# bytes any node writes, every node can read.
+# The integers of the portable-value contract.  orjson refuses a wider one,
+# writes a non-finite float as ``null``, and refuses to parse ``NaN``,
+# ``Infinity``, or the escape of a lone surrogate.  A record that holds such
+# a value is one that some node misreads or can't read, which wedges a cursor
+# or loses a watermark, so :func:`dumps_bytes` refuses it on every node.
 _INT_MIN = -(2**63)
 _INT_MAX = 2**64 - 1
 
-# Lone (unpaired) surrogate code points are the string-shaped portability
-# hazard: the stdlib encoder happily writes ``"\ud800"`` (and its decoder
-# reads it back), but orjson raises on dumps AND refuses to parse those same
-# bytes -- so a stdlib node can persist a record no orjson node can ever read
-# or rewrite.  They cannot appear in well-formed UTF-8 input; they arrive via
-# surrogateescape-decoded OS data or a caller constructing them directly.
+# Lone surrogates have no UTF-8 form.  They come from OS data decoded with
+# surrogateescape, such as argv, and from ``\ud800`` escapes in JSON text.
 _SURROGATES = re.compile("[\ud800-\udfff]")
 
-# The portable nesting-depth bound, enforced by :func:`ensure_portable` (and
-# the orjson pre-walk) with an explicit counter.  Without one the accepted
-# document set was whatever each backend's encoder happened to tolerate:
-# orjson's encoder hard-fails at depth 256 while its parser reads to 1024 and
-# the stdlib reaches ~1000 both ways -- so a stdlib node could persist a
-# 256..1023-deep document every orjson node could READ but never WRITE BACK,
-# permanently wedging any read-modify-write path (a DAG run advance, a kv
-# update).  128 sits safely below orjson's 256 even after the store's own
-# wrapper layers, and far above any real cronstable document.  The gate
-# itself counts depth instead of recursing to a stack overflow, so an
-# adversarial ~2KB deep-nested body is a clean UnsupportedValue, not a
-# RecursionError.
+# The nesting bound, enforced by an explicit counter.  orjson's encoder stops
+# at depth 256 and its parser at 1024, so a node that uses it could read a
+# deeper document and never write it back, which wedges every
+# read-modify-write.  128 stays under 256 with the store's own wrapper layers
+# added, and far above any real document.  Counting also turns a deeply
+# nested 2 KB body into an UnsupportedValue instead of a RecursionError.
 MAX_DEPTH = 128
 
-# Read-side guard for out-of-window INTEGER LITERALS.  The two parsers
-# disagree about them: the stdlib preserves ``18446744073709551616`` as an
-# exact (unportable) int that :func:`ensure_portable` then rejects, while
-# orjson silently narrows it to a lossy finite FLOAT the gate happily
-# accepts -- blinding the very pre-check built to catch the value, and
-# making a mapped fan-out (or any consumer) see different data depending on
-# which host parsed the bytes.  :func:`loads` therefore rejects such
-# literals UNIFORMLY: a cheap prescan for a 19-digit run (the shortest an
-# out-of-window literal can be: ``-(2**63)-1`` has 19 digits; every
-# in-window literal of 19+ digits still passes the precise check) gates a
-# stdlib verification parse whose ``parse_int`` hook applies the exact
-# 64-bit-window rule.  Digit runs inside strings or float literals can trip
-# the prescan; they only cost the verification parse, never a false reject
-# (``parse_int`` sees integer tokens alone, and float literals already
-# parse identically on both backends).
-_WIDE_INT_RUN_B = re.compile(rb"\d{19}")
-_WIDE_INT_RUN_S = re.compile(r"\d{19}")
-
-# The bytes prescan runs on EVERY loads(), over the whole payload, and a
-# ``\d{19}`` scan has no literal prefix for sre to memchr on, so it cost more
-# than the parse it guards.  Translating digits to a single byte and
-# everything else to a separator turns the same predicate into two
-# memcpy-speed C loops (~21x faster): a 19-digit run exists iff the
-# translated buffer contains nineteen ``0`` bytes in a row.
+# orjson narrows an integer literal outside the window to a lossy float in
+# silence, so two nodes could read different values from the same bytes.
+# :func:`loads` refuses such a literal on every node.  The shortest one,
+# ``-(2**63) - 1``, has 19 digits, so only text with 19 digits in a row needs
+# the integer hook, which costs a call per integer.  A run inside a string or
+# a float costs those calls and never a refusal.  Mapping every digit to ``0``
+# and every other byte to a space finds a run in two memcpy-speed C loops,
+# more than ten times faster than a regex.
 _DIGIT_RUN_TR = bytes.maketrans(
     bytes(range(256)),
     bytes((0x30 if 0x30 <= c <= 0x39 else 0x20) for c in range(256)),
 )
 _RUN19 = b"0" * 19
 
-# Leaf classes the walks below skip *recursing into*, tested by exact class
-# identity so a str/int subclass still takes the full dispatch.  These are
-# conservative fast paths inside the container loops, never a second copy of
-# the rule set: a class is listed only where every instance of it is
-# unconditionally accepted, so skipping cannot change a verdict, only save a
-# call frame plus its isinstance chain.  The walks visit every node of a
-# document, and a real payload is overwhelmingly these leaves -- the frames
-# were most of the gate's cost.
 _NONE_TYPE = type(None)
-#: :func:`_ensure_finite` checks non-finite floats and depth alone, so every
-#: one of these is a no-op for it (``bool`` included: it is an ``int``).
-_FINITE_LEAF = frozenset({str, int, bool, _NONE_TYPE})
 
-
-def _checked_parse_int(text: str) -> int:
-    value = int(text)
-    if value < _INT_MIN or value > _INT_MAX:
-        raise UnsupportedValue(
-            "integer literal {} is outside the portable signed/unsigned "
-            "64-bit range [{}, {}] (the stdlib parser preserves it exactly "
-            "while orjson silently narrows it to a lossy float)".format(
-                value, _INT_MIN, _INT_MAX
-            )
-        )
-    return value
-
-
-def _has_wide_int_run(
-    data: bytes | bytearray | memoryview | str,
-) -> bool:
-    # Wider than :func:`loads`' own ``Union[bytes, str]`` on purpose: the
-    # translate path below needs a real ``bytes``/``bytearray``, so the
-    # buffer types that only the regex can take are spelled out rather than
-    # left as a statically dead branch.
-    if isinstance(data, str):
-        return _WIDE_INT_RUN_S.search(data) is not None
-    if isinstance(data, (bytes, bytearray)):
-        return _RUN19 in data.translate(_DIGIT_RUN_TR)
-    # Any other buffer (memoryview) has no ``.translate`` returning bytes;
-    # the regex accepts it directly, so keep the original path for it.
-    return _WIDE_INT_RUN_B.search(data) is not None
+#: The classes that :func:`deepcopy_json` shares instead of copying.
+_LEAVES = frozenset({str, int, float, bool, _NONE_TYPE})
 
 
 class UnsupportedValue(ValueError):
-    """A value that cannot be encoded identically across a mixed-orjson fleet.
+    """A value outside the portable-value contract.
 
-    Raised by :func:`dumps_bytes` (and available as a standalone pre-check via
-    :func:`ensure_portable`) for a non-finite float (``NaN`` / ``Infinity``),
-    an integer outside the 64-bit window orjson supports, a string (or object
-    key) containing a lone surrogate, a non-string object key, or nesting
-    deeper than :data:`MAX_DEPTH`.  Also raised by :func:`loads` for an
-    out-of-window integer LITERAL, which the two parsers would otherwise
-    read back differently (exact int vs. silently narrowed float).
-    Rejecting at write time is what keeps a record readable by every node
-    regardless of which ones have orjson.
+    Raised by :func:`ensure_portable` and :func:`dumps_bytes` for a
+    non-finite float, an integer outside the 64-bit window, a string or key
+    with a lone surrogate, a non-string key, and nesting deeper than
+    :data:`MAX_DEPTH`.  :func:`loads` raises it for text that spells one of
+    the first three, or that nests too deep to parse.
 
     ``message`` is the sentence that names the offending value.  A handler
     that returns the reason to a caller reads this field.
@@ -164,103 +81,56 @@ class UnsupportedValue(ValueError):
         self.message = message
 
 
+def _checked_parse_int(text: str) -> int:
+    value = int(text)
+    if value < _INT_MIN or value > _INT_MAX:
+        raise _wide_int_error(value)
+    return value
+
+
+def _checked_parse_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise _nonfinite_error(value)
+    return value
+
+
+def _refuse_constant(token: str) -> NoReturn:
+    raise _nonfinite_error(float(token))
+
+
+def _wide_int_error(value: int) -> "UnsupportedValue":
+    return UnsupportedValue(
+        "integer {} is outside the portable signed/unsigned 64-bit "
+        "range [{}, {}]".format(value, _INT_MIN, _INT_MAX)
+    )
+
+
 def _surrogate_error(found: str) -> "UnsupportedValue":
     return UnsupportedValue(
-        "string containing lone surrogate {!r} is not portable "
-        "across the fleet (the stdlib writes an escape orjson can "
-        "neither emit nor parse)".format(found)
+        "string containing lone surrogate {!r} is not portable across the "
+        "fleet".format(found)
     )
 
 
 def _depth_error(depth: int) -> "UnsupportedValue":
     return UnsupportedValue(
-        "nesting depth exceeds the portable bound of {} (a deeper document "
-        "is writable by the stdlib encoder but a hard error on orjson's, "
-        "so it could never be rewritten by every node)".format(MAX_DEPTH)
+        "nesting depth exceeds the portable bound of {}".format(MAX_DEPTH)
     )
 
 
 def _nonfinite_error(value: float) -> "UnsupportedValue":
     return UnsupportedValue(
-        "non-finite float {!r} is not portable across the fleet "
-        "(NaN/Infinity serializes differently with and without "
-        "orjson)".format(value)
+        "non-finite float {!r} is not portable across the fleet".format(value)
     )
-
-
-def _ensure_finite(obj: Any, _depth: int = 0) -> None:
-    """The float-and-depth half of :func:`ensure_portable`, standalone.
-
-    Under orjson these are the ONLY portability hazards that need a
-    Python-level pre-walk: orjson itself already REJECTS out-of-window
-    integers and non-string keys (its ``dumps_bytes`` translates those into
-    :class:`UnsupportedValue` after the fact), but it silently rewrites a
-    non-finite float to ``null``, and it happily WRITES a document between
-    :data:`MAX_DEPTH` and its own 256-deep encoder limit that the full gate
-    (and so every stdlib node) rejects -- the two corruptions only a walk
-    can catch before the bytes are written.  Kept light so the per-node work
-    is a couple of isinstance checks, not the full rule set; the container
-    loop itself lives in :func:`_finite_values`.
-    """
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            raise _nonfinite_error(obj)
-    elif isinstance(obj, dict):
-        if _depth >= MAX_DEPTH:
-            raise _depth_error(_depth)
-        _finite_values(obj.values(), _depth + 1)
-    elif isinstance(obj, (list, tuple)):
-        if _depth >= MAX_DEPTH:
-            raise _depth_error(_depth)
-        _finite_values(obj, _depth + 1)
-
-
-def _finite_values(values: Iterable[Any], _depth: int) -> None:
-    """:func:`_ensure_finite`'s container loop, with one level inlined.
-
-    ``_depth`` is the depth of the values.  An exact ``dict``, ``list``,
-    or ``float`` is handled here without a call per node (under orjson
-    this walk is most of ``dumps_bytes``); anything else goes through the
-    dispatch.  The inlined arms apply the dispatch's rules exactly: a
-    container at ``_depth`` is refused at :data:`MAX_DEPTH`, its values
-    walk at ``_depth + 1``, and the errors come from the same helpers.
-    """
-    for value in values:
-        cls = value.__class__
-        if cls in _FINITE_LEAF:
-            continue
-        if cls is float:
-            if not math.isfinite(value):
-                raise _nonfinite_error(value)
-        elif cls is dict:
-            if _depth >= MAX_DEPTH:
-                raise _depth_error(_depth)
-            _finite_values(value.values(), _depth + 1)
-        elif cls is list:
-            if _depth >= MAX_DEPTH:
-                raise _depth_error(_depth)
-            _finite_values(value, _depth + 1)
-        else:
-            _ensure_finite(value, _depth)
 
 
 def ensure_portable(obj: Any, _depth: int = 0) -> None:
     """Raise :class:`UnsupportedValue` if ``obj`` is not fleet-portable JSON.
 
-    A recursive, backend-independent pre-check so the accept/reject decision is
-    identical on every host -- with or without orjson -- instead of one backend
-    silently corrupting what the other rejects.  The stdlib flavour of
-    :func:`dumps_bytes` runs it up front (the stdlib would otherwise accept
-    everything it bans); the orjson flavour runs only the lighter
-    :func:`_ensure_finite` walk up front and reaches for this one just to
-    classify a failed serialize.  A boundary that wants the full check without
-    serializing (to translate the failure into its own error type) invokes it
-    directly.
-
-    Depth is bounded at :data:`MAX_DEPTH` by an explicit counter, so a
-    too-deep value -- including one far beyond the interpreter's own stack --
-    is a clean :class:`UnsupportedValue`, never a RecursionError out of the
-    gate itself.
+    :func:`dumps_bytes` runs this walk for every value that a caller does
+    not vouch for.  A boundary that wants the check without serializing, to
+    translate the failure into its own error type, calls it directly.
     """
     if isinstance(obj, bool):
         return  # a bool is an int subclass but always in range and portable
@@ -269,10 +139,7 @@ def ensure_portable(obj: Any, _depth: int = 0) -> None:
             raise _nonfinite_error(obj)
     elif isinstance(obj, int):
         if obj < _INT_MIN or obj > _INT_MAX:
-            raise UnsupportedValue(
-                "integer {} is outside the portable signed/unsigned 64-bit "
-                "range [{}, {}]".format(obj, _INT_MIN, _INT_MAX)
-            )
+            raise _wide_int_error(obj)
     elif isinstance(obj, str):
         # ``isascii`` is an O(1) flag read on CPython, and a lone surrogate
         # is never ASCII, so the scan below can only matter for a non-ASCII
@@ -293,7 +160,7 @@ def ensure_portable(obj: Any, _depth: int = 0) -> None:
 
 
 def _portable_items(obj: Any, _depth: int) -> None:
-    """:func:`ensure_portable`'s dict branch, in the order it always ran.
+    """:func:`ensure_portable`'s dict branch: each key, then its value.
 
     The per-value leaf test is one-sided: it clears only a value that is
     definitely portable (an ASCII str, an in-window int, a finite float,
@@ -309,7 +176,7 @@ def _portable_items(obj: Any, _depth: int) -> None:
         if not isinstance(key, str):
             raise UnsupportedValue(
                 "non-string object key {!r} is not portable across the "
-                "fleet (orjson rejects it, the stdlib coerces it)".format(key)
+                "fleet".format(key)
             )
         # The str branch of the dispatch, inlined: a proven-str can reach
         # nothing else (no depth guard applies to it), and recursing per KEY
@@ -369,126 +236,114 @@ def _portable_values(values: Iterable[Any], _depth: int) -> None:
             ensure_portable(value, _depth)
 
 
-if orjson is not None:
+_DECODER = _stdlib.JSONDecoder(
+    parse_float=_checked_parse_float, parse_constant=_refuse_constant
+)
+_WIDE_INT_DECODER = _stdlib.JSONDecoder(
+    parse_float=_checked_parse_float,
+    parse_int=_checked_parse_int,
+    parse_constant=_refuse_constant,
+)
+# The cycle check is off.  It costs a tenth of an encode, and a cycle ends in
+# the depth bound of :func:`ensure_portable` or in the encoder's
+# RecursionError.
+_ENCODER = _stdlib.JSONEncoder(
+    ensure_ascii=False,
+    check_circular=False,
+    allow_nan=False,
+    separators=(",", ":"),
+)
+_SORTED_ENCODER = _stdlib.JSONEncoder(
+    ensure_ascii=False,
+    check_circular=False,
+    allow_nan=False,
+    separators=(",", ":"),
+    sort_keys=True,
+)
 
-    def dumps_bytes(
-        obj: Any, *, sort_keys: bool = False, trusted: bool = False
-    ) -> bytes:
-        """Serialize ``obj`` to compact UTF-8 JSON bytes.
 
-        ``trusted`` skips the pre-serialize portability walk for payloads the
-        daemon constructed entirely itself out of values it computed (a lease
-        record written every few seconds is the motivating case): the caller
-        vouches there is no non-finite float, out-of-window integer or
-        non-string key in it.  Never pass it for anything that embeds
-        job-supplied or store-read data.
-        """
-        if not trusted:
-            # the one hazard orjson does not raise on itself; int-window and
-            # key-type violations surface from orjson.dumps below and are
-            # translated to UnsupportedValue there.
-            _ensure_finite(obj)
-        option = orjson.OPT_SORT_KEYS if sort_keys else 0
-        try:
-            # cast: the tox mypy env runs --ignore-missing-imports (orjson not
-            # a dev dep), so orjson.dumps reads as Any and warn_return_any
-            # fires.
-            return cast(bytes, orjson.dumps(obj, option=option))
-        except (TypeError, ValueError):
-            # orjson.JSONEncodeError covers exactly the remaining portability
-            # bans (a >64-bit integer, a non-string key). Re-run the full
-            # walk so a PORTABILITY violation raises the same UnsupportedValue
-            # every backend raises; anything else (a genuinely unserializable
-            # object) re-raises as-is.
-            ensure_portable(obj)
-            raise
+def dumps_bytes(
+    obj: Any, *, sort_keys: bool = False, trusted: bool = False
+) -> bytes:
+    """Serialize ``obj`` to compact UTF-8 JSON bytes.
 
-    def loads(data: bytes | str) -> Any:
-        """Parse JSON from ``bytes`` or ``str``.
+    ``trusted`` skips the portability walk for a payload that the daemon
+    built out of values it computed (a lease record written every few
+    seconds is the motivating case): the caller vouches that it holds no
+    out-of-window integer, no non-string key, and no nesting deeper than
+    :data:`MAX_DEPTH`, the violations that the encoder doesn't refuse by
+    itself.  Never pass it for a stored value that embeds job-supplied or
+    store-read data.
+    """
+    if not trusted:
+        ensure_portable(obj)
+    encoder = _SORTED_ENCODER if sort_keys else _ENCODER
+    try:
+        return encoder.encode(obj).encode("utf-8")
+    except (RecursionError, TypeError, ValueError):
+        # Name a portability violation.  An object of a type that JSON has
+        # no form for keeps the encoder's TypeError.
+        ensure_portable(obj)
+        raise
 
-        Raises :class:`UnsupportedValue` for an integer literal outside the
-        portable 64-bit window, identically on both backends (orjson alone
-        would silently narrow it to a lossy float -- see the prescan notes
-        above).
-        """
-        result = orjson.loads(data)
-        if _has_wide_int_run(data):
-            # verification parse: only its parse_int hook can raise
-            # UnsupportedValue; any OTHER disagreement with orjson (e.g. a
-            # deeper nesting tolerance) must not turn a document orjson
-            # already accepted into a new error, so it is swallowed.
-            try:
-                _stdlib.loads(data, parse_int=_checked_parse_int)
-            except UnsupportedValue:
-                raise
-            except Exception:  # noqa: BLE001 - see comment above
-                pass
-        return result
 
-    def deepcopy_json(obj: Any) -> Any:
-        """Deep-copy a JSON-shaped value via a serialize+parse round trip.
+def response_bytes(payload: Any) -> bytes:
+    """Serialize a response body, values outside the contract included.
 
-        For in-process copies only (a transform needing a mutable working
-        copy of a document already read from the store): the bytes never
-        leave the process, so the fleet-portability gate that guards
-        :func:`dumps_bytes` does not apply and is skipped.  Several times
-        faster than both ``copy.deepcopy`` and a stdlib ``json`` round
-        trip when orjson is installed.
-        """
-        return orjson.loads(orjson.dumps(obj))
+    A response is transient, never a durable record, so a value outside the
+    contract must not fail the request.  A non-finite float becomes ``null``,
+    a lone surrogate its escape, and an object that JSON has no form for its
+    ``str()``.
+    """
+    try:
+        return dumps_bytes(payload, trusted=True)
+    except (TypeError, ValueError):
+        text = _stdlib.dumps(payload, default=str)
+        finite = _stdlib.loads(text, parse_constant=lambda _token: None)
+        return _stdlib.dumps(finite, separators=(",", ":")).encode("utf-8")
 
-else:
 
-    def dumps_bytes(
-        obj: Any, *, sort_keys: bool = False, trusted: bool = False
-    ) -> bytes:
-        """Serialize ``obj`` to compact UTF-8 JSON bytes.
+def loads(data: bytes | str) -> Any:
+    """Parse JSON from UTF-8 ``bytes`` or from ``str``.
 
-        ``trusted`` skips the pre-serialize portability walk (see the orjson
-        flavour for the contract).  ``allow_nan=False`` keeps even a trusted
-        caller's non-finite float an error at zero extra cost (the stdlib
-        would otherwise write a ``NaN`` token an orjson peer cannot parse),
-        though it surfaces as the stdlib's ValueError, not UnsupportedValue.
-        """
-        if not trusted:
-            ensure_portable(obj)
-        text = _stdlib.dumps(
-            obj,
-            separators=(",", ":"),
-            sort_keys=sort_keys,
-            allow_nan=False,
-        )
-        return text.encode("utf-8")
+    Every number in the result is a finite float or an integer in the 64-bit
+    window, and every string has a UTF-8 form.  Text that spells anything
+    else raises :class:`UnsupportedValue`, and so does nesting too deep for
+    the interpreter.  Invalid JSON, an integer literal longer than ``int()``
+    takes, and input with no UTF-8 form raise another ``ValueError``.  Bytes
+    decode as strict UTF-8, because the stdlib's own guess would accept a
+    byte order mark, UTF-16, and UTF-32, which orjson refuses.
+    """
+    if isinstance(data, str):
+        text, raw = data, data.encode("utf-8")
+    else:
+        text, raw = data.decode("utf-8"), data
+    wide = _RUN19 in raw.translate(_DIGIT_RUN_TR)
+    try:
+        value = (_WIDE_INT_DECODER if wide else _DECODER).decode(text)
+    except RecursionError:
+        raise UnsupportedValue("nesting is too deep to parse") from None
+    if "\\" in text and ("\\ud" in text or "\\uD" in text):
+        # Only an escape can spell a lone surrogate here, and an escaped
+        # pair decodes to one character.  The encoder refuses a lone one.
+        dumps_bytes(value, trusted=True)
+    return value
 
-    def loads(data: bytes | str) -> Any:
-        """Parse JSON from ``bytes`` or ``str``.
 
-        Raises :class:`UnsupportedValue` for an integer literal outside the
-        portable 64-bit window, identically on both backends (see the
-        prescan notes above; without the check a stdlib host would hand
-        back an exact big int where an orjson host hands back a lossy
-        float).  Bytes decode as strict UTF-8 first, matching orjson's
-        bytes contract: the stdlib's own encoding sniff (detect_encoding)
-        would accept a BOM and UTF-16/-32 payloads orjson refuses, and one
-        document must reach one verdict on every host (dagrun's mapped
-        fan-out parses XCom bytes through here).  The prescan runs on the
-        original bytes to keep its translate fast path.
-        """
-        wide = _has_wide_int_run(data)
-        if isinstance(data, (bytes, bytearray)):
-            data = data.decode("utf-8")
-        if wide:
-            return _stdlib.loads(data, parse_int=_checked_parse_int)
-        return _stdlib.loads(data)
+def deepcopy_json(obj: Any) -> Any:
+    """Deep-copy a JSON-shaped value, such as one from :func:`loads`.
 
-    def deepcopy_json(obj: Any) -> Any:
-        """Deep-copy a JSON-shaped value via a serialize+parse round trip.
-
-        For in-process copies only (a transform needing a mutable working
-        copy of a document already read from the store): the bytes never
-        leave the process, so the fleet-portability gate that guards
-        :func:`dumps_bytes` does not apply and is skipped.  Several times
-        faster than both ``copy.deepcopy`` and a stdlib ``json`` round
-        trip when orjson is installed.
-        """
-        return _stdlib.loads(_stdlib.dumps(obj))
+    The copy shares the immutable leaves, which makes it several times
+    faster than ``copy.deepcopy`` and than a serialize-and-parse round trip.
+    """
+    if isinstance(obj, dict):
+        return {
+            key: value if value.__class__ in _LEAVES else deepcopy_json(value)
+            for key, value in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        return [
+            value if value.__class__ in _LEAVES else deepcopy_json(value)
+            for value in obj
+        ]
+    return obj

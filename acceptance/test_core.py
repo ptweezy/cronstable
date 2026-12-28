@@ -71,14 +71,16 @@ def test_pending_retry_survives_restart(daemon):
 
     def pending_failure():
         job = daemon.request("/jobs/retry")
-        return (job.get("last_run") or {}).get("exit_code") == 23 and job.get(
-            "retry"
-        )
+        if (job.get("last_run") or {}).get("exit_code") != 23:
+            return None
+        # The daemon counts the attempt a moment before it sets the time.
+        retry = job.get("retry")
+        return retry if retry and retry["nextRetryAt"] else None
 
     retry = daemon.wait(
         "arming a retry after a deliberate failure", pending_failure
     )
-    assert retry["attempt"] == 1 and retry["nextRetryAt"]
+    assert retry["attempt"] == 1
     not_before = datetime.fromisoformat(retry["nextRetryAt"])
     assert daemon.lines("attempts.log") == ["attempt"]
     daemon.stop()

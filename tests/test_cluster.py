@@ -8,6 +8,7 @@ import threading
 import aiohttp
 import pytest
 
+from cronstable import netutil
 from cronstable.cluster import (
     MAX_ADVERTISED_REBOOT_JOBS,
     MAX_PEER_RESPONSE_BYTES,
@@ -39,7 +40,7 @@ from cronstable.cluster import (
 )
 from cronstable.config import DEFAULT_CLUSTER, ConfigError, parse_config_string
 from cronstable.fingerprint import SCHEME_VERSION
-from tests._helpers import _free_port, _wait_until
+from tests._helpers import _free_port, _wait_until, begin_request
 from tests._helpers import _write_tls as _mint_tls
 
 NOW = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
@@ -2423,6 +2424,16 @@ async def test_poll_round_counts_an_unreachable_peer(no_tls):
         await mgr.stop()
 
 
+async def test_stop_cuts_a_request_in_progress_short(no_tls, monkeypatch):
+    # the scheduler and the daemon's exit both wait for stop()
+    monkeypatch.setattr(netutil, "SHUTDOWN_TIMEOUT", 0.05)
+    port = _free_port()
+    mgr = _mgr([], listen="127.0.0.1:%d" % port, connectTimeout=60)
+    await mgr.start()
+    await begin_request(port, "/reboot-ran")
+    await asyncio.wait_for(mgr.stop(), 5)
+
+
 def test_unconfirmed_contenders_folds_only_quorate_vouched(no_tls):
     # Theme A / A1 unit: a raw two-way edge a peer reports (mutual_agreeing) to
     # a node it does NOT vouch quorate must NOT be folded -- only the peer's
@@ -4433,9 +4444,8 @@ async def test_poll_peer_rejects_deeply_nested_json(no_tls, monkeypatch):
     # frozen, by the malformed round.
     _seed_agree(mgr, "b:1", "node-b")
     assert mgr.view.peers["b:1"].status == STATUS_AGREED
-    # Patch the _json shim (orjson when installed, else stdlib json): that is
-    # what _poll_peer now calls. Injecting RecursionError keeps this test
-    # independent of the active parser's real overflow depth.
+    # Patch the _json shim, which _poll_peer calls. Injecting RecursionError
+    # keeps this test independent of the parser's real overflow depth.
     monkeypatch.setattr(cluster_mod._json, "loads", _raise_recursion)
     session = _peer_session(body=b"[[[]]]")
     await mgr._poll_peer(session, "b:1", "v1:mine")
@@ -4791,8 +4801,7 @@ async def test_handle_reboot_ran_rejects_deeply_nested_json(
         raise RecursionError("maximum recursion depth exceeded")
 
     mgr = _mgr(["b:1"])
-    # Patch the _json shim (orjson when installed, else stdlib json): that is
-    # what the handler now calls.
+    # Patch the _json shim, which the handler calls.
     monkeypatch.setattr(cluster_mod._json, "loads", _raise_recursion)
 
     class _NestedReq:
@@ -5473,6 +5482,22 @@ def test_advertised_job_summaries_caps_deterministically(no_tls):
     # the sorted-name prefix: a stable subset across rounds, not a flapping one
     assert sorted(block) == names[:MAX_ADVERTISED_JOB_SUMMARIES]
     assert overlong not in block
+
+
+def test_a_job_name_that_is_not_utf8_keeps_the_peer_body_readable(no_tls):
+    # A peer refuses a body with a lone surrogate, so the name would cost the
+    # node its cluster.
+    from cronstable import _json
+
+    names = ["backup", "caf\udce9"]
+    mgr = _mgr(["b:1"])
+    mgr.set_job_summaries_provider(lambda: {name: {} for name in names})
+    mgr._ran_reboot_jobs.update(names)
+    body = _json.loads(mgr._encode_peer_body(mgr._peer_payload()))
+    assert list(body["job_summaries"]) == ["backup"]
+    assert body["ran_reboot_jobs"] == ["backup"]
+    # The node's own row in the fleet view lists every job.
+    assert list(mgr.fleet_view()["nodes"][0]["jobs"]) == names
 
 
 def test_job_summaries_survive_failed_poll_and_old_build():

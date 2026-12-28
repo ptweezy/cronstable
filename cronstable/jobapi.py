@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,7 +36,12 @@ from aiohttp import web
 from cronstable import _json, jobstate, netutil, tlsutil
 from cronstable.config import ConfigError, _is_wildcard_host, _resolve_secret
 from cronstable.jobstate import GLOBAL_SCOPE, JobStateError
-from cronstable.state import Lease, StateBackend, _DocumentUnreadable
+from cronstable.state import (
+    Lease,
+    RenewalPace,
+    StateBackend,
+    _DocumentUnreadable,
+)
 
 logger = logging.getLogger("cronstable.jobapi")
 
@@ -59,45 +65,26 @@ MAX_LOCK_PERMITS = 1024
 # Ceiling on a per-acquire lock TTL, bounding the other caller-supplied
 # dimension of the acquire loop.  ``ttl`` comes straight from the request body
 # (argparse ``type=float`` happily produces ``inf``/``nan``), and a non-finite
-# value is poison: ``expires_at = now + inf`` is ``inf``, which orjson
-# persists as ``expiresAt: null`` in the lease file -- every later read then
-# fails as unreadable, acquire fails CLOSED, release cannot repair it and the
-# sweeper refuses to reclaim it, permanently bricking that lock fleet-wide.
+# value has no JSON form, so the store can't write the lease that holds it.
 # Non-finite is rejected outright; a finite TTL is clamped into
 # [5s, MAX_LOCK_TTL]. The 30-day maximum allows long-running jobs while
 # keeping a crashed holder's lease reclaimable.
 MAX_LOCK_TTL = 30 * 86400.0
 
+#: Why a lock request fails if its run ends meanwhile.
+_RUN_ENDED = "the run has lost its access to the store"
 
-def _json_response(
-    payload: Any, *, status: int = 200, trusted: bool = False
-) -> web.Response:
-    """A JSON ``web.Response`` serialized with the orjson-accelerated encoder.
+
+def _json_response(payload: Any, *, status: int = 200) -> web.Response:
+    """A JSON ``web.Response``.
 
     The local twin of :func:`cronstable.cron._json_response` (this module
-    deliberately does not import cron, which imports it): it serializes with
-    :func:`cronstable._json.dumps_bytes` instead of the stdlib ``json.dumps``
-    aiohttp's ``web.json_response`` reaches for, so a response ships compact
-    separators and, where orjson is installed, encodes several times faster.
-    A web response is transient rather than a durable cross-fleet record, so a
-    value the portability gate rejects falls back to the stdlib and never 500s
-    the endpoint.
-
-    ``trusted`` skips that gate, and is for payloads whose every value the
-    daemon computed itself.  It is deliberately NOT set on the handlers that
-    echo store-read or request-supplied values (the kv/cursor reads, the kv and
-    artifact listings): those carry whatever a job wrote, which is exactly the
-    input the gate exists for.
+    deliberately does not import cron, which imports it).
     """
-    try:
-        body = _json.dumps_bytes(payload, trusted=trusted)
-    except (_json.UnsupportedValue, ValueError):
-        # ValueError as well as UnsupportedValue: the no-orjson flavour of
-        # dumps_bytes keeps allow_nan=False, which surfaces a non-finite
-        # float from a trusted caller as the stdlib's bare ValueError.
-        body = json.dumps(payload, default=str).encode("utf-8")
     return web.Response(
-        body=body, status=status, content_type="application/json"
+        body=_json.response_bytes(payload),
+        status=status,
+        content_type="application/json",
     )
 
 
@@ -264,10 +251,10 @@ class JobLockManager:
     warned but its job keeps running -- the fence token in the acquire reply
     is there for a job that needs true fencing).
 
-    Each hold takes a *unique* lease holder string, so two runs on the *same*
-    daemon contending for one mutex exclude each other exactly as two nodes
-    do: the second's acquire sees the slot held by a different holder and is
-    denied, rather than silently renewing the first's lease.
+    Each hold takes a *unique* lease holder string, so an acquire never renews
+    the lease of another hold. Two runs on the *same* daemon exclude each other
+    even after a lease lapsed, because :meth:`acquire` skips the leases of this
+    daemon's holds.
     """
 
     def __init__(
@@ -279,7 +266,7 @@ class JobLockManager:
     ) -> None:
         self._backend_getter = backend_getter
         self._base_holder = base_holder
-        self._ttl = max(5.0, float(ttl))
+        self.set_ttl(ttl)
         # whether a run token is still a live, registered run.  A blocking
         # acquire can win its lease *after* its run has already ended (the run
         # was killed while the acquire request sat in the wait loop); recording
@@ -290,6 +277,10 @@ class JobLockManager:
         self._is_run_live = is_run_live
         self._holds: dict[str, _LockHold] = {}
         self._run_holds: dict[str, set[str]] = {}
+
+    def set_ttl(self, ttl: float) -> None:
+        """Set the TTL of an acquire that names none. A hold keeps its own."""
+        self._ttl = max(5.0, float(ttl))
 
     @staticmethod
     def _slot_lease_name(scope: str, name: str, slot: int) -> str:
@@ -320,30 +311,34 @@ class JobLockManager:
             raise JobStateError(
                 "permits must be <= {}".format(MAX_LOCK_PERMITS)
             )
-        backend = self._backend_getter()
-        if backend is None:
-            raise JobStateError("state backend is unavailable", status=503)
         if ttl is None:
             ttl = self._ttl
         else:
             ttl = float(ttl)
             if not math.isfinite(ttl):
-                # inf/nan would flow into expires_at and persist a lease no
-                # code path can ever read, release or reclaim (see
-                # MAX_LOCK_TTL); the lease writer's trusted=True fast path
-                # vouches for exactly this value, so it must be finite here.
+                # the store can't write a non-finite expires_at (see
+                # MAX_LOCK_TTL)
                 raise JobStateError("ttl must be a finite number")
             ttl = min(max(5.0, ttl), MAX_LOCK_TTL)
         block_seconds = float(block_seconds)
         if not math.isfinite(block_seconds):
             raise JobStateError("blockSeconds must be a finite number")
         hold_token = os.urandom(16).hex()
-        holder = "{}#{}".format(self._base_holder, hold_token)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, block_seconds) if wait else None
         while True:
+            # read for each pass, because an edit of `state:` replaces it
+            backend = self._backend_getter()
+            if backend is None:
+                raise JobStateError("state backend is unavailable", status=503)
+            # A run of this daemon stays in, even if its lease lapsed while
+            # the computer slept or the store hung.
+            ours = {hold.lease_name for hold in self._holds.values()}
             for slot in range(permits):
                 lease_name = self._slot_lease_name(scope, name, slot)
+                if lease_name in ours:
+                    continue
+                holder = "{}#{}".format(self._base_holder, hold_token)
                 try:
                     lease = await asyncio.wait_for(
                         backend.acquire_lease(lease_name, holder, ttl),
@@ -353,15 +348,24 @@ class JobLockManager:
                     # unknown, not denied: skip this slot for now (a later
                     # pass, or the TTL, sorts out an acquire that did land).
                     lease = None
+                for hold in self._holds.values():
+                    if lease is not None and hold.lease_name == lease_name:
+                        # Another run got in first. One of the two leases had
+                        # lapsed before the store granted the other. That run
+                        # gets the newer one, and this run a new token.
+                        if lease.fence > hold.lease.fence:
+                            hold.lease, hold.lost = lease, False
+                        lease = None
+                        hold_token = os.urandom(16).hex()
                 if lease is not None:
                     if not self._is_run_live(run_token):
                         # the run ended while we were blocked here: do NOT
                         # record a hold or start a renewer for a dead run (it
                         # would pin the lease until the daemon restarts, since
                         # finish_run already ran and found nothing to release).
-                        # Hand the lease straight back and report not-acquired.
+                        # Hand the lease straight back.
                         await self._safe_release(backend, lease)
-                        return {"acquired": False, "runEnded": True}
+                        raise JobStateError(_RUN_ENDED, status=503)
                     return await self._record_hold(
                         backend,
                         run_token,
@@ -375,6 +379,9 @@ class JobLockManager:
             if deadline is None or loop.time() >= deadline:
                 return {"acquired": False}
             await asyncio.sleep(min(1.0, max(0.05, self._ttl / 10)))
+            if not self._is_run_live(run_token):
+                # the run ended, or the API stops and waits for this request
+                raise JobStateError(_RUN_ENDED, status=503)
 
     @staticmethod
     async def _safe_release(backend: StateBackend, lease: Lease) -> None:
@@ -418,42 +425,58 @@ class JobLockManager:
         }
 
     async def _renew_loop(self, hold_token: str) -> None:
-        # renew on THIS hold's TTL (a per-acquire --ttl may be shorter than the
-        # manager default); a third of it leaves headroom for renew latency.
         hold = self._holds.get(hold_token)
-        ttl = hold.ttl if hold is not None else self._ttl
-        period = max(1.0, ttl / 3)
-        while True:
-            await asyncio.sleep(period)
+        pace = RenewalPace()
+        while hold is not None:
+            # renew on THIS hold's TTL (a per-acquire --ttl may be shorter than
+            # the manager default)
+            await pace.wait(hold.lease, hold.ttl)
             hold = self._holds.get(hold_token)
             backend = self._backend_getter()
             if hold is None or backend is None:
                 return
+            lease = hold.lease
             try:
                 renewed = await asyncio.wait_for(
-                    backend.renew_lease(hold.lease, hold.ttl),
+                    backend.renew_lease(lease, hold.ttl),
                     timeout=STATE_OP_TIMEOUT,
                 )
             except TimeoutError:
-                continue  # unknown: try again next period
+                continue  # unknown: try again
             except Exception:  # noqa: BLE001 - renewal is best-effort
                 continue
+            if hold.lease is not lease:
+                continue  # acquire() has brought a newer one meanwhile
             if renewed is not None:
-                hold.lease = renewed
+                hold.lease, hold.lost = renewed, False
                 continue
-            # renew positively refused: the lease was taken over (our hold
-            # lapsed and a peer grabbed it).  Stop renewing but leave the hold
-            # recorded and flag it lost -- the job believes it still holds the
-            # lock, which is the documented at-least-once overlap.
+            # The store also refuses when it can't read or write the lease.
+            try:
+                seen = await asyncio.wait_for(
+                    backend.read_lease(hold.lease.name),
+                    timeout=STATE_OP_TIMEOUT,
+                )
+            except Exception:  # noqa: BLE001 - unknown: try again
+                continue
+            if seen is None:
+                # unreadable, or free again after a peer's turn. That begins
+                # after our lease expires, unless the peer's clock is ahead.
+                lost = hold.lease.expires_at <= time.time()
+            else:
+                lost = seen.holder != hold.lease.holder
+            if not lost or hold.lost or hold.lease is not lease:
+                continue
+            # Leave the hold recorded and flag it lost -- the job believes it
+            # still holds the lock, which is the documented at-least-once
+            # overlap. Go on trying: an unreadable lease can still be ours.
             hold.lost = True
             logger.warning(
-                "job lock %s (%s slot %d) was taken over after its lease "
-                "lapsed; the job still believes it holds it (at-least-once)",
+                "job lock %s (%s slot %d) lapsed, so another job may have it; "
+                "the job still believes it holds it (at-least-once)",
                 hold.name,
                 hold.scope,
                 hold.slot,
             )
-            return
 
     async def release(self, run_token: str, hold_token: str) -> bool:
         """Release a hold this run owns; return whether it was held."""
@@ -509,24 +532,58 @@ class JobStateAPI:
         config: dict[str, Any],
     ) -> None:
         self._backend_getter = backend_getter
-        self._config = config
+        self._config: dict[str, Any] = {}
         self._runs: dict[str, RunContext] = {}
         self._runner: web.AppRunner | None = None
         self._base_url: str | None = None
-        self._max_value_bytes = int(config.get("maxValueBytes") or 0)
-        self._max_artifact_bytes = int(config.get("maxArtifactBytes") or 0)
         self.locks = JobLockManager(
-            backend_getter,
+            lambda: self._backend_getter(),  # stop() replaces it
             base_holder,
-            float(config.get("lockTtlSeconds") or 30),
+            0,  # configure() sets it
             is_run_live=lambda token: token in self._runs,
         )
+        self.configure(config)
 
     # --- lifecycle -------------------------------------------------------
 
+    def configure(self, config: dict[str, Any]) -> bool:
+        """Apply ``config`` and return whether the running listener fits it.
+
+        The limits and the lock TTL apply at once. Another address needs a
+        new listener: see :meth:`detach_runner`. So does another certificate,
+        which ``Cron._maybe_restart_job_api_for_tls`` notices.
+        """
+        same_address = bool(config.get("enabled", True)) and (
+            config.get("listen") == self._config.get("listen")
+        )
+        if not same_address:
+            self._end_access()
+        self._config = config
+        self._max_value_bytes = int(config.get("maxValueBytes") or 0)
+        self._max_artifact_bytes = int(config.get("maxArtifactBytes") or 0)
+        self.locks.set_ttl(float(config.get("lockTtlSeconds") or 30))
+        return same_address and self._runner is not None
+
+    def _end_access(self) -> None:
+        """Refuse the tokens of the running jobs.
+
+        The jobs go on sending them to the old address, where another local
+        account can listen now.
+        """
+        for ctx in self._runs.values():
+            ctx.token_bytes = b""
+
+    def detach_runner(self) -> web.AppRunner | None:
+        """Give the listener's runner to the caller, who takes it down.
+
+        The runs stay registered and keep their locks.
+        """
+        runner, self._runner = self._runner, None
+        return runner
+
     @property
     def base_url(self) -> str | None:
-        return self._base_url
+        return self._base_url if self._runner is not None else None
 
     @property
     def cacert(self) -> str | None:
@@ -568,12 +625,10 @@ class JobStateAPI:
         )
 
     async def start(self) -> None:
-        app = web.Application(
-            middlewares=self._middlewares(),
-            client_max_size=self._client_max_size(),
-        )
+        address, self._base_url = self._base_url, None
+        app = web.Application(middlewares=self._middlewares())
         app.add_routes(self._routes())
-        runner = web.AppRunner(app)
+        runner = web.AppRunner(app, shutdown_timeout=netutil.SHUTDOWN_TIMEOUT)
         await runner.setup()
         scheme, host, port = self._bind_target()
         # Built HERE rather than in __init__ so a bad certificate lands inside
@@ -610,19 +665,26 @@ class JobStateAPI:
         self._base_url = "{}://{}".format(
             scheme, netutil.netloc(advertise, bound_port)
         )
+        if self._base_url != address:
+            # `listen` names no port, or the previous start failed
+            self._end_access()
         self._runner = runner
         logger.info("state job API listening on %s", self._base_url)
 
     async def stop(self) -> None:
         # release every still-held lock before dropping the server, so a
         # shutdown does not leave the fleet's locks pinned for a whole TTL.
-        for token in list(self._runs):
-            await self.locks.release_all(token)
+        # The runs end first, or a waiting one could take a released lock.
+        tokens = list(self._runs)
         self._runs.clear()
+        for token in tokens:
+            await self.locks.release_all(token)
+        # a slow request to a listener that was replaced can end after the
+        # store has moved, and must not reach the new one
+        self._backend_getter = lambda: None
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
-            self._base_url = None
 
     # --- run registry ----------------------------------------------------
 
@@ -726,7 +788,6 @@ class JobStateAPI:
                         "is in the cronstable log"
                     },
                     status=503,
-                    trusted=True,
                 )
             except Exception:  # noqa: BLE001 - the envelope's last arm
                 # Without this the 500 was the one status a job's client
@@ -745,7 +806,6 @@ class JobStateAPI:
                         "cronstable log"
                     },
                     status=500,
-                    trusted=True,
                 )
 
         return [error_mw]
@@ -807,12 +867,15 @@ class JobStateAPI:
 
     # --- request helpers -------------------------------------------------
 
-    @staticmethod
-    async def _json_body(request: web.Request) -> dict[str, Any]:
+    def _capped(self, request: web.Request) -> web.Request:
+        """``request`` with the body cap of the present limits."""
+        return request.clone(client_max_size=self._client_max_size())
+
+    async def _json_body(self, request: web.Request) -> dict[str, Any]:
         if not request.can_read_body:
             return {}
         try:
-            body = await request.json()
+            body = await self._capped(request).json()
         except web.HTTPRequestEntityTooLarge:
             # the transport cap fired while reading the body: that is a
             # truthful 413, not "not valid JSON" -- let it out unmasked.
@@ -874,8 +937,7 @@ class JobStateAPI:
                 "scheduledAt": ctx.scheduled_at,
                 "host": ctx.host,
                 "defaultScope": ctx.default_scope,
-            },
-            trusted=True,
+            }
         )
 
     # --- handlers: kv ----------------------------------------------------
@@ -906,9 +968,7 @@ class JobStateAPI:
             payload.get("value"),
             max_bytes=self._max_value_bytes,
         )
-        return _json_response(
-            {"ok": True, "updatedAt": body["updatedAt"]}, trusted=True
-        )
+        return _json_response({"ok": True, "updatedAt": body["updatedAt"]})
 
     async def _h_kv_delete(self, request: web.Request) -> web.Response:
         ctx = self._run(request)
@@ -916,7 +976,7 @@ class JobStateAPI:
         scope = self._scope(ctx, payload.get("scope"))
         key = self._require(payload.get("key"), "key")
         existed = await jobstate.kv_delete(self._backend(), scope, key)
-        return _json_response({"existed": existed}, trusted=True)
+        return _json_response({"existed": existed})
 
     async def _h_kv_list(self, request: web.Request) -> web.Response:
         ctx = self._run(request)
@@ -981,8 +1041,8 @@ class JobStateAPI:
         except (TypeError, ValueError) as ex:
             raise JobStateError("ttl must be a number") from ex
         if not math.isfinite(ttl):
-            # inf would make the claim's expiresAt non-finite, which is not
-            # fleet-portable JSON (orjson rewrites it to null).
+            # inf would make the claim's expiresAt non-finite, which the
+            # store refuses to write.
             raise JobStateError("ttl must be a finite number")
         result = await jobstate.idempotency_claim(
             self._backend(), scope, key, ttl=ttl
@@ -997,7 +1057,7 @@ class JobStateAPI:
         released = await jobstate.idempotency_release(
             self._backend(), scope, key
         )
-        return _json_response({"released": released}, trusted=True)
+        return _json_response({"released": released})
 
     # --- handlers: artifact ----------------------------------------------
 
@@ -1005,7 +1065,7 @@ class JobStateAPI:
         ctx = self._run(request)
         scope = self._scope(ctx, request.query.get("scope"))
         name = self._require(request.query.get("name"), "name")
-        data = await request.read()
+        data = await self._capped(request).read()
         record = await jobstate.artifact_put(
             self._backend(),
             scope,
@@ -1014,7 +1074,7 @@ class JobStateAPI:
             max_bytes=self._max_artifact_bytes,
         )
         return _json_response(
-            {"sha256": record["sha256"], "size": record["size"]}, trusted=True
+            {"sha256": record["sha256"], "size": record["size"]}
         )
 
     async def _h_artifact_get(
@@ -1103,7 +1163,7 @@ class JobStateAPI:
         payload = await self._json_body(request)
         token = self._require(payload.get("token"), "token")
         released = await self.locks.release(ctx.token, token)
-        return _json_response({"released": released}, trusted=True)
+        return _json_response({"released": released})
 
     # --- handlers: secret ------------------------------------------------
 

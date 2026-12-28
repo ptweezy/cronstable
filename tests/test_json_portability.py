@@ -1,23 +1,28 @@
 """Fleet-portable value contract for the durable-JSON seam (cronstable._json).
 
-orjson (the optional ``speedups`` extra) and the stdlib disagree at the edges:
-orjson silently rewrites NaN/Infinity to ``null`` and rejects >64-bit ints,
-while the stdlib writes ``NaN``/``Infinity`` tokens orjson cannot parse and
-widens ints without limit.  On a mixed fleet sharing one store that is silent
-corruption or a permanently-unreadable record, so :func:`ensure_portable`
-rejects those values UNIFORMLY -- the same accept/reject on every host, with or
-without orjson -- and :func:`dumps_bytes` enforces it at every write.
+A node on 1.2.77 or earlier uses orjson where it is installed, and orjson and
+the stdlib disagree at the edges: orjson rewrites NaN and Infinity to ``null``
+and rejects >64-bit ints and lone surrogates, while the stdlib writes and reads
+all of them.  In a fleet that shares one store that is silent corruption or a
+permanently unreadable record, so :func:`dumps_bytes` refuses to write such a
+value and :func:`loads` refuses to read one.
 """
 
-import importlib.util
 import json as stdlib_json
-import platform
-import sys
-import sysconfig
+import re
+from pathlib import Path
 
 import pytest
 
 from cronstable import _json
+
+
+def test_the_package_never_imports_orjson():
+    # An upgrade leaves behind the orjson that an earlier release's extra
+    # installed, so an import that only runs where it is found is no guard.
+    for path in Path(_json.__file__).parent.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"\b(import|from) orjson\b", text), path
 
 
 @pytest.mark.parametrize(
@@ -42,7 +47,6 @@ from cronstable import _json
 def test_ensure_portable_rejects_unportable(bad):
     with pytest.raises(_json.UnsupportedValue):
         _json.ensure_portable(bad)
-    # dumps_bytes enforces the same contract on whichever backend is installed.
     with pytest.raises(_json.UnsupportedValue):
         _json.dumps_bytes(bad)
 
@@ -76,9 +80,9 @@ def test_portable_values_round_trip(ok):
     _json.ensure_portable(ok)  # no raise
     encoded = _json.dumps_bytes(ok)
     assert _json.loads(encoded) == ok
-    # and the bytes are readable by the *other* backend too: the stdlib can
-    # always parse what dumps_bytes emitted (no NaN/Infinity/oversized ints).
-    assert stdlib_json.loads(encoded.decode("utf-8")) == ok
+    assert _json.loads(encoded.decode("utf-8")) == ok
+    # and any other JSON parser reads the bytes as the same value
+    assert stdlib_json.loads(encoded) == ok
 
 
 def test_bool_is_not_treated_as_out_of_range_int():
@@ -132,138 +136,75 @@ class _DictSubclass(dict):
     ],
 )
 def test_gate_verdict_is_the_same_at_every_position(value):
-    # Both walks fast-path the leaf classes they provably always accept
-    # INSIDE their container loops, which is a second place a verdict could
+    # The walk fast-paths the leaf classes it provably always accepts
+    # INSIDE its container loops, which is a second place a verdict could
     # be decided.  A value must therefore get the identical accept/reject
     # bare, as a dict value and as a list element -- otherwise the fast path
     # has drifted from the rule set it is only allowed to short-circuit.
-    def verdict(gate, obj):
+    def verdict(obj):
         try:
-            gate(obj)
+            _json.ensure_portable(obj)
         except _json.UnsupportedValue:
             return "reject"
         return "accept"
 
-    for gate in (_json.ensure_portable, _json._ensure_finite):
-        bare = verdict(gate, value)
-        assert verdict(gate, {"a": value}) == bare
-        assert verdict(gate, [value]) == bare
-        assert verdict(gate, (value,)) == bare
-        assert verdict(gate, {"a": {"b": [value]}}) == bare
+    bare = verdict(value)
+    assert verdict({"a": value}) == bare
+    assert verdict([value]) == bare
+    assert verdict((value,)) == bare
+    assert verdict({"a": {"b": [value]}}) == bare
 
 
-# ---------------------------------------------------------------------------
-# The stdlib (no-orjson) flavour of the seam + the orjson re-raise arm.
-# ---------------------------------------------------------------------------
-
-
-def _load_json_without_orjson():
-    """A fresh, independent copy of cronstable/_json.py with orjson absent.
-
-    Forcing ``sys.modules['orjson'] = None`` makes the module's ``import
-    orjson`` raise ImportError, so the ``else:`` (stdlib) flavour of
-    dumps_bytes/loads/deepcopy_json is what gets defined. Loaded under a throw
-    away name from the SAME source path, so the live ``cronstable._json`` (which
-    has orjson) is left untouched.
-    """
-    saved = sys.modules.get("orjson")
-    sys.modules["orjson"] = None
-    try:
-        spec = importlib.util.spec_from_file_location(
-            "_json_no_orjson_copy", _json.__file__
-        )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    finally:
-        if saved is None:
-            del sys.modules["orjson"]
-        else:
-            sys.modules["orjson"] = saved
-    return mod
-
-
-def test_stdlib_flavour_round_trips_and_emits_compact_bytes():
-    mod = _load_json_without_orjson()
-    assert mod.orjson is None  # we really are on the stdlib path
-    value = {"k": [1, "two", 3.0, None, True], "n": 2**63}
-    encoded = mod.dumps_bytes(value)
-    assert isinstance(encoded, bytes)
-    # compact separators, no spaces
-    assert b", " not in encoded and b": " not in encoded
-    assert mod.loads(encoded) == value
-    assert mod.loads(encoded.decode("utf-8")) == value
-
-
-def test_stdlib_flavour_rejects_unportable_value():
-    mod = _load_json_without_orjson()
-    # the ensure_portable pre-walk runs on the untrusted stdlib path
-    with pytest.raises(mod.UnsupportedValue):
-        mod.dumps_bytes({"bad": float("inf")})
-    with pytest.raises(mod.UnsupportedValue):
-        mod.dumps_bytes(2**64)
-    # a lone surrogate is the string-shaped split: the stdlib would happily
-    # write b'{"value":"\\ud800"}' -- bytes no orjson node can parse or
-    # rewrite -- so the gate must reject it here, before it is persisted.
-    with pytest.raises(mod.UnsupportedValue):
-        mod.dumps_bytes({"value": "\ud800"})
-
-
-def test_stdlib_flavour_trusted_skips_walk_but_allow_nan_still_bites():
-    mod = _load_json_without_orjson()
-    # trusted skips ensure_portable, so an out-of-window int slips through the
-    # walk and is widened by the stdlib (documented behaviour)
-    assert mod.dumps_bytes(2**70, trusted=True) == str(2**70).encode("utf-8")
-    # ...but allow_nan=False keeps a non-finite float an error even when trusted
-    with pytest.raises(ValueError):
-        mod.dumps_bytes(float("nan"), trusted=True)
-
-
-def test_stdlib_flavour_deepcopy_json_is_a_distinct_equal_tree():
-    mod = _load_json_without_orjson()
-    original = {"a": [1, 2], "b": {"c": 3}}
-    copy = mod.deepcopy_json(original)
-    assert copy == original
-    assert copy is not original
-    copy["a"].append(99)
-    assert original["a"] == [1, 2]  # the copy is independent
-
-
-def test_orjson_is_installed_where_a_wheel_exists():
-    # Guards the two tests below from going silently dead. They are
-    # importorskip-guarded, and for a while orjson was in no test environment
-    # at all, so both skipped in every CI cell and the accelerated JSON arm
-    # shipped unexercised. The dev extra installs orjson wherever a wheel
-    # is reliably available; this fails loudly if that line is dropped
-    # or its markers stop matching, instead of degrading back to a skip.
-    if sys.platform == "win32" and platform.machine().upper() == "ARM64":
-        pytest.skip("no orjson wheel for win-arm64; it builds only with Rust")
-    if sysconfig.get_config_var("Py_GIL_DISABLED"):
-        pytest.skip("orjson does not support free-threaded Python")
-    assert importlib.util.find_spec("orjson") is not None, (
-        "orjson is missing from this environment, so the orjson tests below "
-        "silently skip. Check the orjson line in pyproject.toml's dev extra."
+def test_dumps_bytes_is_compact_utf8():
+    assert _json.dumps_bytes({"b": [1, "é"], "a": None}) == (
+        '{"b":[1,"é"],"a":null}'.encode()
+    )
+    assert _json.dumps_bytes({"b": 1, "a": 2}, sort_keys=True) == (
+        b'{"a":2,"b":1}'
     )
 
 
-def test_orjson_flavour_reraises_unserializable_after_portable_check():
-    # live module (orjson installed): a value orjson cannot encode but that is
-    # NOT a portability violation (a set) makes ensure_portable pass, so the
-    # original orjson error re-raises (the `raise` after the recheck).
-    # orjson is the optional `speedups` extra. The dev extra installs it
-    # for the cells that have wheels (see the guard test above); this skip
-    # only covers the ones that genuinely cannot.
-    pytest.importorskip("orjson")
-    assert _json.orjson is not None
-    with pytest.raises(TypeError):
-        _json.dumps_bytes({"s": {1, 2, 3}})
+@pytest.mark.parametrize("bad", [float("nan"), [float("inf")], "\ud800"])
+def test_trusted_skips_the_walk_and_the_encoder_still_refuses(bad):
+    assert _json.dumps_bytes(2**70, trusted=True) == str(2**70).encode()
+    with pytest.raises(_json.UnsupportedValue):
+        _json.dumps_bytes(bad, trusted=True)
 
 
-def test_orjson_flavour_deepcopy_json_round_trips():
-    pytest.importorskip("orjson")
-    assert _json.orjson is not None
-    original = {"x": [1, {"y": 2}]}
+def test_a_cycle_is_refused():
+    cycle = []
+    cycle.append(cycle)
+    for trusted in (False, True):
+        with pytest.raises(_json.UnsupportedValue):
+            _json.dumps_bytes(cycle, trusted=trusted)
+
+
+def test_an_unserializable_type_keeps_its_type_error():
+    for trusted in (False, True):
+        with pytest.raises(TypeError):
+            _json.dumps_bytes({"s": {1, 2, 3}}, trusted=trusted)
+
+
+def test_response_bytes_degrades_what_json_cannot_carry():
+    assert _json.response_bytes({"v": "é"}) == '{"v":"é"}'.encode()
+    # browsers reject a NaN or Infinity token, so neither may reach a body
+    assert _json.response_bytes([float("nan"), -float("inf"), 1.5]) == (
+        b"[null,null,1.5]"
+    )
+    assert _json.response_bytes({"v": "\ud800"}) == b'{"v":"\\ud800"}'
+    assert _json.response_bytes({"v": {1}, "n": 2**70}) == (
+        b'{"v":"{1}","n":%d}' % 2**70
+    )
+
+
+def test_deepcopy_json_is_a_distinct_equal_tree():
+    original = {"a": [1, {"b": 2}], "c": {"d": (3, [4])}, "e": None}
     copy = _json.deepcopy_json(original)
-    assert copy == original and copy is not original
+    # as a JSON round trip does, it turns a tuple into a list
+    assert copy == {"a": [1, {"b": 2}], "c": {"d": [3, [4]]}, "e": None}
+    copy["a"][1]["b"] = 99
+    copy["c"]["d"][1].append(5)
+    assert original == {"a": [1, {"b": 2}], "c": {"d": (3, [4])}, "e": None}
 
 
 # ---------------------------------------------------------------------------
@@ -280,44 +221,39 @@ def _nested_list(depth):
     return root
 
 
-@pytest.mark.parametrize("flavour", ["installed", "stdlib"])
-def test_depth_bound_is_uniform_and_never_a_recursion_error(flavour):
+def test_depth_bound_is_never_a_recursion_error():
     # orjson's encoder hard-fails at depth 256 while its parser reads to
-    # 1024 and the stdlib reaches ~1000 both ways, so without a shared
-    # bound a stdlib node could persist a document every orjson node could
-    # READ but never WRITE BACK -- wedging every read-modify-write path.
-    # MAX_DEPTH is enforced by an explicit counter in the gate (and in the
-    # orjson pre-walk), identically on both backends.
-    mod = _json if flavour == "installed" else _load_json_without_orjson()
-    ok = _nested_list(mod.MAX_DEPTH)
-    mod.ensure_portable(ok)
-    assert mod.loads(mod.dumps_bytes(ok)) == ok
+    # 1024, so without the bound a node could persist a document that an
+    # orjson node could READ but never WRITE BACK -- wedging every
+    # read-modify-write path.
+    ok = _nested_list(_json.MAX_DEPTH)
+    _json.ensure_portable(ok)
+    assert _json.loads(_json.dumps_bytes(ok)) == ok
     for too_deep in (
-        _nested_list(mod.MAX_DEPTH + 1),
-        _nested_list(255),  # previously: stdlib-writable, orjson-unwritable
+        _nested_list(_json.MAX_DEPTH + 1),
+        _nested_list(255),
         _nested_list(100_000),  # far beyond the interpreter stack
     ):
-        with pytest.raises(mod.UnsupportedValue):
-            mod.ensure_portable(too_deep)
-        with pytest.raises(mod.UnsupportedValue):
-            mod.dumps_bytes(too_deep)
+        with pytest.raises(_json.UnsupportedValue):
+            _json.ensure_portable(too_deep)
+        with pytest.raises(_json.UnsupportedValue):
+            _json.dumps_bytes(too_deep)
     # dict nesting counts too
     deep_dict = tip = {}
-    for _ in range(mod.MAX_DEPTH):
+    for _ in range(_json.MAX_DEPTH):
         tip["k"] = {}
         tip = tip["k"]
-    with pytest.raises(mod.UnsupportedValue):
-        mod.ensure_portable(deep_dict)
-
-
-def test_gate_on_a_parsed_deep_body_raises_unsupported_not_recursion():
-    # a ~2KB request body parses fine (loads limit is deeper than the
-    # gate's), and the gate must classify it cleanly: dagrun's fan-out
-    # guard catches UnsupportedValue only, so a RecursionError here used to
-    # crash the whole run advance.
-    parsed = _json.loads(("[" * 1000 + "]" * 1000).encode())
     with pytest.raises(_json.UnsupportedValue):
-        _json.ensure_portable(parsed)
+        _json.ensure_portable(deep_dict)
+
+
+@pytest.mark.parametrize("depth", [1000, 100_000])
+def test_a_deep_body_is_unsupported_not_a_recursion_error(depth):
+    # The parser's own limit depends on the interpreter, so either step can
+    # refuse the body.  dagrun's fan-out guard catches UnsupportedValue only,
+    # so a RecursionError would crash the whole run advance.
+    with pytest.raises(_json.UnsupportedValue):
+        _json.ensure_portable(_json.loads(b"[" * depth + b"]" * depth))
 
 
 def _nested_chain(depth, ctors):
@@ -328,7 +264,6 @@ def _nested_chain(depth, ctors):
     return obj
 
 
-@pytest.mark.parametrize("flavour", ["installed", "stdlib"])
 @pytest.mark.parametrize(
     "ctors",
     [
@@ -340,68 +275,81 @@ def _nested_chain(depth, ctors):
         (lambda x: _DictSubclass(k=x),),  # a subclass takes it too
     ],
 )
-def test_depth_bound_holds_in_every_container_arm(flavour, ctors):
-    # The gates check the depth counter in several places (the inlined
-    # dict and list arms, the orjson pre-walk's folded level).  A chain
-    # with each kind of container at the bound must be refused by every
-    # gate, and one level shorter accepted, on both backends.
-    mod = _json if flavour == "installed" else _load_json_without_orjson()
-    ok = _nested_chain(mod.MAX_DEPTH, ctors)
-    too_deep = _nested_chain(mod.MAX_DEPTH + 1, ctors)
-    for gate in (mod.ensure_portable, mod._ensure_finite, mod.dumps_bytes):
+def test_depth_bound_holds_in_every_container_arm(ctors):
+    # The gate checks the depth counter in several places.  A chain with
+    # each kind of container at the bound must be refused, and one level
+    # shorter accepted.
+    ok = _nested_chain(_json.MAX_DEPTH, ctors)
+    too_deep = _nested_chain(_json.MAX_DEPTH + 1, ctors)
+    for gate in (_json.ensure_portable, _json.dumps_bytes):
         gate(ok)
-        with pytest.raises(mod.UnsupportedValue):
+        with pytest.raises(_json.UnsupportedValue):
             gate(too_deep)
 
 
-@pytest.mark.parametrize("flavour", ["installed", "stdlib"])
-def test_loads_rejects_out_of_window_integer_literals_uniformly(flavour):
-    # the stdlib preserves 2**64 as an exact (unportable) int the gate then
-    # rejects, while orjson silently narrowed it to a lossy FLOAT the gate
-    # happily accepted -- so a mapped fan-out saw different data depending
-    # on which host parsed the bytes.  loads() now rejects such literals
-    # identically on both backends.
-    mod = _json if flavour == "installed" else _load_json_without_orjson()
-    for blob in (
-        b"[18446744073709551616]",  # 2**64, one past the unsigned max
-        b'{"v": -9223372036854775809}',  # one below the signed min
-        b"[99999999999999999999999999]",
-        '{"v": 18446744073709551616}',  # str input too
-    ):
-        with pytest.raises(mod.UnsupportedValue):
-            mod.loads(blob)
-    # boundary and near-boundary literals still parse EXACTLY
-    assert mod.loads(b"[9223372036854775807]") == [2**63 - 1]
-    assert mod.loads(b"[-9223372036854775808]") == [-(2**63)]
-    assert mod.loads(b"[18446744073709551615]") == [2**64 - 1]
-    # 19+ digit runs inside strings or float literals are not integer
-    # literals: the prescan may trip, the verification must not reject
-    assert mod.loads(b'{"id": "12345678901234567890123"}') == {
-        "id": "12345678901234567890123"
-    }
-    assert mod.loads(b"[1234567890123456789.5]") == [1234567890123456789.5]
-    assert mod.loads(b'{"t": 1752900000000000000}') == {
-        "t": 1752900000000000000  # 19-digit epoch-nanos, in-window
-    }
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[18446744073709551616]",  # 2**64, one past the unsigned max
+        '{"v": -9223372036854775809}',  # one below the signed min
+        "[99999999999999999999999999]",
+        "[NaN]",
+        '{"v": -Infinity}',
+        "1e999",  # overflows to infinity
+        "[-1" + "0" * 400 + ".5]",
+        '"\\ud800"',
+        '{"\\uDC00key": 1}',
+        '["\\ude00\\ud83d"]',  # a pair in the wrong order
+    ],
+)
+def test_loads_refuses_text_outside_the_contract(text):
+    # An orjson node refuses these too, so every node of a fleet reaches one
+    # verdict on the same bytes.
+    for data in (text, text.encode()):
+        with pytest.raises(_json.UnsupportedValue):
+            _json.loads(data)
 
 
-@pytest.mark.parametrize("flavour", ["installed", "stdlib"])
-def test_loads_rejects_non_utf8_bytes_uniformly(flavour):
-    # CPython's json sniffs a bytes payload's encoding (detect_encoding):
-    # a UTF-8 BOM (PowerShell Set-Content's default) or a UTF-16 payload
-    # (Out-File's default) parsed fine on a stdlib host while orjson
-    # refused the same bytes, so a mapped fan-out's verdict depended on
-    # which node parsed the XCom.  loads() now decodes bytes as strict
-    # UTF-8 on the stdlib path, so both flavours reject these the same
-    # way (always some ValueError; the caller arms catch that).
-    mod = _json if flavour == "installed" else _load_json_without_orjson()
+@pytest.mark.parametrize(
+    "text, value",
+    [
+        # boundary and near-boundary literals parse EXACTLY
+        ("[9223372036854775807]", [2**63 - 1]),
+        ("[-9223372036854775808]", [-(2**63)]),
+        ("[18446744073709551615]", [2**64 - 1]),
+        ('{"t": 1752900000000000000}', {"t": 1752900000000000000}),
+        # 19+ digit runs inside strings or float literals are not integer
+        # literals: the prescan trips, the integer hook must not reject
+        (
+            '{"id": "12345678901234567890123"}',
+            {"id": "12345678901234567890123"},
+        ),
+        ("[1234567890123456789.5]", [1234567890123456789.5]),
+        ("[1.7976931348623157e308, 1e-999]", [1.7976931348623157e308, 0.0]),
+        ('["NaN", "1e999"]', ["NaN", "1e999"]),
+        # escapes that spell well-formed text, one of them in the block just
+        # below the surrogates
+        ('"\\ud83d\\ude00 \\uD7FF"', "\U0001f600 \ud7ff"),
+        ('"\\\\ud800"', "\\ud800"),  # an escaped backslash, then plain text
+    ],
+)
+def test_loads_reads_near_misses_exactly(text, value):
+    assert _json.loads(text) == value
+    assert _json.loads(text.encode()) == value
+
+
+def test_loads_rejects_non_utf8_bytes():
+    # CPython's json sniffs a bytes payload's encoding, so it would accept a
+    # UTF-8 BOM (PowerShell Set-Content's default) and UTF-16 (Out-File's).
+    # orjson refuses both, and so must every node.
     for blob in (
         b"\xef\xbb\xbf[1,2]",  # UTF-8 BOM
         "[1,2]".encode("utf-16"),  # BOM + UTF-16-LE
         "[1,2]".encode("utf-32"),
+        b'"\xed\xa0\x80"',  # a lone surrogate, encoded raw
     ):
         with pytest.raises(ValueError):
-            mod.loads(blob)
-    # clean UTF-8 bytes (and str) stay accepted on both
-    assert mod.loads(b"[1,2]") == [1, 2]
-    assert mod.loads('{"k": "café"}'.encode()) == {"k": "café"}
+            _json.loads(blob)
+    with pytest.raises(ValueError):
+        _json.loads('"\ud800"')
+    assert _json.loads('{"k": "café"}'.encode()) == {"k": "café"}

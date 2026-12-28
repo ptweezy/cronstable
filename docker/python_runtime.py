@@ -5,8 +5,8 @@ python-build-standalone; other systems compile the same CPython release. The
 prefix's python-path file is written only after the runtime passes its probes.
 Baseline mode records the calling interpreter and downloads nothing.
 
-Pins: https://github.com/astral-sh/python-build-standalone/releases/tag/20261110
-      https://www.python.org/downloads/release/python-3152/
+Pins: https://github.com/astral-sh/python-build-standalone/releases/tag/20261215
+      https://www.python.org/downloads/release/python-3153/
 """
 
 import argparse
@@ -28,12 +28,12 @@ from pathlib import Path
 
 # pyinstaller/Dockerfile and the binaries jobs in .github/workflows/release.yml
 # hold the interpreter pins of the other binaries.
-VERSION = "3.15.2"
-SOURCE_SHA = "8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de"
-PBS_RELEASE = "20261110"
+VERSION = "3.15.3"
+SOURCE_SHA = "56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8"
+PBS_RELEASE = "20261215"
 PBS_SHA = {
-    "gnu": "f63f23275c9ab41e59ded3d64f1efe00f51f7a2034f043e029e0c6a521a1e88e",
-    "musl": "7fc59671832b580cff3f5bb0e446ea61453be45f8fd2403447f687304de85403",
+    "gnu": "d4e2f1e768b41dc5dcf4cd58ffbb06b6a6d371cf3d2a825b52145eab26d76991",
+    "musl": "6d7a6ecc46f36b0dc039a13dcf2b50ac071d76eb23b0c0f28dd434f1451b055e",
 }
 MARCH = "-march=x86-64-v3"
 

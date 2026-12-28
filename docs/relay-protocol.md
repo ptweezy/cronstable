@@ -12,10 +12,10 @@ Anything that implements this contract can serve as the relay a daemon's
 The relay operates as an untrusted forwarder. The daemon seals every alert end
 to end (by default with a libsodium sealed box using X25519 and
 XSalsa20-Poly1305; see [Suites](#suites)) to each paired device's public key
-before sending it. The relay
-handles ciphertext and routing metadata only. The paired device's app
-decrypts the payload on the phone, inside its Notification Service
-Extension.
+before sending it. A request holds only ciphertext and routing metadata, and
+[Privacy guarantees](#privacy-guarantees) lists what else the relay sees. The
+paired device's app decrypts the payload on the phone, inside its Notification
+Service Extension.
 
 All fields described here are versioned under `"v": 1`. Both the relay
 envelope and the sealed plaintext carry their own `v`, so either side of the
@@ -61,10 +61,9 @@ deployments pair through the in-app scanner or the copyable JSON instead.
 ## Inbound request
 
 The daemon sends one HTTP POST per (alert, device) to `push.relay.url`, with
-a JSON body. It issues the POSTs for one alert concurrently, so a relay sees
-a burst of up to one request per paired device (at most 100 connections per
-alert, the client's connector limit). Size admission control for concurrent
-bursts.
+a JSON body. It issues the POSTs for one alert concurrently, each on its own
+connection, so a relay sees a burst of one request per paired device. Size
+admission control for concurrent bursts.
 
 ```json
 {
@@ -85,8 +84,8 @@ bursts.
 | `device` | string | The platform push token (APNs device token), exactly as the device registered it at pairing time. Opaque to the daemon. The relay uses it to address the notification. |
 | `ciphertext` | string | The sealed alert, base64, sealed to the target device's public key under `suite`. At most 3800 characters (see [Size budget](#size-budget)). |
 | `suite` | string | The sealing suite used to produce the ciphertext, so neither the relay nor the app infers the algorithm from the payload length. Optional; defaults to `x25519`. See [Suites](#suites). |
-| `collapseId` | string | An opaque coalescing key: 32 lowercase hex characters (a truncated SHA-256 over the alert's identity fields, keyed with a per-installation secret salt the relay never sees). The same alert, reported again or by any node sharing the installation's device registry, produces the same id. Without the salt the id is not invertible even for guessable job names. Test alerts are the exception: each carries a fresh random id so a coalescing relay never drops one. |
-| `flapId` | string | Optional. The flap-suppression key: 32 lowercase hex characters, a keyed hash of the alert's flap identity. Every run of the same alert shares `flapId`, whereas `collapseId` identifies a single run. Omitted on test alerts and `approval_waiting` events. See [Flap identity](#flap-identity). |
+| `collapseId` | string | An opaque coalescing key: 32 lowercase hex characters (a truncated SHA-256 over the device's push token and the alert's identity fields, keyed with a per-installation secret salt the relay never sees). The same alert to the same device, reported again or by any node sharing the installation's device registry, produces the same id. Two devices get different IDs for one alert. Without the salt the id is not invertible even for guessable job names. Test alerts are the exception: each carries a fresh random id so a coalescing relay never drops one. |
+| `flapId` | string | Optional. The flap-suppression key: 32 lowercase hex characters, a keyed hash of the device's push token and the alert's flap identity. On one device, every run of the same alert shares `flapId`, whereas `collapseId` identifies a single run. Omitted on test alerts and `approval_waiting` events. See [Flap identity](#flap-identity). |
 | `priority` | string | `time-sensitive` or `passive`. The relay maps it to the APNs interruption level: `time-sensitive` breaks through scheduled summaries, `passive` does not. |
 | `event` | bool | `true` when the alert is a daemon event (the `notify:` fan-out: DAG failures, approval gates, leadership and quorum changes), `false` for job, SLA, and test alerts. Routing metadata only. The event's content is inside the ciphertext. |
 
@@ -99,7 +98,7 @@ limits keyed on `device`).
 `collapseId` includes the run identifier when an alert has one, so a job that
 fails every minute produces a new `collapseId` on each run. `flapId`
 identifies the underlying alert source across runs. The daemon hashes the flap
-identity fields with the same per-installation salt as `collapseId` under a
+identity fields with the same salt and push token as `collapseId` under a
 separate hash domain, so the two IDs differ even when their input fields match:
 
 | Alert | Flap identity |
@@ -110,7 +109,7 @@ separate hash domain, so the two IDs differ even when their input fields match:
 | Other events | `event`, `name`, and `dag` |
 
 `flapId` omits the per-run fields (`run_id` and `run_key`), so repeated
-failures of the same job share one `flapId`:
+failures of the same job share one `flapId` on each device:
 
 - `kind` keeps a job's successes and failures apart. A job that pushes on
   every success spends its own flap budget and leaves its failures' budget
@@ -124,7 +123,7 @@ failures of the same job share one `flapId`:
   bounds. Events leave the node out: a DAG runs on whichever node leads, and
   the leadership and quorum events name their node in `name`.
 - An approval gate is a one-shot request for a decision. The daemon
-  notifies each gate only once, so a gate the relay suppressed would wait
+  notifies each gate once per start, so a gate the relay suppressed would wait
   unannounced. Without a `flapId`, a relay keys a gate's flap state on its
   `collapseId`, which names one gate of one run, and per-device rate
   limiting still bounds a flood of gates.
@@ -251,7 +250,8 @@ outdated. The alert still reaches the phone with fewer log lines.
 | Status | Meaning | Daemon behavior |
 | --- | --- | --- |
 | 2xx | Accepted. The relay has taken responsibility for forwarding, or has folded the alert into a digest (see [Digests](#digests)). | Success. |
-| 429 | Too many requests: an edge limiter is refusing the client's address (the response carries `Retry-After`), or APNs is throttling notifications to the device (the body carries APNs's `reason`, with no `Retry-After`). | Logged per device (up to 512 bytes of the response body); no retry. |
+| 3xx | A redirect, such as a proxy's from `http` to `https`. | Not followed. Logged per device; no retry. |
+| 429 | Too many requests: an edge limiter is refusing the client's address (the response carries `Retry-After`), or APNs is throttling notifications to the device (the body carries APNs's `reason`, with no `Retry-After`). | Logged per device (the first 512 characters of the response body); no retry. |
 | Other 4xx | Rejected (malformed body, unknown or unroutable device token). | Logged per device; no retry. |
 | 5xx | Relay-side failure. | Logged per device; no retry. |
 
@@ -493,15 +493,23 @@ transaction once per push token, so the relay clears the device.
   lines, and event details exist only inside the sealed payload, which only
   the target device's private key (generated on the phone and never leaving
   it) can open.
-- `collapseId` and `flapId` are truncated, keyed SHA-256 hashes of the alert's
-  identity fields, using a per-installation salt stored beside the device
-  registry and never sent to the relay. Identity fields are low entropy (a
-  `flapId` leaves out the run, and on a stateless install a `collapseId`'s
-  fields reduce to alert kind plus job name), so an unkeyed hash would let a
-  relay recover job names from a precomputed wordlist. The salt prevents that
-  lookup. A shared `flapId` tells the relay that two alerts come from the same
-  source, which flap suppression requires, without revealing what that source
-  is.
+- `collapseId` and `flapId` are truncated, keyed SHA-256 hashes of the
+  device's push token and the alert's identity fields, using a
+  per-installation salt stored beside the device registry and never sent to
+  the relay. Identity fields are low entropy (a `flapId` leaves out the run,
+  and on a stateless install a `collapseId`'s fields reduce to alert kind plus
+  job name), so an unkeyed hash would let a relay recover job names from a
+  precomputed wordlist. The salt prevents that lookup. A shared `flapId` tells
+  the relay that two alerts to one device come from the same source, which
+  flap suppression requires, without revealing what that source is.
+- The devices of one installation get unrelated `collapseId` and `flapId`
+  values for the same alert, and a device gets new values when its push token
+  rotates, so neither ID links devices. The daemon ignores cookies from the
+  relay and opens a separate connection for each request. The relay also sees
+  the source address, timing, headers, and size of each request, and the
+  daemon posts an alert to all of its devices at once. A relay that correlates
+  those can infer that devices share an installation. The transaction ID links
+  the devices that prove one subscription.
 - Sealing is anonymous-sender under every suite: a fresh ephemeral sender
   key per message under `x25519`, a fresh encapsulation per message under
   `xwing`, so the daemon holds no long-lived sending secret worth stealing.

@@ -965,7 +965,7 @@ async def test_forbid_refuses_a_start_with_values_while_a_retry_settles(
 
         monkeypatch.setattr(cron, "_retry_consume_ok", consume)
     await _wake_retry(ladder)
-    await _wait_until(lambda: settling, tries=500)
+    await _wait_until(lambda: settling)
     # the retry came due first: it launches, and Forbid refuses the start
     with pytest.raises(ApiActionError) as err:
         await cron.start_job("report", {"region": "us", "act": "linger"})
@@ -1008,7 +1008,7 @@ async def _settling(cron, monkeypatch, ladder, slow):
 
         monkeypatch.setattr(cron, "_retry_consume_ok", consume)
     await _wake_retry(ladder)
-    await _wait_until(lambda: stalled, tries=500)
+    await _wait_until(lambda: stalled)
     try:
         yield
     finally:
@@ -1499,9 +1499,7 @@ async def test_a_launch_that_never_parks_leaves_the_retry_the_pursuit_took(
     async def _acquire_after_the_pursuit_took_its_launch(_backend, _lease):
         # the pursuit's poll sees the free slot and takes the retry's
         # launch while this claim is in flight
-        await _wait_until(
-            lambda: "report" not in cron._slot_pursuit_launch, tries=400
-        )
+        await _wait_until(lambda: "report" not in cron._slot_pursuit_launch)
         backend.read_lease = _no_answer
         return None
 
@@ -1967,7 +1965,7 @@ async def test_a_reload_into_a_pool_keeps_an_admitted_start_behind_a_retry(
         )
         assert started["queued"] is not None
         tick = asyncio.create_task(cron._pools.tick())
-        await _wait_until(lambda: admitted, tries=500)
+        await _wait_until(lambda: admitted)
         for _ in range(10):
             await asyncio.sleep(0)
         # the pool admits the start, and its launch waits for the retry,

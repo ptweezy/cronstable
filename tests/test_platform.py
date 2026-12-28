@@ -1,9 +1,11 @@
 import asyncio
+import concurrent.futures
 import logging
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 
@@ -970,6 +972,32 @@ def test_process_start_time_pins_pid_identity():
     assert platform.process_start_time(-1) is None
 
 
+def test_is_own_process():
+    script = """
+import subprocess, sys
+command = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+with subprocess.Popen(command, stdin=subprocess.PIPE) as child:
+    print(child.pid, flush=True)
+    sys.stdin.read()
+"""
+    with (
+        subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as child,
+        concurrent.futures.ThreadPoolExecutor() as pool,
+    ):
+        thread = pool.submit(threading.get_native_id).result()
+        assert platform.is_own_process(os.getpid())
+        assert platform.is_own_process(child.pid)
+        assert platform.is_own_process(int(child.stdout.readline()))
+        # only Linux numbers threads and processes together
+        assert platform.is_own_process(thread) == (sys.platform == "linux")
+    assert not platform.is_own_process(os.getppid())
+    assert not platform.is_own_process(-1)
+
+
 @pytest.mark.skipif(
     platform.IS_WINDOWS, reason="SIGHUP is POSIX-only"
 )
@@ -1003,7 +1031,9 @@ def test_pid_alive_reports_a_zombie_as_dead():
     # PID 1 never reaps children could leave the run record open indefinitely.
     import psutil
 
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], start_new_session=True
+    )
     try:
         deadline = time.monotonic() + 60
         while psutil.Process(proc.pid).status() != psutil.STATUS_ZOMBIE:
@@ -1012,7 +1042,35 @@ def test_pid_alive_reports_a_zombie_as_dead():
         # The signal probe still reports that the process exists.
         os.kill(proc.pid, 0)
         assert platform.pid_alive(proc.pid) is False
+        assert platform.process_group_exists(proc.pid) is False
     finally:
+        proc.wait()
+    assert platform.pid_alive(proc.pid) is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="what Linux reports")
+def test_process_outlives_its_main_thread():
+    import psutil
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import ctypes, threading, time\n"
+            "threading.Thread(target=time.sleep, args=(60,)).start()\n"
+            "ctypes.CDLL(None).pthread_exit(None)",
+        ],
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while psutil.Process(proc.pid).status() != psutil.STATUS_ZOMBIE:
+            assert time.monotonic() < deadline, "the main thread never ended"
+            time.sleep(0.01)
+        assert platform.pid_alive(proc.pid) is True
+        assert platform.process_group_exists(proc.pid) is True
+    finally:
+        proc.kill()
         proc.wait()
     assert platform.pid_alive(proc.pid) is False
 

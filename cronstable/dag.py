@@ -862,6 +862,9 @@ class AdvanceResult:
     # held and its fan-out can now expand.  The driver advances again
     # promptly, as for ``deferred``, but claims in this pass go on.
     again: bool = False
+    # False for a pass that must launch nothing: every instance it could
+    # claim stays claimable, as if the quota were spent.
+    claiming: bool = True
 
 
 @dataclass
@@ -1446,6 +1449,7 @@ def plan_and_claim(
     host: str,
     expansions: dict[str, list[Any] | None],
     conditions: dict[tuple[str, str], Any] | None = None,
+    claiming: bool = True,
 ):
     """Build the ``mutate_document`` transform that advances one run.
 
@@ -1477,7 +1481,7 @@ def plan_and_claim(
     def transform(
         body: dict[str, Any] | None,
     ) -> tuple[Any, AdvanceResult]:
-        result = AdvanceResult()
+        result = AdvanceResult(claiming=claiming)
         if body is None or is_terminal_run(body):
             return _DOC_KEEP, result
         if not supports_run(body):
@@ -1492,9 +1496,9 @@ def plan_and_claim(
             # plain read.
             return _DOC_KEEP, result
         # deep copy, so the transform stays pure and retryable.  This runs
-        # inside the document flock on every advance; the orjson-backed
-        # round trip keeps the in-lock copy cost of a large run document
-        # (up to MAX_MAPPED_ITEMS task entries) low.
+        # inside the document flock on every advance, so the cost of the
+        # copy matters for a large run document (up to MAX_MAPPED_ITEMS
+        # task entries).
         working = _json.deepcopy_json(body)
         _propagate_and_claim(
             spec, working, now, proc, host, result, conditions, expansions
@@ -2017,7 +2021,7 @@ def _advance_task(
 
 def _claims_full(result: AdvanceResult) -> bool:
     """Whether this pass used its claim quota (marks the result deferred)."""
-    if len(result.launches) < MAX_CLAIMS_PER_PASS:
+    if result.claiming and len(result.launches) < MAX_CLAIMS_PER_PASS:
         return False
     result.deferred = True
     return True
@@ -2964,7 +2968,12 @@ def _reconcile_entries(
 
 
 def reconcile_and_plan(
-    spec: DagSpec, now: float, proc: str, host: str, is_pid_alive
+    spec: DagSpec,
+    now: float,
+    proc: str,
+    host: str,
+    is_pid_alive,
+    claiming: bool = True,
 ):
     """Build the combined reconcile+claim transform for one advance pass.
 
@@ -2998,7 +3007,7 @@ def reconcile_and_plan(
     def transform(
         body: dict[str, Any] | None,
     ) -> tuple[Any, ReconcileAdvanceResult]:
-        advance = AdvanceResult()
+        advance = AdvanceResult(claiming=claiming)
         result = ReconcileAdvanceResult(advance=advance)
         if body is None or is_terminal_run(body):
             return _DOC_KEEP, result
