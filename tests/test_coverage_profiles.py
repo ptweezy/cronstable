@@ -43,12 +43,15 @@ each one has a test rather than a comment:
 
 import ast
 import configparser
+import functools
 import os
 import re
 import tomllib
 
 import coverage.config
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from strictyaml.ruamel import YAML
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,7 +66,7 @@ TOKENS = ("windows", "posix")
 #: gate share one vocabulary by construction.  A hand-rolled spelling drifts:
 #: the obvious ``no\s*cover`` with a mandatory colon misses ``# pragma no
 #: cover (windwos)``, which coverage excludes and these tests would then
-#: never see.  No IGNORECASE, because coverage does not use it either.
+#: never see.
 _PRAGMA = re.compile(coverage.config.DEFAULT_EXCLUDE[0])
 _PARENTHESIZED = re.compile(r"\(([A-Za-z0-9_]+)\)")
 #: The placeholder pyproject.toml hands to coverage's ``${VAR-default}``
@@ -123,6 +126,7 @@ def _conditional(value):
     return out
 
 
+@functools.cache
 def _profile_rules(profile):
     """``exclude_lines`` compiled for one profile."""
     return [
@@ -300,20 +304,20 @@ def _else_line(lines, node):
 # --- the two profiles in pyproject.toml -----------------------------------
 
 
-def test_exclude_lines_keeps_coverages_own_pragma_rule():
-    """Rule 1 is coverage's DEFAULT_EXCLUDE[0] plus a lookahead.
+@given(st.from_regex(coverage.config.DEFAULT_EXCLUDE[0], fullmatch=True))
+def test_exclude_lines_keeps_coverages_own_pragma_rule(pragma):
+    """Both pragma rules accept every spelling that coverage's own accepts.
 
-    Hand-rolling a third spelling is how the uppercase alternatives get
-    dropped and the colon becomes mandatory; pinning the relationship means
-    an upstream change to coverage's own vocabulary fails here instead of
-    quietly narrowing ours.
+    The spellings are generated from the installed coverage's rule, so one
+    that a later release adds fails here instead of quietly narrowing ours.
+    The text of the rules is free to differ: 7.18.1 reworded coverage's to
+    ignore case.
     """
-    rules = _exclude_lines()
-    default = coverage.config.DEFAULT_EXCLUDE
-    assert len(default) == 3, "coverage's defaults moved: {}".format(default)
-    assert len(rules) == 4, rules
-    assert rules[0].startswith(default[0])
-    assert rules[0] == default[0] + r"(?!.*\((windows|posix)\))"
+    for profile, other in (TOKENS, TOKENS[::-1]):
+        tagged = "{} ({})".format(pragma, profile)
+        assert _excluded(pragma, profile)
+        assert _excluded(tagged, profile)
+        assert not _excluded(tagged, other)
 
 
 def test_exclude_lines_keeps_the_two_defaults_it_replaces():
@@ -326,6 +330,9 @@ def test_exclude_lines_keeps_the_two_defaults_it_replaces():
     and a verbatim pin turns an upstream cosmetic edit into a red matrix on
     every cell whose resolved coverage is one patch out of step.
     """
+    default = coverage.config.DEFAULT_EXCLUDE
+    assert len(default) == 3, "coverage's defaults moved: {}".format(default)
+    assert len(_exclude_lines()) == 4, _exclude_lines()
     for profile in TOKENS:
         assert _excluded("    def f() -> int: ...", profile)
         assert _excluded("    def f(self): ...", profile)
@@ -336,10 +343,9 @@ def test_exclude_lines_keeps_the_two_defaults_it_replaces():
 
 def test_the_os_rule_defaults_to_the_historical_profile():
     rules = _exclude_lines()
-    assert _PLACEHOLDER in rules[1], rules[1]
     # Default `windows` means "skip the Windows branches", i.e. exactly what
     # a bare pragma did before this existed.
-    assert rules[1].startswith(coverage.config.DEFAULT_EXCLUDE[0])
+    assert _PLACEHOLDER in rules[1], rules[1]
 
 
 @pytest.mark.parametrize(

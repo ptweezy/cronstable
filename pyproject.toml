@@ -338,11 +338,11 @@ show_missing = true
 # exclude_lines REPLACES coverage's defaults (with `exclude_also`, the default
 # pragma rule would swallow the tagged pragmas), so rule 1 is
 # DEFAULT_EXCLUDE[0] plus a lookahead and the last two copy DEFAULT_EXCLUDE[1]
-# and [2]. tests/test_coverage_profiles.py pins rule 1 verbatim and the last
-# two by behavior, because coverage rewords those in patch releases.
+# and [2]. tests/test_coverage_profiles.py compares them by behavior, because
+# coverage rewords its defaults in patch releases.
 exclude_lines = [
-    '#\s*(pragma|PRAGMA)[:\s]?\s*(no|NO)\s*(cover|COVER)(?!.*\((windows|posix)\))',
-    '#\s*(pragma|PRAGMA)[:\s]?\s*(no|NO)\s*(cover|COVER).*\(${CRONSTABLE_COVERAGE_SKIP-windows}\)',
+    '(?i:#\s*pragma[:\s]?\s*no\s*cover)(?!.*\((windows|posix)\))',
+    '(?i:#\s*pragma[:\s]?\s*no\s*cover).*\(${CRONSTABLE_COVERAGE_SKIP-windows}\)',
     '^\s*(((async )?def .*?)?[\])]+(\s*->.*?)?:\s*)?\.\.\.\s*(#|$)',
     'if (typing\.)?TYPE_CHECKING:',
 ]
