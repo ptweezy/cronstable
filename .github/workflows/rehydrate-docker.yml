@@ -89,6 +89,9 @@ jobs:
       PIP_CONSTRAINT: ${{ github.workspace }}/release-inputs/constraints.txt
       PIP_RETRIES: '10'
       PIP_TIMEOUT: '60'
+      # This file checks the repository's coverage setup, not the release's
+      # code, and a released copy can't follow a new coverage release.
+      PYTEST_ADDOPTS: --ignore=tests/test_coverage_profiles.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
